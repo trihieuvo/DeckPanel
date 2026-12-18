@@ -93,6 +93,13 @@ async fn watch_name_owner_changed_once(service: &Service, conn: &Connection) -> 
         else {
             continue;
         };
+        if name == INPUTPLUMBER_BUS && !new_owner.is_empty() {
+            // Its devices appear a moment after the name does.
+            sleep(INPUTPLUMBER_SETTLE).await;
+            if let Err(err) = service.rearm_intercept().await {
+                eprintln!("deckpaneld: restoring input intercept failed: {err}");
+            }
+        }
         if new_owner.is_empty()
             && let Err(err) = service.on_name_owner_changed(&name, &new_owner).await
         {
@@ -102,6 +109,8 @@ async fn watch_name_owner_changed_once(service: &Service, conn: &Connection) -> 
     Ok(())
 }
 
+const INPUTPLUMBER_BUS: &str = "org.shadowblip.InputPlumber";
+const INPUTPLUMBER_SETTLE: Duration = Duration::from_secs(2);
 const RESUME_SETTLE: Duration = Duration::from_millis(1500);
 
 /// Re-applies the active preset when systemd-logind reports resume.
@@ -136,6 +145,9 @@ async fn watch_prepare_for_sleep_once(service: &Service, conn: &Connection) -> z
         sleep(RESUME_SETTLE).await;
         if let Err(err) = service.restore_active().await {
             eprintln!("deckpaneld: restoring active preset after resume failed: {err}");
+        }
+        if let Err(err) = service.rearm_intercept().await {
+            eprintln!("deckpaneld: restoring input intercept after resume failed: {err}");
         }
     }
     Ok(())

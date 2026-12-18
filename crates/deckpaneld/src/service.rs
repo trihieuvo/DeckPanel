@@ -50,6 +50,14 @@ fn io_error(err: io::Error) -> ServiceError {
     }
 }
 
+#[derive(Default)]
+struct Owners {
+    /// Panels that have the whole gamepad.
+    panel: HashSet<String>,
+    /// Agents waiting for the panel button.
+    hotkey: HashSet<String>,
+}
+
 struct Inner {
     config: Config,
 }
@@ -62,8 +70,8 @@ pub struct Service {
     intercept: Box<dyn InterceptBackend>,
     profile_settle: Duration,
     inner: Mutex<Inner>,
-    /// Bus names that asked for interception; locked apart from hardware state.
-    owners: Mutex<HashSet<String>>,
+    /// Bus names using the gamepad; locked apart from hardware state.
+    owners: Mutex<Owners>,
 }
 
 impl Service {
@@ -82,7 +90,7 @@ impl Service {
             profile,
             intercept,
             profile_settle: PROFILE_SETTLE,
-            owners: Mutex::new(HashSet::new()),
+            owners: Mutex::new(Owners::default()),
             inner: Mutex::new(Inner { config }),
         })
     }
@@ -241,10 +249,13 @@ impl Service {
         self.authorize(sender).await?;
         let mut owners = self.owners.lock().await;
         if !enabled {
-            return self.release(&mut owners, sender).await.map_err(io_error);
+            if !owners.panel.remove(sender) || !owners.panel.is_empty() {
+                return Ok(());
+            }
+            return self.settle(&owners).await.map_err(io_error);
         }
         self.intercept.set_intercept(true).await.map_err(io_error)?;
-        owners.insert(sender.to_owned());
+        owners.panel.insert(sender.to_owned());
         // The caller may have left while we were working.
         if !self.intercept.client_alive(sender).await {
             self.release(&mut owners, sender).await.map_err(io_error)?;
@@ -252,13 +263,50 @@ impl Service {
         Ok(())
     }
 
-    /// Drops one owner; interception ends with the last one.
-    async fn release(&self, owners: &mut HashSet<String>, name: &str) -> io::Result<()> {
-        if owners.remove(name) && owners.is_empty() {
+    /// Keeps the panel button working while the caller stays connected. Calling
+    /// again re-applies the current state.
+    pub async fn set_hotkey(&self, sender: &str, enabled: bool) -> Result<(), ServiceError> {
+        self.authorize(sender).await?;
+        let mut owners = self.owners.lock().await;
+        if enabled {
+            owners.hotkey.insert(sender.to_owned());
+            if !self.intercept.client_alive(sender).await {
+                owners.hotkey.remove(sender);
+            }
+        } else if !owners.hotkey.remove(sender) {
+            return Ok(());
+        }
+        self.settle(&owners).await.map_err(io_error)
+    }
+
+    /// Puts InputPlumber in the mode the remaining owners need.
+    async fn settle(&self, owners: &Owners) -> io::Result<()> {
+        if !owners.panel.is_empty() {
+            self.intercept.set_intercept(true).await
+        } else if !owners.hotkey.is_empty() {
+            self.intercept.watch_hotkey().await
+        } else {
             self.intercept.set_intercept(false).await
+        }
+    }
+
+    async fn release(&self, owners: &mut Owners, name: &str) -> io::Result<()> {
+        let panel = owners.panel.remove(name);
+        let hotkey = owners.hotkey.remove(name);
+        if (panel || hotkey) && owners.panel.is_empty() {
+            self.settle(owners).await
         } else {
             Ok(())
         }
+    }
+
+    /// Applies the state again after InputPlumber restarted or the system resumed.
+    pub async fn rearm_intercept(&self) -> io::Result<()> {
+        let owners = self.owners.lock().await;
+        if owners.panel.is_empty() && owners.hotkey.is_empty() {
+            return Ok(());
+        }
+        self.settle(&owners).await
     }
 
     /// Called when a bus name loses its owner.
@@ -273,7 +321,8 @@ impl Service {
     /// Releases owners that left while nobody was watching the bus.
     pub async fn sweep_intercept_owners(&self) -> io::Result<()> {
         let mut owners = self.owners.lock().await;
-        for name in owners.clone() {
+        let names: Vec<String> = owners.panel.union(&owners.hotkey).cloned().collect();
+        for name in names {
             if !self.intercept.client_alive(&name).await {
                 self.release(&mut owners, &name).await?;
             }
@@ -301,10 +350,10 @@ impl Service {
     /// Releases InputPlumber intercept mode on daemon shutdown.
     pub async fn shutdown(&self) -> io::Result<()> {
         let mut owners = self.owners.lock().await;
-        if owners.is_empty() {
+        if owners.panel.is_empty() && owners.hotkey.is_empty() {
             return Ok(());
         }
-        owners.clear();
+        *owners = Owners::default();
         self.intercept.set_intercept(false).await
     }
 }
@@ -418,10 +467,16 @@ mod tests {
 
     struct MockIntercept {
         calls: Arc<StdMutex<Vec<bool>>>,
+        armed: Arc<StdMutex<u32>>,
         fail: bool,
     }
 
     impl InterceptBackend for MockIntercept {
+        fn watch_hotkey<'a>(&'a self) -> BoxFuture<'a, io::Result<()>> {
+            *self.armed.lock().unwrap() += 1;
+            Box::pin(std::future::ready(Ok(())))
+        }
+
         fn set_intercept<'a>(&'a self, enabled: bool) -> BoxFuture<'a, io::Result<()>> {
             let calls = self.calls.clone();
             let fail = self.fail;
@@ -446,6 +501,7 @@ mod tests {
         auth_calls: Arc<StdMutex<Vec<String>>>,
         profile_calls: Arc<StdMutex<Vec<Profile>>>,
         intercept_calls: Arc<StdMutex<Vec<bool>>>,
+        armed: Arc<StdMutex<u32>>,
     }
 
     impl Env {
@@ -462,6 +518,7 @@ mod tests {
                 auth_calls: Arc::new(StdMutex::new(Vec::new())),
                 profile_calls: Arc::new(StdMutex::new(Vec::new())),
                 intercept_calls: Arc::new(StdMutex::new(Vec::new())),
+                armed: Arc::new(StdMutex::new(0)),
             }
         }
 
@@ -477,6 +534,7 @@ mod tests {
             };
             let intercept = MockIntercept {
                 calls: self.intercept_calls.clone(),
+                armed: self.armed.clone(),
                 fail: self.intercept_fail,
             };
             Service::load(
@@ -693,6 +751,26 @@ mod tests {
             env.intercept_calls.lock().unwrap().as_slice(),
             [true, true, false]
         );
+    }
+
+    #[test]
+    fn panel_button_is_watched_whenever_no_panel_is_open() {
+        let env = Env::new();
+        let service = env.service();
+        let armed = || *env.armed.lock().unwrap();
+        zbus::block_on(service.set_hotkey(":1.2", true)).unwrap();
+        assert_eq!(armed(), 1);
+        // An open panel takes the gamepad; closing it goes back to watching.
+        zbus::block_on(service.set_input_intercept(":1.5", true)).unwrap();
+        zbus::block_on(service.set_hotkey(":1.2", true)).unwrap();
+        assert_eq!(armed(), 1);
+        zbus::block_on(service.on_name_owner_changed(":1.5", "")).unwrap();
+        assert_eq!(armed(), 2);
+        // The agent leaving hands the button back.
+        zbus::block_on(service.on_name_owner_changed(":1.2", "")).unwrap();
+        assert_eq!(env.intercept_calls.lock().unwrap().last(), Some(&false));
+        zbus::block_on(service.rearm_intercept()).unwrap();
+        assert_eq!(armed(), 2);
     }
 
     #[test]

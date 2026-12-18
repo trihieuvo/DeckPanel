@@ -20,6 +20,9 @@ pub trait ProfileBackend: Send + Sync {
 pub trait InterceptBackend: Send + Sync {
     fn set_intercept<'a>(&'a self, enabled: bool) -> BoxFuture<'a, io::Result<()>>;
 
+    /// Passes the gamepad through, but intercepts it when the panel button is pressed.
+    fn watch_hotkey<'a>(&'a self) -> BoxFuture<'a, io::Result<()>>;
+
     /// Whether the bus peer that asked for interception is still connected.
     fn client_alive<'a>(&'a self, _name: &'a str) -> BoxFuture<'a, bool> {
         Box::pin(std::future::ready(true))

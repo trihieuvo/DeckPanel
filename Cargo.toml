@@ -6,6 +6,7 @@ members = [
     "crates/deckpanelctl",
     "crates/deckpaneld",
     "crates/deckpanel-ui",
+    "crates/deckpanel-agent",
 ]
 
 [workspace.package]

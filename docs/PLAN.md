@@ -26,6 +26,10 @@ deckpanelctl ──────────────────────�
 - [x] Cảm ứng, bàn phím, tay cầm. Chặn tay cầm lọt xuống game khi bảng mở.
 - [x] Khôi phục preset sau khi khởi động và sau khi ngủ dậy.
 
+## Nút mở bảng
+
+Armoury Crate (bấm ngắn, InputPlumber gọi là `QuickAccess`) mở và đóng bảng. `deckpaneld` để InputPlumber ở `InterceptMode` 1 (tay cầm vẫn vào game, chỉ nút này bị giữ lại và báo qua D-Bus) chừng nào `deckpanel-agent` còn kết nối; `SetInterceptActivation` chỉ root gọi được. Agent là dịch vụ người dùng, không chạy trong chế độ game của Steam.
+
 ## Gói việc
 
 | Gói | Phạm vi | Ai làm |
@@ -40,7 +44,6 @@ deckpanelctl ──────────────────────�
 
 ## Để sau
 
-- Gán nút máy (`deckpanel-agent`). InputPlumber gán Armoury Crate = `QuickAccess`, Command Center = `Guide`; Steam cũng dùng hai nút này.
 - Đường cong quạt, độ sáng, âm lượng, đèn cần analog, tự đổi mức khi cắm sạc.
 
 ## Đã thử trên máy thật (19/12/2026)

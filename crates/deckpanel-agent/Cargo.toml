@@ -1,0 +1,10 @@
+[package]
+name = "deckpanel-agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+deckpanel-ipc.workspace = true
+zbus.workspace = true
+futures-util.workspace = true
+futures-channel = "0.3"

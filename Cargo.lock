@@ -422,6 +422,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "deckpanel-agent"
+version = "0.1.0"
+dependencies = [
+ "deckpanel-ipc",
+ "futures-channel",
+ "futures-util",
+ "zbus",
+]
+
+[[package]]
 name = "deckpanel-core"
 version = "0.1.0"
 dependencies = [

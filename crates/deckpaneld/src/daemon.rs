@@ -91,6 +91,15 @@ impl DaemonInterface {
         Ok(self.service.delete_preset(&sender, name).await?)
     }
 
+    async fn set_hotkey(
+        &self,
+        enabled: bool,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let sender = sender_of(&header)?;
+        Ok(self.service.set_hotkey(&sender, enabled).await?)
+    }
+
     async fn set_input_intercept(
         &self,
         enabled: bool,

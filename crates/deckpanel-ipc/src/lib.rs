@@ -92,5 +92,7 @@ pub trait Daemon {
     fn save_preset(&self, preset: PresetDto) -> zbus::Result<()>;
     fn delete_preset(&self, name: &str) -> zbus::Result<()>;
     /// While true, the gamepad only reaches D-Bus, not games. Released if the caller disconnects.
+    fn set_hotkey(&self, enabled: bool) -> zbus::Result<()>;
+
     fn set_input_intercept(&self, enabled: bool) -> zbus::Result<()>;
 }
