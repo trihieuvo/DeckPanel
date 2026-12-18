@@ -1,0 +1,9 @@
+[package]
+name = "deckpanel-ipc"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+deckpanel-core.workspace = true
+serde.workspace = true
+zbus.workspace = true

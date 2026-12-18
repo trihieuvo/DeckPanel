@@ -1,0 +1,9 @@
+[package]
+name = "deckpanelctl"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+deckpanel-core.workspace = true
+deckpanel-ipc.workspace = true
+zbus.workspace = true

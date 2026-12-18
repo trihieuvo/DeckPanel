@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/deckpanel-core",
+    "crates/deckpanel-ipc",
+    "crates/deckpanelctl",
+    "crates/deckpaneld",
+    "crates/deckpanel-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+deckpanel-core = { path = "crates/deckpanel-core" }
+deckpanel-ipc = { path = "crates/deckpanel-ipc" }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+zbus = "6"
+futures-util = "0.3"
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "wayland", "x11", "thread-pool"] }
+iced_layershell = { version = "0.19", default-features = false }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

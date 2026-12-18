@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=DeckPanel
+Comment=Quick power settings for handhelds
+Exec=deckpanel-ui
+Icon=preferences-system-power-management
+Categories=System;Settings;

@@ -1,0 +1,21 @@
+[Unit]
+Description=DeckPanel hardware daemon
+After=dbus.service power-profiles-daemon.service
+
+[Service]
+Type=dbus
+BusName=io.github.deckpanel.Daemon1
+ExecStart=/usr/local/bin/deckpaneld
+Restart=on-failure
+StateDirectory=deckpanel
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+# sysfs is writable only where settings live
+ReadWritePaths=/sys/devices /sys/firmware/acpi /sys/class
+
+[Install]
+WantedBy=multi-user.target
