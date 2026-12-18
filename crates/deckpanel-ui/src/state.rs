@@ -98,6 +98,8 @@ pub struct App {
     pub active_preset: String,
     pub selected_preset: usize,
     pending_select_preset: Option<String>,
+    /// Preset whose deletion waits for a second tap.
+    pub confirm_delete: Option<String>,
     pub profile: Profile,
     /// 0 when the battery has no charge threshold.
     pub charge_limit: u8,
@@ -137,6 +139,7 @@ impl App {
             active_preset: String::new(),
             selected_preset: 0,
             pending_select_preset: None,
+            confirm_delete: None,
             profile: Profile::Balanced,
             charge_limit: 0,
             watts: Watts::flat(15),
@@ -346,6 +349,9 @@ impl App {
     }
 
     pub fn handle_ui(&mut self, action: UiAction, now: Instant) -> Vec<IoCommand> {
+        if action != UiAction::DeletePreset {
+            self.confirm_delete = None;
+        }
         match action {
             UiAction::ApplyPreset(index) => {
                 if let Some(preset) = self.presets.get(index).cloned() {
@@ -609,7 +615,13 @@ impl App {
         let Some(preset) = self.presets.get(self.selected_preset) else {
             return Vec::new();
         };
-        vec![IoCommand::DeletePreset(preset.name.clone())]
+        let name = preset.name.clone();
+        if self.confirm_delete.as_ref() != Some(&name) {
+            self.confirm_delete = Some(name);
+            return Vec::new();
+        }
+        self.confirm_delete = None;
+        vec![IoCommand::DeletePreset(name)]
     }
 
     fn cycle_preset(&mut self, delta: i32) {
@@ -633,6 +645,9 @@ impl App {
     }
 
     pub fn handle_nav(&mut self, action: NavAction, repeat: bool, now: Instant) -> Vec<IoCommand> {
+        if action != NavAction::Enter {
+            self.confirm_delete = None;
+        }
         match action {
             NavAction::Up => {
                 self.move_selection(-1);
@@ -1004,6 +1019,7 @@ mod tests {
             })]
         );
 
+        app.handle_ui(UiAction::DeletePreset, now);
         let cmds = app.handle_ui(UiAction::DeletePreset, now);
         assert_eq!(cmds, vec![IoCommand::DeletePreset("Silent".into())]);
 
@@ -1038,6 +1054,7 @@ mod tests {
         let now = Instant::now();
         assert!(app.handle_ui(UiAction::AddPreset, now).is_empty());
         assert!(app.notice.as_deref().unwrap_or("").contains("8"));
+        app.handle_ui(UiAction::DeletePreset, now);
         assert!(!app.handle_ui(UiAction::DeletePreset, now).is_empty());
     }
 
@@ -1152,5 +1169,20 @@ mod tests {
         assert_eq!(cmds, vec![IoCommand::SaveScreen(external.clone())]);
         assert_eq!(app.screen, external);
         assert!(app.handle_ui(UiAction::SetScreen(external), now).is_empty());
+    }
+
+    #[test]
+    fn deleting_a_preset_needs_a_second_tap() {
+        let mut app = online();
+        let now = Instant::now();
+        assert!(app.handle_ui(UiAction::DeletePreset, now).is_empty());
+        // Doing anything else cancels the confirmation.
+        app.handle_ui(UiAction::ToggleExpand, now);
+        assert!(app.handle_ui(UiAction::DeletePreset, now).is_empty());
+        assert_eq!(
+            app.handle_ui(UiAction::DeletePreset, now),
+            vec![IoCommand::DeletePreset("Silent".into())]
+        );
+        assert_eq!(app.confirm_delete, None);
     }
 }

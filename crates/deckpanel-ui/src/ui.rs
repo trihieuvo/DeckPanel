@@ -677,7 +677,11 @@ fn actions_section(app: &App) -> El<'_> {
     let delete_enabled = app.daemon_online && app.presets.len() > 1;
     let delete = card(
         action_button(
-            "Xoá preset",
+            if app.confirm_delete.is_some() {
+                "Chạm lần nữa để xoá"
+            } else {
+                "Xoá preset"
+            },
             Message::Ui(UiAction::DeletePreset),
             ButtonKind::Danger,
             delete_enabled,
