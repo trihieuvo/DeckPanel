@@ -1,1 +1,65 @@
-fn main() {}
+mod cli;
+mod input;
+mod io;
+mod message;
+mod runtime;
+mod single;
+mod state;
+mod ui;
+
+use std::{path::PathBuf, sync::Mutex};
+
+use cli::{Cli, ResolvedBackend, resolve_backend};
+use runtime::RunConfig;
+
+fn main() {
+    let cli = match Cli::parse(std::env::args().skip(1)) {
+        Ok(cli) => cli,
+        Err(error) => {
+            eprintln!("deckpanel-ui: {error}");
+            eprintln!("{}", cli::help_text());
+            std::process::exit(2);
+        }
+    };
+
+    if cli.help {
+        print!("{}", cli::help_text());
+        return;
+    }
+
+    let backend = resolve_backend(cli.backend, &|key| std::env::var(key).ok());
+    let socket_path = single::socket_path_from_env();
+    let (listener, socket_path) = match single::acquire(&socket_path) {
+        Ok(single::Acquired::Primary { listener, path }) => (listener, path),
+        // The running instance received the "toggle" notification and will close.
+        Ok(single::Acquired::Secondary) => return,
+        Err(error) => {
+            eprintln!(
+                "deckpanel-ui: không tạo được socket {}: {error}",
+                socket_path.display()
+            );
+            std::process::exit(1);
+        }
+    };
+
+    let config = RunConfig {
+        use_session_bus: cli.session_bus,
+        sysfs_root: cli.sysfs_root.unwrap_or_else(|| PathBuf::from("/sys")),
+        listener: Mutex::new(Some(listener)),
+        socket_path: socket_path.clone(),
+    };
+    if runtime::install(config).is_err() {
+        eprintln!("deckpanel-ui: runtime đã được cấu hình trước đó");
+        std::process::exit(1);
+    }
+
+    let result = match backend {
+        ResolvedBackend::LayerShell => ui::run_layer_shell(),
+        ResolvedBackend::Floating => ui::run_floating(),
+    };
+    let _ = std::fs::remove_file(&socket_path);
+    if let Err(error) = result {
+        eprintln!("deckpanel-ui: {error}");
+        std::process::exit(1);
+    }
+}

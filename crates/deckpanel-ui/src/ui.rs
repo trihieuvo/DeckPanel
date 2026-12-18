@@ -1,0 +1,834 @@
+//! iced view and message adapter. Pure state transitions live in `state.rs`.
+
+use std::time::Instant;
+
+use deckpanel_core::Profile;
+use iced::{
+    Alignment, Border, Color, Element, Length, Shadow, Task, Theme,
+    widget::{button, column, container, row, scrollable, slider, space, text},
+};
+
+use crate::{
+    io::{self, IoHandle},
+    message::Message,
+    state::{App, GamepadStatus, IoCommand, MAX_PRESETS, NavAction, Row as StateRow, UiAction},
+};
+
+const BG: Color = Color::from_rgb8(15, 17, 22);
+const CARD: Color = Color::from_rgb8(27, 31, 39);
+const CARD_HI: Color = Color::from_rgb8(34, 39, 49);
+const BORDER_COLOR: Color = Color::from_rgb8(52, 58, 72);
+const ACCENT: Color = Color::from_rgb8(53, 132, 228);
+const ACCENT_DIM: Color = Color::from_rgb8(33, 71, 122);
+const TEXT_COLOR: Color = Color::from_rgb8(237, 241, 247);
+const MUTED_COLOR: Color = Color::from_rgb8(154, 163, 181);
+const DANGER: Color = Color::from_rgb8(165, 60, 60);
+const WARN_BG: Color = Color::from_rgb8(64, 49, 21);
+const OK: Color = Color::from_rgb8(72, 180, 110);
+
+pub struct Ui {
+    pub app: App,
+    pub io: Option<IoHandle>,
+    pub shutdown_sent: bool,
+}
+
+impl Default for Ui {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Ui {
+    pub fn new() -> Self {
+        Self {
+            app: App::new(),
+            io: None,
+            shutdown_sent: false,
+        }
+    }
+}
+
+impl Drop for Ui {
+    fn drop(&mut self) {
+        if let Some(io) = &self.io
+            && !self.shutdown_sent
+        {
+            io.send(IoCommand::Shutdown);
+        }
+    }
+}
+
+pub fn subscription(_ui: &Ui) -> iced::Subscription<Message> {
+    iced::Subscription::batch([
+        io::subscription(),
+        iced::event::listen_with(map_key_event),
+        iced::window::close_requests().map(|_| Message::RemoteClose),
+    ])
+}
+
+fn map_key_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, repeat, .. }) = event else {
+        return None;
+    };
+    use iced::keyboard::{Key, key::Named};
+    let action = match key.as_ref() {
+        Key::Named(Named::ArrowUp) => NavAction::Up,
+        Key::Named(Named::ArrowDown) => NavAction::Down,
+        Key::Named(Named::ArrowLeft) => NavAction::Left,
+        Key::Named(Named::ArrowRight) => NavAction::Right,
+        Key::Named(Named::Enter) => NavAction::Enter,
+        Key::Named(Named::Escape) => NavAction::Close,
+        _ => return None,
+    };
+    Some(Message::Key(action, repeat))
+}
+
+pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
+    let now = Instant::now();
+    match message {
+        Message::Ui(action) => {
+            let commands = ui.app.handle_ui(action, now);
+            apply_commands(ui, commands)
+        }
+        Message::Key(action, repeat) => {
+            let commands = ui.app.handle_nav(action, repeat, now);
+            apply_commands(ui, commands)
+        }
+        Message::Pad(action) => {
+            let commands = ui.app.handle_nav(action, false, now);
+            apply_commands(ui, commands)
+        }
+        Message::DebounceTick => {
+            let commands = ui.app.tick(now);
+            apply_commands(ui, commands)
+        }
+        Message::IoReady(handle) => {
+            ui.io = Some(handle);
+            if let Some(io) = &ui.io {
+                io.send(IoCommand::RefreshState);
+            }
+            Task::none()
+        }
+        Message::DaemonState(state) => {
+            ui.app.apply_daemon_state(state);
+            Task::none()
+        }
+        Message::DaemonError(error) => {
+            ui.app.set_daemon_error(error);
+            Task::none()
+        }
+        Message::Telemetry(telemetry) => {
+            ui.app.apply_telemetry(telemetry);
+            Task::none()
+        }
+        Message::InputReady(result) => {
+            let commands = ui.app.handle_input_ready(result);
+            apply_commands(ui, commands)
+        }
+        Message::RemoteClose => {
+            let commands = ui.app.request_close();
+            apply_commands(ui, commands)
+        }
+        Message::ShutdownComplete => iced::exit(),
+        _ => Task::none(),
+    }
+}
+
+fn apply_commands(ui: &mut Ui, commands: Vec<IoCommand>) -> Task<Message> {
+    let mut exit_now = false;
+    for command in commands {
+        let is_shutdown = matches!(command, IoCommand::Shutdown);
+        if let Some(io) = &ui.io {
+            if is_shutdown {
+                if ui.shutdown_sent {
+                    continue;
+                }
+                ui.shutdown_sent = true;
+            }
+            io.send(command);
+        } else if is_shutdown {
+            exit_now = true;
+        }
+    }
+    if exit_now { iced::exit() } else { Task::none() }
+}
+
+pub fn layer_style(_ui: &Ui, _theme: &Theme) -> iced::theme::Style {
+    iced::theme::Style {
+        background_color: Color::TRANSPARENT,
+        text_color: TEXT_COLOR,
+    }
+}
+
+type El<'a> = Element<'a, Message>;
+
+#[derive(Clone, Copy)]
+enum ButtonKind {
+    Primary,
+    Secondary,
+    Selected,
+    Danger,
+    Ghost,
+}
+
+fn shade(color: Color, factor: f32) -> Color {
+    Color::from_rgb(
+        (color.r * factor).clamp(0.0, 1.0),
+        (color.g * factor).clamp(0.0, 1.0),
+        (color.b * factor).clamp(0.0, 1.0),
+    )
+}
+
+fn button_style(
+    kind: ButtonKind,
+    enabled: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let base = match kind {
+            ButtonKind::Primary => ACCENT,
+            ButtonKind::Secondary => Color::from_rgb8(43, 49, 62),
+            ButtonKind::Selected => ACCENT_DIM,
+            ButtonKind::Danger => DANGER,
+            ButtonKind::Ghost => CARD_HI,
+        };
+        let background = if !enabled {
+            Color::from_rgb8(30, 34, 42)
+        } else {
+            match status {
+                button::Status::Hovered => shade(base, 1.18),
+                button::Status::Pressed => shade(base, 0.82),
+                _ => base,
+            }
+        };
+        let border_color = if !enabled {
+            BORDER_COLOR
+        } else if matches!(kind, ButtonKind::Selected) {
+            ACCENT
+        } else {
+            shade(base, 1.25)
+        };
+        button::Style {
+            background: Some(background.into()),
+            text_color: if enabled { TEXT_COLOR } else { MUTED_COLOR },
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+fn action_button<'a>(
+    label: impl Into<String>,
+    message: Message,
+    kind: ButtonKind,
+    enabled: bool,
+    width: Length,
+) -> iced::widget::Button<'a, Message> {
+    let label = text(label.into())
+        .size(17)
+        .color(if enabled { TEXT_COLOR } else { MUTED_COLOR });
+    let mut widget = button(label)
+        .width(width)
+        .height(48)
+        .padding([8.0, 12.0])
+        .style(button_style(kind, enabled));
+    if enabled {
+        widget = widget.on_press(message);
+    }
+    widget
+}
+
+fn card<'a>(content: impl Into<El<'a>>, highlighted: bool) -> El<'a> {
+    container(content)
+        .width(Length::Fill)
+        .padding(12)
+        .style(move |_theme| container::Style {
+            background: Some((if highlighted { CARD_HI } else { CARD }).into()),
+            border: Border {
+                color: if highlighted { ACCENT } else { BORDER_COLOR },
+                width: if highlighted { 2.0 } else { 1.0 },
+                radius: 12.0.into(),
+            },
+            text_color: Some(TEXT_COLOR),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn section_title<'a>(title: &'a str, trailing: String) -> El<'a> {
+    row![
+        text(title).size(16).color(MUTED_COLOR),
+        space().width(Length::Fill),
+        text(trailing).size(13).color(MUTED_COLOR),
+    ]
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn header(app: &App) -> El<'_> {
+    let (status_color, status_text) = if app.daemon_online {
+        (OK, "Daemon đang chạy")
+    } else {
+        (DANGER, "Daemon ngoại tuyến")
+    };
+    row![
+        column![
+            text("DeckPanel").size(26).color(TEXT_COLOR),
+            text(status_text).size(13).color(status_color),
+        ]
+        .spacing(2),
+        space().width(Length::Fill),
+        action_button(
+            "↻",
+            Message::Ui(UiAction::Refresh),
+            ButtonKind::Ghost,
+            true,
+            Length::Fixed(48.0),
+        ),
+    ]
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn preset_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::Preset;
+    let mut items: Vec<El<'_>> = Vec::new();
+    if app.presets.is_empty() {
+        items.push(text("Chưa có preset").size(15).color(MUTED_COLOR).into());
+    }
+    for (index, preset) in app.presets.iter().enumerate() {
+        let selected = index == app.selected_preset;
+        let active = preset.name == app.active_preset;
+        let label = if active {
+            format!("{}  •  {} W", preset.name, preset.spl)
+        } else {
+            format!("{}  {} W", preset.name, preset.spl)
+        };
+        let kind = if selected {
+            ButtonKind::Selected
+        } else {
+            ButtonKind::Secondary
+        };
+        let widget = action_button(
+            label,
+            Message::Ui(UiAction::ApplyPreset(index)),
+            kind,
+            app.daemon_online,
+            Length::Fill,
+        );
+        let wrapper = container(widget)
+            .width(Length::Fill)
+            .padding(0)
+            .style(move |_theme| container::Style {
+                border: Border {
+                    color: if active { OK } else { Color::TRANSPARENT },
+                    width: if active { 2.0 } else { 0.0 },
+                    radius: 12.0.into(),
+                },
+                ..container::Style::default()
+            });
+        items.push(wrapper.into());
+    }
+    let list = column(items).spacing(8).width(Length::Fill);
+    let counter = format!(
+        "{}/{}",
+        if app.presets.is_empty() {
+            0
+        } else {
+            app.selected_preset.min(app.presets.len() - 1) + 1
+        },
+        app.presets.len()
+    );
+    let content = column![section_title("Preset", counter), list].spacing(8);
+    card(content, highlighted)
+}
+
+fn tdp_section(app: &App) -> El<'_> {
+    let current_row = app.current_row();
+    let highlighted = current_row == StateRow::Tdp;
+    let editable = app.can_edit_tdp();
+    let (lo, hi) = app.flat_bounds();
+
+    let head = row![
+        text("TDP").size(16).color(MUTED_COLOR),
+        space().width(Length::Fill),
+        text(format!("{} W", app.watts.spl))
+            .size(26)
+            .color(TEXT_COLOR),
+    ]
+    .align_y(Alignment::Center);
+
+    let mut controls: Vec<El<'_>> = Vec::new();
+    if editable && lo < hi {
+        let value = app.flat_value();
+        controls.push(
+            row![
+                action_button(
+                    "−",
+                    Message::Ui(UiAction::NudgeFlat(-1)),
+                    ButtonKind::Secondary,
+                    editable,
+                    Length::Fixed(52.0),
+                ),
+                slider(lo..=hi, value, |value| Message::Ui(UiAction::SetFlat(
+                    value
+                )))
+                .step(1u32)
+                .width(Length::Fill),
+                action_button(
+                    "+",
+                    Message::Ui(UiAction::NudgeFlat(1)),
+                    ButtonKind::Secondary,
+                    editable,
+                    Length::Fixed(52.0),
+                ),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into(),
+        );
+    } else if !app.daemon_online {
+        controls.push(
+            text("Chờ daemon để chỉnh TDP")
+                .size(14)
+                .color(MUTED_COLOR)
+                .into(),
+        );
+    } else {
+        controls.push(
+            text(format!("Dải TDP {}–{} W", lo, hi))
+                .size(14)
+                .color(MUTED_COLOR)
+                .into(),
+        );
+    }
+
+    let expand_label = if app.tdp_expanded {
+        "Thu gọn SPL/SPPT/FPPT"
+    } else {
+        "Chi tiết SPL/SPPT/FPPT"
+    };
+    controls.push(
+        action_button(
+            expand_label,
+            Message::Ui(UiAction::ToggleExpand),
+            ButtonKind::Ghost,
+            true,
+            Length::Fill,
+        )
+        .into(),
+    );
+
+    if app.tdp_expanded {
+        let values = [app.watts.spl, app.watts.sppt, app.watts.fppt];
+        for (index, name) in ["SPL", "SPPT", "FPPT"].into_iter().enumerate() {
+            let limit_highlighted = matches!(
+                (index, current_row),
+                (0, StateRow::Spl) | (1, StateRow::Sppt) | (2, StateRow::Fppt)
+            );
+            let (min, max) = app.limit_range(index);
+            let current = values[index];
+            let limit_head = row![
+                text(name).size(15).color(MUTED_COLOR),
+                text(format!("{} W", current)).size(18).color(TEXT_COLOR),
+                space().width(Length::Fill),
+                text(format!("{}–{} W", min, max))
+                    .size(13)
+                    .color(MUTED_COLOR),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            let mut lines: Vec<El<'_>> = vec![limit_head.into()];
+            if editable && min < max {
+                lines.push(
+                    row![
+                        action_button(
+                            "−",
+                            Message::Ui(UiAction::NudgeLimit(index, -1)),
+                            ButtonKind::Secondary,
+                            editable,
+                            Length::Fixed(46.0),
+                        ),
+                        slider(min..=max, current.clamp(min, max), move |value| {
+                            Message::Ui(UiAction::SetLimit(index, value))
+                        })
+                        .step(1u32)
+                        .width(Length::Fill),
+                        action_button(
+                            "+",
+                            Message::Ui(UiAction::NudgeLimit(index, 1)),
+                            ButtonKind::Secondary,
+                            editable,
+                            Length::Fixed(46.0),
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .into(),
+                );
+            }
+            let inner = container(column(lines).spacing(6))
+                .width(Length::Fill)
+                .padding(8)
+                .style(move |_theme| container::Style {
+                    border: Border {
+                        color: if limit_highlighted {
+                            ACCENT_DIM
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                        width: 1.0,
+                        radius: 8.0.into(),
+                    },
+                    ..container::Style::default()
+                });
+            controls.push(inner.into());
+        }
+    }
+
+    let content = column![head, column(controls).spacing(8)].spacing(10);
+    card(content, highlighted)
+}
+
+fn profile_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::Profile;
+    let buttons: Vec<El<'_>> = Profile::ALL
+        .into_iter()
+        .map(|profile| {
+            let label = match profile {
+                Profile::LowPower => "Tiết kiệm",
+                Profile::Balanced => "Cân bằng",
+                Profile::Performance => "Hiệu năng",
+            };
+            let kind = if app.profile == profile {
+                ButtonKind::Selected
+            } else {
+                ButtonKind::Secondary
+            };
+            action_button(
+                label,
+                Message::Ui(UiAction::SetProfile(profile)),
+                kind,
+                app.daemon_online,
+                Length::Fill,
+            )
+            .into()
+        })
+        .collect();
+    let content = column![
+        section_title("Chế độ điện", app.profile.as_str().to_owned()),
+        row(buttons).spacing(8).width(Length::Fill),
+    ]
+    .spacing(8);
+    card(content, highlighted)
+}
+
+fn charge_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::Charge;
+    let supported = app.charge_limit != 0;
+    let enabled = app.daemon_online && supported;
+
+    let body: El<'_> = if !supported && app.daemon_online {
+        text("Máy không hỗ trợ giới hạn sạc")
+            .size(14)
+            .color(MUTED_COLOR)
+            .into()
+    } else {
+        let buttons: Vec<El<'_>> = crate::state::CHARGE_OPTIONS
+            .into_iter()
+            .map(|percent| {
+                let kind = if app.charge_limit == percent {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Secondary
+                };
+                action_button(
+                    format!("{percent}%"),
+                    Message::Ui(UiAction::SetCharge(percent)),
+                    kind,
+                    enabled,
+                    Length::Fill,
+                )
+                .into()
+            })
+            .collect();
+        row(buttons).spacing(8).width(Length::Fill).into()
+    };
+
+    let content = column![
+        section_title(
+            "Giới hạn sạc",
+            if supported {
+                format!("{}%", app.charge_limit)
+            } else {
+                "—".to_owned()
+            }
+        ),
+        body,
+    ]
+    .spacing(8);
+    card(content, highlighted)
+}
+
+fn actions_section(app: &App) -> El<'_> {
+    let save_row = app.current_row() == StateRow::SavePreset;
+    let add_row = app.current_row() == StateRow::AddPreset;
+    let delete_row = app.current_row() == StateRow::DeletePreset;
+
+    let selected_name = app
+        .presets
+        .get(app.selected_preset)
+        .map(|preset| preset.name.clone())
+        .unwrap_or_else(|| "—".to_owned());
+    let save_enabled = app.daemon_online && !app.presets.is_empty();
+    let save = card(
+        column![
+            text(format!("Preset đang chọn: {selected_name}"))
+                .size(13)
+                .color(MUTED_COLOR),
+            action_button(
+                "Lưu vào preset này",
+                Message::Ui(UiAction::SavePreset),
+                ButtonKind::Primary,
+                save_enabled,
+                Length::Fill,
+            ),
+        ]
+        .spacing(6),
+        save_row,
+    );
+
+    let add_enabled = app.daemon_online && app.presets.len() < MAX_PRESETS;
+    let add = card(
+        action_button(
+            "Thêm preset",
+            Message::Ui(UiAction::AddPreset),
+            ButtonKind::Secondary,
+            add_enabled,
+            Length::Fill,
+        ),
+        add_row,
+    );
+    let delete_enabled = app.daemon_online && app.presets.len() > 1;
+    let delete = card(
+        action_button(
+            "Xoá preset",
+            Message::Ui(UiAction::DeletePreset),
+            ButtonKind::Danger,
+            delete_enabled,
+            Length::Fill,
+        ),
+        delete_row,
+    );
+    column![save, row![add, delete].spacing(8)]
+        .spacing(8)
+        .into()
+}
+
+fn metric_card<'a>(label: &'a str, value: String) -> El<'a> {
+    container(
+        column![
+            text(label).size(13).color(MUTED_COLOR),
+            text(value).size(20).color(TEXT_COLOR),
+        ]
+        .spacing(4),
+    )
+    .width(Length::Fill)
+    .padding(10)
+    .style(|_theme| container::Style {
+        background: Some(CARD.into()),
+        border: Border {
+            color: BORDER_COLOR,
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+fn fmt_watts(value: Option<f32>) -> String {
+    value.map_or_else(|| "—".to_owned(), |watts| format!("{watts:.1} W"))
+}
+
+fn fmt_temp(value: Option<f32>) -> String {
+    value.map_or_else(|| "—".to_owned(), |temp| format!("{temp:.0} °C"))
+}
+
+fn fmt_battery(app: &App) -> String {
+    let Some(percent) = app.telemetry.battery_percent else {
+        return "—".to_owned();
+    };
+    if app.telemetry.on_ac == Some(true) {
+        format!("{percent}% • AC")
+    } else {
+        format!("{percent}%")
+    }
+}
+
+fn fmt_fan(app: &App) -> String {
+    if app.telemetry.fan_rpm.is_empty() {
+        return "—".to_owned();
+    }
+    let rpms = app
+        .telemetry
+        .fan_rpm
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("{rpms} rpm")
+}
+
+fn telemetry_section(app: &App) -> El<'_> {
+    let trailing = if app.telemetry_seen {
+        "1 giây/lần".to_owned()
+    } else {
+        "Đang đọc...".to_owned()
+    };
+    let content = column![
+        section_title("Thông số", trailing),
+        row![
+            metric_card("Công suất", fmt_watts(app.telemetry.apu_watts)),
+            metric_card("Nhiệt độ", fmt_temp(app.telemetry.temp_c)),
+        ]
+        .spacing(8),
+        row![
+            metric_card("Pin", fmt_battery(app)),
+            metric_card("Quạt", fmt_fan(app)),
+        ]
+        .spacing(8),
+    ]
+    .spacing(8);
+    card(content, false)
+}
+
+fn status_banner<'a>(message: String, background: Color) -> El<'a> {
+    container(text(message).size(14).color(TEXT_COLOR))
+        .width(Length::Fill)
+        .padding(10)
+        .style(move |_theme| container::Style {
+            background: Some(background.into()),
+            border: Border {
+                color: BORDER_COLOR,
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn footer(app: &App) -> El<'_> {
+    let gamepad = match &app.gamepad_status {
+        GamepadStatus::Pending => "Tay cầm: đang dò".to_owned(),
+        GamepadStatus::Ready => "Tay cầm: sẵn sàng".to_owned(),
+        GamepadStatus::Unavailable(reason) => format!("Tay cầm: không khả dụng ({reason})"),
+    };
+    column![
+        text(gamepad).size(13).color(MUTED_COLOR),
+        text("↑↓ chọn • ←→ chỉnh • Enter chọn • B/Esc đóng")
+            .size(13)
+            .color(MUTED_COLOR),
+    ]
+    .spacing(4)
+    .into()
+}
+
+pub fn view(ui: &Ui) -> El<'_> {
+    let app = &ui.app;
+    let mut items: Vec<El<'_>> = Vec::new();
+    items.push(header(app));
+
+    if let Some(error) = &app.daemon_error {
+        items.push(status_banner(
+            format!("Daemon chưa chạy: {error}"),
+            Color::from_rgb8(66, 28, 28),
+        ));
+    } else if !app.daemon_online {
+        items.push(status_banner("Đang kết nối daemon...".to_owned(), WARN_BG));
+    }
+    if let Some(notice) = &app.notice {
+        items.push(status_banner(notice.clone(), WARN_BG));
+    }
+
+    items.push(preset_section(app));
+    items.push(tdp_section(app));
+    items.push(profile_section(app));
+    items.push(charge_section(app));
+    items.push(actions_section(app));
+    items.push(telemetry_section(app));
+    items.push(footer(app));
+
+    let content = column(items).spacing(12).padding(16).width(Length::Fill);
+    let scrolling = scrollable(content).width(Length::Fill).height(Length::Fill);
+    container(scrolling)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_theme| container::Style {
+            background: Some(BG.into()),
+            text_color: Some(TEXT_COLOR),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn window_title(_ui: &Ui) -> String {
+    "DeckPanel".to_owned()
+}
+
+fn app_theme(_ui: &Ui) -> Theme {
+    Theme::Dark
+}
+
+/// Floating-window entry point.
+pub fn run_floating() -> Result<(), String> {
+    iced::application(Ui::new, update, view)
+        .title(window_title)
+        .theme(app_theme)
+        .subscription(subscription)
+        .window(iced::window::Settings {
+            size: iced::Size::new(crate::state::PANEL_WIDTH, 860.0),
+            resizable: false,
+            decorations: true,
+            exit_on_close_request: false,
+            ..iced::window::Settings::default()
+        })
+        .run()
+        .map_err(|error| error.to_string())
+}
+
+/// Layer-shell entry point for Wayland compositors other than GNOME.
+pub fn run_layer_shell() -> Result<(), String> {
+    use iced_layershell::{
+        reexport::{Anchor, KeyboardInteractivity, Layer},
+        settings::{LayerShellSettings, Settings, StartMode},
+    };
+
+    iced_layershell::application(Ui::new, "deckpanel-ui", update, view)
+        .style(layer_style)
+        .subscription(subscription)
+        .settings(Settings {
+            layer_settings: LayerShellSettings {
+                anchor: Anchor::Right | Anchor::Top | Anchor::Bottom,
+                layer: Layer::Overlay,
+                exclusive_zone: 0,
+                size: Some((crate::state::PANEL_WIDTH as u32, 0)),
+                margin: (0, 0, 0, 0),
+                keyboard_interactivity: KeyboardInteractivity::Exclusive,
+                start_mode: StartMode::Active,
+                events_transparent: false,
+            },
+            ..Settings::default()
+        })
+        .run()
+        .map_err(|error| error.to_string())
+}

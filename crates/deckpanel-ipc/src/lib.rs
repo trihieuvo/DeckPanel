@@ -18,7 +18,11 @@ pub struct LimitDto {
 
 impl From<PowerLimit> for LimitDto {
     fn from(l: PowerLimit) -> Self {
-        Self { current: l.current, min: l.min, max: l.max }
+        Self {
+            current: l.current,
+            min: l.min,
+            max: l.max,
+        }
     }
 }
 
@@ -50,7 +54,11 @@ impl TryFrom<PresetDto> for Preset {
     fn try_from(p: PresetDto) -> Result<Self, Self::Error> {
         Ok(Self {
             profile: p.profile.parse::<Profile>()?,
-            watts: Watts { spl: p.spl, sppt: p.sppt, fppt: p.fppt },
+            watts: Watts {
+                spl: p.spl,
+                sppt: p.sppt,
+                fppt: p.fppt,
+            },
             name: p.name,
         })
     }

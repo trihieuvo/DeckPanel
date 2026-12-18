@@ -1,0 +1,1091 @@
+//! Pure UI state and update logic. No D-Bus, sysfs or iced types are used here,
+//! so every rule can be unit-tested with synthetic daemon snapshots.
+
+use std::time::{Duration, Instant};
+
+use deckpanel_core::{PowerLimit, Profile, Telemetry, Watts};
+use deckpanel_ipc::{PresetDto, State as DaemonState};
+
+pub const DEBOUNCE: Duration = Duration::from_millis(500);
+pub const PANEL_WIDTH: f32 = 420.0;
+pub const MAX_PRESETS: usize = 8;
+pub const CHARGE_OPTIONS: [u8; 2] = [80, 100];
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum IoCommand {
+    RefreshState,
+    SetTdp(u32),
+    SetPowerLimits(Watts),
+    SetProfile {
+        profile: Profile,
+        reapply: Option<Watts>,
+    },
+    SetChargeLimit(u8),
+    ApplyPreset(String),
+    SavePreset(PresetDto),
+    DeletePreset(String),
+    EnableIntercept,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavAction {
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
+    Close,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiAction {
+    ApplyPreset(usize),
+    ToggleExpand,
+    SetFlat(u32),
+    NudgeFlat(i32),
+    SetLimit(usize, u32),
+    NudgeLimit(usize, i32),
+    SetProfile(Profile),
+    SetCharge(u8),
+    SavePreset,
+    AddPreset,
+    DeletePreset,
+    Refresh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Row {
+    Preset,
+    Tdp,
+    Spl,
+    Sppt,
+    Fppt,
+    Profile,
+    Charge,
+    SavePreset,
+    AddPreset,
+    DeletePreset,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GamepadStatus {
+    Pending,
+    Ready,
+    Unavailable(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum PendingApply {
+    Flat(u32),
+    Custom(Watts),
+}
+
+#[derive(Debug, Clone)]
+struct PendingState {
+    apply: PendingApply,
+    deadline: Instant,
+}
+
+pub struct App {
+    pub limits: [PowerLimit; 3],
+    pub limits_known: bool,
+    pub daemon_online: bool,
+    pub daemon_error: Option<String>,
+    pub presets: Vec<PresetDto>,
+    pub active_preset: String,
+    pub selected_preset: usize,
+    pending_select_preset: Option<String>,
+    pub profile: Profile,
+    /// 0 when the battery has no charge threshold.
+    pub charge_limit: u8,
+    pub watts: Watts,
+    pub tdp_expanded: bool,
+    pub selected_row: usize,
+    pending: Option<PendingState>,
+    pub telemetry: Telemetry,
+    pub telemetry_seen: bool,
+    pub gamepad_status: GamepadStatus,
+    pub notice: Option<String>,
+    pub closing: bool,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl App {
+    pub fn new() -> Self {
+        let placeholder = PowerLimit {
+            current: 15,
+            min: 5,
+            max: 30,
+        };
+        Self {
+            limits: [placeholder; 3],
+            limits_known: false,
+            daemon_online: false,
+            daemon_error: None,
+            presets: Vec::new(),
+            active_preset: String::new(),
+            selected_preset: 0,
+            pending_select_preset: None,
+            profile: Profile::Balanced,
+            charge_limit: 0,
+            watts: Watts::flat(15),
+            tdp_expanded: false,
+            selected_row: 0,
+            pending: None,
+            telemetry: Telemetry::default(),
+            telemetry_seen: false,
+            gamepad_status: GamepadStatus::Pending,
+            notice: None,
+            closing: false,
+        }
+    }
+
+    pub fn row_list(&self) -> Vec<Row> {
+        let mut rows = vec![Row::Preset, Row::Tdp];
+        if self.tdp_expanded {
+            rows.extend([Row::Spl, Row::Sppt, Row::Fppt]);
+        }
+        rows.extend([
+            Row::Profile,
+            Row::Charge,
+            Row::SavePreset,
+            Row::AddPreset,
+            Row::DeletePreset,
+        ]);
+        rows
+    }
+
+    pub fn current_row(&self) -> Row {
+        let rows = self.row_list();
+        rows[self.selected_row.min(rows.len().saturating_sub(1))]
+    }
+
+    pub fn can_edit_tdp(&self) -> bool {
+        self.daemon_online && self.limits_known
+    }
+
+    pub fn flat_bounds(&self) -> (u32, u32) {
+        let mins: Vec<u32> = self.limits.iter().map(|l| l.min.min(l.max)).collect();
+        let maxs: Vec<u32> = self.limits.iter().map(|l| l.max.max(l.min)).collect();
+        let mut lo = mins.iter().copied().max().unwrap_or(0);
+        let mut hi = maxs.iter().copied().min().unwrap_or(u32::MAX);
+        if lo > hi {
+            lo = mins.iter().copied().min().unwrap_or(0);
+            hi = maxs.iter().copied().max().unwrap_or(lo).max(lo);
+        }
+        (lo, hi)
+    }
+
+    pub fn flat_value(&self) -> u32 {
+        let (lo, hi) = self.flat_bounds();
+        self.watts.spl.clamp(lo, hi)
+    }
+
+    pub fn limit_range(&self, index: usize) -> (u32, u32) {
+        let limit = self.limits[index.min(2)];
+        if limit.min <= limit.max {
+            (limit.min, limit.max)
+        } else {
+            (limit.max, limit.min)
+        }
+    }
+
+    pub fn apply_daemon_state(&mut self, state: DaemonState) {
+        self.daemon_online = true;
+        self.daemon_error = None;
+        self.notice = None;
+
+        for (index, dto) in state.limits.iter().take(3).enumerate() {
+            self.limits[index] = PowerLimit {
+                current: dto.current,
+                min: dto.min,
+                max: dto.max,
+            };
+        }
+        self.limits_known = state.limits.len() >= 3;
+
+        self.presets = state.presets;
+        self.active_preset = state.active_preset;
+        if self.presets.is_empty() {
+            self.selected_preset = 0;
+        } else {
+            self.selected_preset = self.selected_preset.min(self.presets.len() - 1);
+        }
+        if let Some(name) = self.pending_select_preset.clone()
+            && let Some(index) = self.presets.iter().position(|p| p.name == name)
+        {
+            self.selected_preset = index;
+            self.pending_select_preset = None;
+        }
+
+        if let Ok(profile) = state.profile.parse::<Profile>() {
+            self.profile = profile;
+        }
+        self.charge_limit = state.charge_limit;
+
+        if self.pending.is_none() {
+            self.watts = Watts {
+                spl: self.limits[0].current,
+                sppt: self.limits[1].current,
+                fppt: self.limits[2].current,
+            };
+        } else {
+            // Keep the user's unsent edit, but stay inside the daemon's ranges.
+            let (lo0, hi0) = self.limit_range(0);
+            let (lo1, hi1) = self.limit_range(1);
+            let (lo2, hi2) = self.limit_range(2);
+            self.watts.spl = self.watts.spl.clamp(lo0, hi0);
+            self.watts.sppt = self.watts.sppt.clamp(lo1, hi1);
+            self.watts.fppt = self.watts.fppt.clamp(lo2, hi2);
+        }
+    }
+
+    pub fn set_daemon_error(&mut self, error: String) {
+        self.daemon_online = false;
+        self.daemon_error = Some(error);
+    }
+
+    pub fn apply_telemetry(&mut self, telemetry: Telemetry) {
+        self.telemetry = telemetry;
+        self.telemetry_seen = true;
+    }
+
+    pub fn handle_input_ready(&mut self, result: Result<(), String>) -> Vec<IoCommand> {
+        match result {
+            Ok(()) => {
+                self.gamepad_status = GamepadStatus::Ready;
+                vec![IoCommand::EnableIntercept]
+            }
+            Err(error) => {
+                self.gamepad_status = GamepadStatus::Unavailable(error);
+                Vec::new()
+            }
+        }
+    }
+
+    pub fn request_close(&mut self) -> Vec<IoCommand> {
+        if self.closing {
+            return Vec::new();
+        }
+        self.closing = true;
+        vec![IoCommand::Shutdown]
+    }
+
+    fn warn(&mut self, message: impl Into<String>) {
+        self.notice = Some(message.into());
+    }
+
+    pub fn handle_ui(&mut self, action: UiAction, now: Instant) -> Vec<IoCommand> {
+        match action {
+            UiAction::ApplyPreset(index) => {
+                if let Some(preset) = self.presets.get(index).cloned() {
+                    self.selected_preset = index;
+                    if !self.daemon_online {
+                        self.warn("Daemon chưa chạy");
+                        return Vec::new();
+                    }
+                    vec![IoCommand::ApplyPreset(preset.name)]
+                } else {
+                    Vec::new()
+                }
+            }
+            UiAction::ToggleExpand => {
+                self.tdp_expanded = !self.tdp_expanded;
+                Vec::new()
+            }
+            UiAction::SetFlat(value) => {
+                if !self.require_tdp_edit() {
+                    return Vec::new();
+                }
+                self.set_flat(value, now);
+                Vec::new()
+            }
+            UiAction::NudgeFlat(delta) => {
+                if !self.require_tdp_edit() {
+                    return Vec::new();
+                }
+                self.nudge_flat(delta, now);
+                Vec::new()
+            }
+            UiAction::SetLimit(index, value) => {
+                if !self.require_tdp_edit() || index >= 3 {
+                    return Vec::new();
+                }
+                self.set_limit_value(index, value, now);
+                Vec::new()
+            }
+            UiAction::NudgeLimit(index, delta) => {
+                if !self.require_tdp_edit() || index >= 3 {
+                    return Vec::new();
+                }
+                self.nudge_limit(index, delta, now);
+                Vec::new()
+            }
+            UiAction::SetProfile(profile) => self.set_profile(profile),
+            UiAction::SetCharge(percent) => self.set_charge(percent),
+            UiAction::SavePreset => self.save_selected_preset(),
+            UiAction::AddPreset => self.add_preset(),
+            UiAction::DeletePreset => self.delete_selected_preset(),
+            UiAction::Refresh => vec![IoCommand::RefreshState],
+        }
+    }
+
+    fn require_tdp_edit(&mut self) -> bool {
+        if !self.daemon_online {
+            self.warn("Daemon chưa chạy");
+            false
+        } else if !self.limits_known {
+            self.warn("Chưa đọc được giới hạn TDP");
+            false
+        } else {
+            true
+        }
+    }
+
+    fn clamp_limit(&self, index: usize, value: u32) -> u32 {
+        let (lo, hi) = self.limit_range(index);
+        value.clamp(lo, hi)
+    }
+
+    fn flat_watts(&self, value: u32) -> Watts {
+        Watts {
+            spl: self.clamp_limit(0, value),
+            sppt: self.clamp_limit(1, value),
+            fppt: self.clamp_limit(2, value),
+        }
+    }
+
+    fn set_flat(&mut self, value: u32, now: Instant) {
+        let (lo, hi) = self.flat_bounds();
+        let value = value.clamp(lo, hi);
+        self.watts = self.flat_watts(value);
+        self.pending = Some(PendingState {
+            apply: PendingApply::Flat(value),
+            deadline: now + DEBOUNCE,
+        });
+    }
+
+    fn nudge_flat(&mut self, delta: i32, now: Instant) {
+        let (lo, hi) = self.flat_bounds();
+        let current = self.watts.spl.clamp(lo, hi);
+        let next = clamp_delta(current, delta, lo, hi);
+        self.set_flat(next, now);
+    }
+
+    fn limit_edit_bounds(&self, index: usize) -> (u32, u32) {
+        let (own_lo, own_hi) = self.limit_range(index);
+        let (lo, hi) = match index {
+            0 => (own_lo, own_hi.min(self.watts.sppt)),
+            1 => (own_lo.max(self.watts.spl), own_hi.min(self.watts.fppt)),
+            2 => (own_lo.max(self.watts.sppt), own_hi),
+            _ => (own_lo, own_hi),
+        };
+        if lo <= hi { (lo, hi) } else { (own_lo, own_hi) }
+    }
+
+    fn set_limit_value(&mut self, index: usize, value: u32, now: Instant) {
+        let (lo, hi) = self.limit_edit_bounds(index);
+        let value = value.clamp(lo, hi);
+        match index {
+            0 => self.watts.spl = value,
+            1 => self.watts.sppt = value,
+            2 => self.watts.fppt = value,
+            _ => return,
+        }
+        self.schedule_custom(now);
+    }
+
+    fn nudge_limit(&mut self, index: usize, delta: i32, now: Instant) {
+        let (lo, hi) = self.limit_edit_bounds(index);
+        let current = match index {
+            0 => self.watts.spl,
+            1 => self.watts.sppt,
+            2 => self.watts.fppt,
+            _ => return,
+        };
+        let next = clamp_delta(current, delta, lo, hi);
+        self.set_limit_value(index, next, now);
+    }
+
+    fn schedule_custom(&mut self, now: Instant) {
+        self.pending = Some(PendingState {
+            apply: PendingApply::Custom(self.watts),
+            deadline: now + DEBOUNCE,
+        });
+    }
+
+    /// Called on every UI timer tick; emits the pending TDP write once it has
+    /// been stable for [`DEBOUNCE`].
+    pub fn tick(&mut self, now: Instant) -> Vec<IoCommand> {
+        let Some(pending) = &self.pending else {
+            return Vec::new();
+        };
+        if now < pending.deadline {
+            return Vec::new();
+        }
+        let pending = self.pending.take().expect("checked above");
+        match pending.apply {
+            PendingApply::Flat(watts) => vec![IoCommand::SetTdp(watts)],
+            PendingApply::Custom(watts) => vec![IoCommand::SetPowerLimits(watts)],
+        }
+    }
+
+    #[cfg(test)]
+    pub fn pending_debounce(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn set_profile(&mut self, profile: Profile) -> Vec<IoCommand> {
+        if !self.daemon_online {
+            self.warn("Daemon chưa chạy");
+            return Vec::new();
+        }
+        if profile == self.profile {
+            return Vec::new();
+        }
+        self.profile = profile;
+        // Reapply the last value the daemon reported, not an unsent debounced edit.
+        let reapply = self.limits_known.then(|| Watts {
+            spl: self.limits[0].current,
+            sppt: self.limits[1].current,
+            fppt: self.limits[2].current,
+        });
+        vec![IoCommand::SetProfile { profile, reapply }]
+    }
+
+    fn cycle_profile(&mut self, delta: i32) -> Vec<IoCommand> {
+        let current = Profile::ALL
+            .iter()
+            .position(|p| *p == self.profile)
+            .unwrap_or(1) as i32;
+        let len = Profile::ALL.len() as i32;
+        let next = Profile::ALL[((current + delta).rem_euclid(len)) as usize];
+        self.set_profile(next)
+    }
+
+    fn set_charge(&mut self, percent: u8) -> Vec<IoCommand> {
+        if !CHARGE_OPTIONS.contains(&percent) {
+            return Vec::new();
+        }
+        if !self.daemon_online {
+            self.warn("Daemon chưa chạy");
+            return Vec::new();
+        }
+        if self.charge_limit == 0 {
+            self.warn("Không hỗ trợ giới hạn sạc");
+            return Vec::new();
+        }
+        if self.charge_limit == percent {
+            return Vec::new();
+        }
+        self.charge_limit = percent;
+        vec![IoCommand::SetChargeLimit(percent)]
+    }
+
+    fn next_preset_name(&self) -> String {
+        for n in 1..=100_000u32 {
+            let name = format!("Preset {n}");
+            if !self.presets.iter().any(|p| p.name == name) {
+                return name;
+            }
+        }
+        format!("Preset {}", self.presets.len() + 1)
+    }
+
+    fn current_preset_dto(&self, name: String) -> PresetDto {
+        PresetDto {
+            name,
+            spl: self.watts.spl,
+            sppt: self.watts.sppt,
+            fppt: self.watts.fppt,
+            profile: self.profile.as_str().to_owned(),
+        }
+    }
+
+    fn save_selected_preset(&mut self) -> Vec<IoCommand> {
+        if !self.daemon_online {
+            self.warn("Daemon chưa chạy");
+            return Vec::new();
+        }
+        let Some(preset) = self.presets.get(self.selected_preset) else {
+            self.warn("Chưa có preset");
+            return Vec::new();
+        };
+        let dto = self.current_preset_dto(preset.name.clone());
+        vec![IoCommand::SavePreset(dto)]
+    }
+
+    fn add_preset(&mut self) -> Vec<IoCommand> {
+        if !self.daemon_online {
+            self.warn("Daemon chưa chạy");
+            return Vec::new();
+        }
+        if self.presets.len() >= MAX_PRESETS {
+            self.warn("Tối đa 8 preset");
+            return Vec::new();
+        }
+        let name = self.next_preset_name();
+        let dto = self.current_preset_dto(name.clone());
+        self.pending_select_preset = Some(name);
+        vec![IoCommand::SavePreset(dto)]
+    }
+
+    fn delete_selected_preset(&mut self) -> Vec<IoCommand> {
+        if !self.daemon_online {
+            self.warn("Daemon chưa chạy");
+            return Vec::new();
+        }
+        if self.presets.len() <= 1 {
+            self.warn("Không thể xoá preset cuối cùng");
+            return Vec::new();
+        }
+        let Some(preset) = self.presets.get(self.selected_preset) else {
+            return Vec::new();
+        };
+        vec![IoCommand::DeletePreset(preset.name.clone())]
+    }
+
+    fn cycle_preset(&mut self, delta: i32) {
+        if self.presets.is_empty() {
+            self.selected_preset = 0;
+            return;
+        }
+        let len = self.presets.len() as i32;
+        let current = self.selected_preset.min(self.presets.len() - 1) as i32;
+        self.selected_preset = (current + delta).rem_euclid(len) as usize;
+    }
+
+    fn move_selection(&mut self, delta: i32) {
+        let len = self.row_list().len() as i32;
+        if len == 0 {
+            self.selected_row = 0;
+            return;
+        }
+        let current = self.selected_row.min(len as usize - 1) as i32;
+        self.selected_row = (current + delta).rem_euclid(len) as usize;
+    }
+
+    pub fn handle_nav(&mut self, action: NavAction, repeat: bool, now: Instant) -> Vec<IoCommand> {
+        match action {
+            NavAction::Up => {
+                self.move_selection(-1);
+                Vec::new()
+            }
+            NavAction::Down => {
+                self.move_selection(1);
+                Vec::new()
+            }
+            NavAction::Left => self.adjust_current(-1, now),
+            NavAction::Right => self.adjust_current(1, now),
+            NavAction::Enter => {
+                if repeat {
+                    return Vec::new();
+                }
+                self.activate_current(now)
+            }
+            NavAction::Close => {
+                if repeat {
+                    return Vec::new();
+                }
+                self.request_close()
+            }
+        }
+    }
+
+    fn adjust_current(&mut self, delta: i32, now: Instant) -> Vec<IoCommand> {
+        match self.current_row() {
+            Row::Preset => {
+                self.cycle_preset(delta);
+                Vec::new()
+            }
+            Row::Tdp => {
+                if !self.require_tdp_edit() {
+                    return Vec::new();
+                }
+                self.nudge_flat(delta, now);
+                Vec::new()
+            }
+            Row::Spl => self.adjust_limit_via_ui(0, delta, now),
+            Row::Sppt => self.adjust_limit_via_ui(1, delta, now),
+            Row::Fppt => self.adjust_limit_via_ui(2, delta, now),
+            Row::Profile => self.cycle_profile(delta),
+            Row::Charge => {
+                let percent = if delta < 0 { 80 } else { 100 };
+                self.set_charge(percent)
+            }
+            Row::SavePreset | Row::AddPreset | Row::DeletePreset => Vec::new(),
+        }
+    }
+
+    fn adjust_limit_via_ui(&mut self, index: usize, delta: i32, now: Instant) -> Vec<IoCommand> {
+        if !self.require_tdp_edit() {
+            return Vec::new();
+        }
+        self.nudge_limit(index, delta, now);
+        Vec::new()
+    }
+
+    fn activate_current(&mut self, now: Instant) -> Vec<IoCommand> {
+        match self.current_row() {
+            Row::Preset => self.handle_ui(UiAction::ApplyPreset(self.selected_preset), now),
+            Row::Tdp => {
+                self.tdp_expanded = !self.tdp_expanded;
+                Vec::new()
+            }
+            Row::Spl | Row::Sppt | Row::Fppt => Vec::new(),
+            Row::Profile => self.cycle_profile(1),
+            Row::Charge => {
+                let next = if self.charge_limit == 80 { 100 } else { 80 };
+                self.set_charge(next)
+            }
+            Row::SavePreset => self.save_selected_preset(),
+            Row::AddPreset => self.add_preset(),
+            Row::DeletePreset => self.delete_selected_preset(),
+        }
+    }
+}
+
+fn clamp_delta(current: u32, delta: i32, lo: u32, hi: u32) -> u32 {
+    let value = if delta >= 0 {
+        current.saturating_add(delta as u32)
+    } else {
+        current.saturating_sub(delta.unsigned_abs())
+    };
+    value.clamp(lo, hi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deckpanel_ipc::LimitDto;
+
+    fn limit(current: u32, min: u32, max: u32) -> LimitDto {
+        LimitDto { current, min, max }
+    }
+
+    fn preset(name: &str, watts: u32) -> PresetDto {
+        PresetDto {
+            name: name.to_owned(),
+            spl: watts,
+            sppt: watts,
+            fppt: watts,
+            profile: "balanced".to_owned(),
+        }
+    }
+
+    fn daemon_state() -> DaemonState {
+        DaemonState {
+            limits: vec![limit(15, 5, 30), limit(18, 6, 35), limit(25, 8, 45)],
+            profile: "balanced".to_owned(),
+            charge_limit: 80,
+            presets: vec![preset("Silent", 10), preset("Turbo", 25)],
+            active_preset: "Silent".to_owned(),
+        }
+    }
+
+    fn online() -> App {
+        let mut app = App::new();
+        app.apply_daemon_state(daemon_state());
+        app
+    }
+
+    #[test]
+    fn applies_daemon_state_and_clamps_selection() {
+        let mut app = offline();
+        app.selected_preset = 99;
+        app.apply_daemon_state(daemon_state());
+        assert!(app.daemon_online);
+        assert!(app.limits_known);
+        assert_eq!(app.limits[0].max, 30);
+        assert_eq!(app.limits[2].min, 8);
+        assert_eq!(
+            app.watts,
+            Watts {
+                spl: 15,
+                sppt: 18,
+                fppt: 25
+            }
+        );
+        assert_eq!(app.profile, Profile::Balanced);
+        assert_eq!(app.charge_limit, 80);
+        assert_eq!(app.selected_preset, 1);
+        assert_eq!(app.presets.len(), 2);
+    }
+
+    #[test]
+    fn daemon_error_is_shown_without_losing_telemetry() {
+        let mut app = online();
+        app.set_daemon_error("bus down".into());
+        assert!(!app.daemon_online);
+        assert_eq!(app.daemon_error.as_deref(), Some("bus down"));
+        app.apply_telemetry(Telemetry {
+            apu_watts: Some(12.5),
+            temp_c: Some(55.0),
+            battery_percent: Some(70),
+            ..Telemetry::default()
+        });
+        assert!(app.telemetry_seen);
+        assert_eq!(app.telemetry.apu_watts, Some(12.5));
+    }
+
+    #[test]
+    fn offline_controls_do_not_emit_dbus_commands() {
+        let mut app = offline();
+        let now = Instant::now();
+        assert!(app.handle_ui(UiAction::ApplyPreset(0), now).is_empty());
+        assert!(app.handle_ui(UiAction::SetFlat(20), now).is_empty());
+        assert!(
+            app.handle_ui(UiAction::SetProfile(Profile::Performance), now)
+                .is_empty()
+        );
+        assert!(app.handle_ui(UiAction::SetCharge(100), now).is_empty());
+        assert!(app.handle_ui(UiAction::SavePreset, now).is_empty());
+        assert!(app.handle_ui(UiAction::AddPreset, now).is_empty());
+        assert!(app.handle_ui(UiAction::DeletePreset, now).is_empty());
+        assert!(app.handle_ui(UiAction::SetFlat(20), now).is_empty());
+        assert!(app.tick(now + DEBOUNCE * 2).is_empty());
+    }
+
+    fn offline() -> App {
+        App::new()
+    }
+
+    #[test]
+    fn flat_tdp_is_clamped_to_every_limit_and_debounced() {
+        let mut app = online();
+        let t0 = Instant::now();
+        assert!(app.handle_ui(UiAction::SetFlat(99), t0).is_empty());
+        assert_eq!(
+            app.watts,
+            Watts {
+                spl: 30,
+                sppt: 30,
+                fppt: 30
+            }
+        );
+        assert!(app.tick(t0 + Duration::from_millis(200)).is_empty());
+        // A second adjustment resets the debounce timer.
+        assert!(
+            app.handle_ui(UiAction::NudgeFlat(-5), t0 + Duration::from_millis(300))
+                .is_empty()
+        );
+        assert_eq!(app.watts.spl, 25);
+        assert!(
+            app.tick(t0 + DEBOUNCE + Duration::from_millis(100))
+                .is_empty()
+        );
+        let cmds = app.tick(t0 + Duration::from_millis(300) + DEBOUNCE);
+        assert_eq!(cmds, vec![IoCommand::SetTdp(25)]);
+        assert!(!app.pending_debounce());
+        assert!(app.tick(t0 + Duration::from_secs(5)).is_empty());
+    }
+
+    #[test]
+    fn flat_tdp_respects_mins_and_never_underflows() {
+        let mut app = online();
+        let t0 = Instant::now();
+        app.handle_ui(UiAction::NudgeFlat(-100), t0);
+        let (lo, _) = app.flat_bounds();
+        assert_eq!(lo, 8); // max of each limit's min
+        assert_eq!(
+            app.watts,
+            Watts {
+                spl: 8,
+                sppt: 8,
+                fppt: 8
+            }
+        );
+        app.handle_ui(UiAction::NudgeFlat(1000), t0);
+        assert_eq!(
+            app.watts,
+            Watts {
+                spl: 30,
+                sppt: 30,
+                fppt: 30
+            }
+        );
+    }
+
+    #[test]
+    fn custom_limits_are_clamped_individually_and_keep_order() {
+        let mut app = online();
+        let t0 = Instant::now();
+        // SPL cannot exceed SPPT.
+        app.handle_ui(UiAction::SetLimit(0, 40), t0);
+        assert_eq!(app.watts.spl, 18);
+        assert_eq!(app.watts.sppt, 18);
+        // SPPT stays between SPL and FPPT.
+        app.handle_ui(UiAction::SetLimit(1, 99), t0);
+        assert_eq!(app.watts.sppt, 25);
+        // FPPT has its own min/max and cannot go below SPPT.
+        app.handle_ui(UiAction::SetLimit(2, 1), t0);
+        assert_eq!(app.watts.fppt, 25);
+        app.handle_ui(UiAction::NudgeLimit(2, 5), t0);
+        assert_eq!(app.watts.fppt, 30);
+        let cmds = app.tick(t0 + DEBOUNCE);
+        assert_eq!(
+            cmds,
+            vec![IoCommand::SetPowerLimits(Watts {
+                spl: 18,
+                sppt: 25,
+                fppt: 30
+            })]
+        );
+    }
+
+    #[test]
+    fn pending_edit_is_not_clobbered_by_daemon_refresh() {
+        let mut app = online();
+        let t0 = Instant::now();
+        app.handle_ui(UiAction::SetFlat(20), t0);
+        app.apply_daemon_state(DaemonState {
+            limits: vec![limit(15, 5, 30), limit(18, 6, 35), limit(25, 8, 45)],
+            ..daemon_state()
+        });
+        assert_eq!(app.watts.spl, 20);
+        app.tick(t0 + DEBOUNCE);
+        app.apply_daemon_state(DaemonState {
+            limits: vec![limit(20, 5, 30), limit(20, 6, 35), limit(20, 8, 45)],
+            ..daemon_state()
+        });
+        assert_eq!(app.watts.spl, 20);
+    }
+
+    #[test]
+    fn profile_cycle_emits_set_profile_and_reapplies_watts() {
+        let mut app = online();
+        let t0 = Instant::now();
+        let cmds = app.handle_ui(UiAction::SetProfile(Profile::Performance), t0);
+        assert_eq!(
+            cmds,
+            vec![IoCommand::SetProfile {
+                profile: Profile::Performance,
+                reapply: Some(app.watts),
+            }]
+        );
+        assert!(
+            app.handle_ui(UiAction::SetProfile(Profile::Performance), t0)
+                .is_empty()
+        );
+
+        // A pending TDP edit is not sent early just because the profile changed.
+        let mut editing = online();
+        editing.handle_ui(UiAction::SetFlat(22), t0);
+        let cmds = editing.handle_ui(UiAction::SetProfile(Profile::Performance), t0);
+        assert_eq!(
+            cmds,
+            vec![IoCommand::SetProfile {
+                profile: Profile::Performance,
+                reapply: Some(Watts {
+                    spl: 15,
+                    sppt: 18,
+                    fppt: 25
+                }),
+            }]
+        );
+        assert_eq!(editing.tick(t0 + DEBOUNCE), vec![IoCommand::SetTdp(22)]);
+
+        let cmds = app.cycle_profile(1);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(app.profile, Profile::LowPower);
+        let cmds = app.cycle_profile(-1);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(app.profile, Profile::Performance);
+    }
+
+    #[test]
+    fn charge_limit_only_supports_80_and_100() {
+        let mut app = online();
+        let now = Instant::now();
+        assert_eq!(
+            app.handle_ui(UiAction::SetCharge(100), now),
+            vec![IoCommand::SetChargeLimit(100)]
+        );
+        assert_eq!(app.charge_limit, 100);
+        assert!(app.handle_ui(UiAction::SetCharge(100), now).is_empty());
+        assert!(app.handle_ui(UiAction::SetCharge(70), now).is_empty());
+
+        let mut unsupported = online();
+        unsupported.apply_daemon_state(DaemonState {
+            charge_limit: 0,
+            ..daemon_state()
+        });
+        assert!(
+            unsupported
+                .handle_ui(UiAction::SetCharge(80), now)
+                .is_empty()
+        );
+        assert!(unsupported.notice.is_some());
+    }
+
+    #[test]
+    fn preset_save_add_delete_and_apply() {
+        let mut app = online();
+        let now = Instant::now();
+        app.handle_ui(UiAction::SetFlat(22), now);
+        app.handle_ui(UiAction::ToggleExpand, now);
+        let cmds = app.handle_ui(UiAction::SavePreset, now);
+        assert_eq!(
+            cmds,
+            vec![IoCommand::SavePreset(PresetDto {
+                name: "Silent".into(),
+                spl: 22,
+                sppt: 22,
+                fppt: 22,
+                profile: "balanced".into(),
+            })]
+        );
+
+        let cmds = app.handle_ui(UiAction::AddPreset, now);
+        assert_eq!(
+            cmds,
+            vec![IoCommand::SavePreset(PresetDto {
+                name: "Preset 1".into(),
+                spl: 22,
+                sppt: 22,
+                fppt: 22,
+                profile: "balanced".into(),
+            })]
+        );
+
+        let cmds = app.handle_ui(UiAction::DeletePreset, now);
+        assert_eq!(cmds, vec![IoCommand::DeletePreset("Silent".into())]);
+
+        let cmds = app.handle_ui(UiAction::ApplyPreset(1), now);
+        assert_eq!(cmds, vec![IoCommand::ApplyPreset("Turbo".into())]);
+        assert_eq!(app.selected_preset, 1);
+
+        app.cycle_preset(1);
+        assert_eq!(app.selected_preset, 0);
+    }
+
+    #[test]
+    fn add_preset_generates_unique_names_and_rejects_ninth() {
+        let mut app = online();
+        app.presets = vec![
+            preset("Silent", 10),
+            preset("Preset 1", 10),
+            preset("Preset 3", 10),
+        ];
+        assert_eq!(app.next_preset_name(), "Preset 2");
+
+        app.presets = vec![
+            preset("Preset 1", 10),
+            preset("Preset 2", 10),
+            preset("Preset 3", 10),
+            preset("Preset 4", 10),
+            preset("Preset 5", 10),
+            preset("Preset 6", 10),
+            preset("Preset 7", 10),
+            preset("Preset 8", 10),
+        ];
+        let now = Instant::now();
+        assert!(app.handle_ui(UiAction::AddPreset, now).is_empty());
+        assert!(app.notice.as_deref().unwrap_or("").contains("8"));
+        assert!(!app.handle_ui(UiAction::DeletePreset, now).is_empty());
+    }
+
+    #[test]
+    fn last_preset_cannot_be_deleted() {
+        let mut app = online();
+        app.presets = vec![preset("Only", 12)];
+        let now = Instant::now();
+        assert!(app.handle_ui(UiAction::DeletePreset, now).is_empty());
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn added_preset_is_selected_after_refresh() {
+        let mut app = online();
+        let now = Instant::now();
+        app.handle_ui(UiAction::AddPreset, now);
+        let mut state = daemon_state();
+        state.presets.push(preset("Preset 1", 15));
+        app.apply_daemon_state(state);
+        assert_eq!(app.presets[app.selected_preset].name, "Preset 1");
+    }
+
+    #[test]
+    fn keyboard_navigation_moves_and_adjusts_rows() {
+        let mut app = online();
+        let t0 = Instant::now();
+        assert_eq!(app.current_row(), Row::Preset);
+        // Right cycles preset selection without applying.
+        app.handle_nav(NavAction::Right, false, t0);
+        assert_eq!(app.selected_preset, 1);
+        // Enter applies the selected preset.
+        let cmds = app.handle_nav(NavAction::Enter, false, t0);
+        assert_eq!(cmds, vec![IoCommand::ApplyPreset("Turbo".into())]);
+        // Down to TDP, Right nudges by 1W with debounce.
+        app.handle_nav(NavAction::Down, false, t0);
+        assert_eq!(app.current_row(), Row::Tdp);
+        app.handle_nav(NavAction::Right, false, t0);
+        assert_eq!(app.watts.spl, 16);
+        // Repeat Enter is ignored.
+        app.handle_nav(NavAction::Enter, true, t0);
+        assert!(!app.tdp_expanded);
+        app.handle_nav(NavAction::Enter, false, t0);
+        assert!(app.tdp_expanded);
+        app.handle_nav(NavAction::Enter, false, t0);
+        assert!(!app.tdp_expanded);
+        // Esc closes once.
+        let cmds = app.handle_nav(NavAction::Close, false, t0);
+        assert_eq!(cmds, vec![IoCommand::Shutdown]);
+        assert!(app.handle_nav(NavAction::Close, false, t0).is_empty());
+        assert!(app.closing);
+    }
+
+    #[test]
+    fn expanded_rows_respect_selection_and_activation() {
+        let mut app = online();
+        let now = Instant::now();
+        app.handle_ui(UiAction::ToggleExpand, now);
+        assert_eq!(
+            app.row_list(),
+            vec![
+                Row::Preset,
+                Row::Tdp,
+                Row::Spl,
+                Row::Sppt,
+                Row::Fppt,
+                Row::Profile,
+                Row::Charge,
+                Row::SavePreset,
+                Row::AddPreset,
+                Row::DeletePreset
+            ]
+        );
+        // Navigate to Profile row: Preset(0) Tdp(1) Spl(2) Sppt(3) Fppt(4) Profile(5)
+        for _ in 0..5 {
+            app.handle_nav(NavAction::Down, false, now);
+        }
+        assert_eq!(app.current_row(), Row::Profile);
+        let cmds = app.handle_nav(NavAction::Right, false, now);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(app.profile, Profile::Performance);
+        // Charge row toggles between 80 and 100.
+        app.handle_nav(NavAction::Down, false, now);
+        assert_eq!(app.current_row(), Row::Charge);
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, now),
+            vec![IoCommand::SetChargeLimit(100)]
+        );
+    }
+
+    #[test]
+    fn input_ready_only_enables_intercept_after_success() {
+        let mut app = App::new();
+        let cmds = app.handle_input_ready(Err("no InputPlumber".into()));
+        assert!(cmds.is_empty());
+        assert!(matches!(app.gamepad_status, GamepadStatus::Unavailable(_)));
+        let cmds = app.handle_input_ready(Ok(()));
+        assert_eq!(cmds, vec![IoCommand::EnableIntercept]);
+        assert_eq!(app.gamepad_status, GamepadStatus::Ready);
+    }
+}

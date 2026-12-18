@@ -3,7 +3,7 @@
 //! Every path is relative to [`Sysfs::root`], so tests run against a fake tree.
 
 use std::{
-    io,
+    fs, io,
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -38,7 +38,11 @@ pub struct Watts {
 
 impl Watts {
     pub fn flat(watts: u32) -> Self {
-        Self { spl: watts, sppt: watts, fppt: watts }
+        Self {
+            spl: watts,
+            sppt: watts,
+            fppt: watts,
+        }
     }
 }
 
@@ -70,7 +74,9 @@ impl FromStr for Profile {
         Self::ALL
             .into_iter()
             .find(|p| p.as_str() == s.trim())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("unknown profile: {s}")))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("unknown profile: {s}"))
+            })
     }
 }
 
@@ -100,36 +106,141 @@ pub struct Config {
     pub active: Option<String>,
 }
 
+const MAX_PRESET_NAME_CHARS: usize = 24;
+const MAX_PRESETS: usize = 8;
+
 impl Default for Config {
     /// Presets "Silent" (10 W), "Performance" (15 W), "Turbo" (25 W), "Custom" (18 W); none active.
     fn default() -> Self {
-        todo!()
+        Self {
+            presets: vec![
+                Preset {
+                    name: "Silent".to_owned(),
+                    watts: Watts::flat(10),
+                    profile: Profile::LowPower,
+                },
+                Preset {
+                    name: "Performance".to_owned(),
+                    watts: Watts::flat(15),
+                    profile: Profile::Performance,
+                },
+                Preset {
+                    name: "Turbo".to_owned(),
+                    watts: Watts::flat(25),
+                    profile: Profile::Performance,
+                },
+                Preset {
+                    name: "Custom".to_owned(),
+                    watts: Watts::flat(18),
+                    profile: Profile::Balanced,
+                },
+            ],
+            active: None,
+        }
     }
 }
 
 impl Config {
     /// A missing file gives the default; a broken file is an error.
-    pub fn load(_path: &Path) -> io::Result<Self> {
-        todo!()
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(err),
+        };
+        toml::from_str(&text).map_err(|err| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("invalid config: {err}"))
+        })
     }
 
     /// Atomic (temporary file + rename), creating the parent directory.
-    pub fn save(&self, _path: &Path) -> io::Result<()> {
-        todo!()
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        let text = toml::to_string(self).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("serialize config: {err}"),
+            )
+        })?;
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = parent.join(format!(".{file_name}.tmp.{}.{unique}", std::process::id()));
+
+        let result = (|| {
+            fs::write(&tmp, text)?;
+            fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
     }
 
-    pub fn preset(&self, _name: &str) -> Option<&Preset> {
-        todo!()
+    pub fn preset(&self, name: &str) -> Option<&Preset> {
+        self.presets.iter().find(|p| p.name == name)
     }
 
     /// Adds or replaces by name. The name is 1..=24 characters after trimming; at most 8 presets.
-    pub fn upsert(&mut self, _preset: Preset) -> io::Result<()> {
-        todo!()
+    pub fn upsert(&mut self, mut preset: Preset) -> io::Result<()> {
+        let name = preset.name.trim().to_owned();
+        let len = name.chars().count();
+        if len == 0 || len > MAX_PRESET_NAME_CHARS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("preset name must be 1..={MAX_PRESET_NAME_CHARS} characters"),
+            ));
+        }
+        preset.name = name;
+
+        if let Some(slot) = self.presets.iter_mut().find(|p| p.name == preset.name) {
+            *slot = preset;
+            return Ok(());
+        }
+        if self.presets.len() >= MAX_PRESETS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("at most {MAX_PRESETS} presets are allowed"),
+            ));
+        }
+        self.presets.push(preset);
+        Ok(())
     }
 
     /// The last preset cannot be removed; removing the active one clears `active`.
-    pub fn remove(&mut self, _name: &str) -> io::Result<()> {
-        todo!()
+    pub fn remove(&mut self, name: &str) -> io::Result<()> {
+        let Some(index) = self.presets.iter().position(|p| p.name == name) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("unknown preset: {name}"),
+            ));
+        };
+        if self.presets.len() <= 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the last preset cannot be removed",
+            ));
+        }
+        let removed = self.presets.remove(index);
+        if self.active.as_deref() == Some(removed.name.as_str()) {
+            self.active = None;
+        }
+        Ok(())
     }
 }
 
@@ -149,38 +260,750 @@ impl Sysfs {
         Self { root: root.into() }
     }
 
+    fn power_limit_dir(&self, name: &str) -> PathBuf {
+        self.root
+            .join("class/firmware-attributes/asus-armoury/attributes")
+            .join(name)
+    }
+
+    fn battery_dirs(&self) -> Vec<PathBuf> {
+        let base = self.root.join("class/power_supply");
+        let Ok(entries) = fs::read_dir(&base) else {
+            return Vec::new();
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("BAT"))
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        dirs
+    }
+
+    fn find_battery_file(&self, file: &str) -> io::Result<PathBuf> {
+        self.battery_dirs()
+            .into_iter()
+            .map(|dir| dir.join(file))
+            .find(|path| path.exists())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no battery attribute {file} found"),
+                )
+            })
+    }
+
     /// `class/firmware-attributes/asus-armoury/attributes/<name>/{current,min,max}_value`, in [`LIMITS`] order.
     pub fn power_limits(&self) -> io::Result<[PowerLimit; 3]> {
-        todo!()
+        let read = |dir: &Path, file: &str| -> io::Result<u32> {
+            let path = dir.join(file);
+            let text = fs::read_to_string(&path)?;
+            text.trim().parse::<u32>().map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid value in {}: {err}", path.display()),
+                )
+            })
+        };
+
+        let mut limits = [PowerLimit {
+            current: 0,
+            min: 0,
+            max: 0,
+        }; 3];
+        for (slot, name) in limits.iter_mut().zip(LIMITS) {
+            let dir = self.power_limit_dir(name);
+            *slot = PowerLimit {
+                current: read(&dir, "current_value")?,
+                min: read(&dir, "min_value")?,
+                max: read(&dir, "max_value")?,
+            };
+        }
+        Ok(limits)
     }
 
     /// Clamps each value to its own range, keeps spl <= sppt <= fppt, writes, returns what was written.
-    pub fn set_power_limits(&self, _watts: Watts) -> io::Result<Watts> {
-        todo!()
+    pub fn set_power_limits(&self, watts: Watts) -> io::Result<Watts> {
+        let limits = self.power_limits()?;
+
+        // Clamp each limit to its own hardware range.
+        let spl = limits[0].clamp(watts.spl);
+        let sppt = limits[1].clamp(watts.sppt).max(spl).min(limits[1].max);
+        let fppt = limits[2].clamp(watts.fppt).max(sppt).min(limits[2].max);
+        let target = Watts { spl, sppt, fppt };
+        let current = [limits[0].current, limits[1].current, limits[2].current];
+        let wanted = [spl, sppt, fppt];
+
+        let write = |index: usize| -> io::Result<()> {
+            let path = self.power_limit_dir(LIMITS[index]).join("current_value");
+            fs::write(&path, format!("{}\n", wanted[index]))
+        };
+
+        // Safe order: lower limits before higher ones, then raise from the top down.
+        // This keeps current_spl <= current_sppt <= current_fppt throughout.
+        for i in 0..3 {
+            if wanted[i] < current[i] {
+                write(i)?;
+            }
+        }
+        for i in (0..3).rev() {
+            if wanted[i] > current[i] {
+                write(i)?;
+            }
+        }
+        Ok(target)
     }
 
     /// `firmware/acpi/platform_profile`
     pub fn profile(&self) -> io::Result<Profile> {
-        todo!()
+        let path = self.root.join("firmware/acpi/platform_profile");
+        let text = fs::read_to_string(&path)?;
+        text.parse()
     }
 
-    pub fn set_profile(&self, _profile: Profile) -> io::Result<()> {
-        todo!()
+    pub fn set_profile(&self, profile: Profile) -> io::Result<()> {
+        let path = self.root.join("firmware/acpi/platform_profile");
+        fs::write(&path, format!("{}\n", profile.as_str()))
     }
 
     /// `class/power_supply/BAT*/charge_control_end_threshold`
     pub fn charge_limit(&self) -> io::Result<u8> {
-        todo!()
+        let path = self.find_battery_file("charge_control_end_threshold")?;
+        let text = fs::read_to_string(&path)?;
+        text.trim().parse::<u8>().map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid charge limit in {}: {err}", path.display()),
+            )
+        })
     }
 
     /// Rejects values outside [`CHARGE_LIMIT_RANGE`].
-    pub fn set_charge_limit(&self, _percent: u8) -> io::Result<()> {
-        todo!()
+    pub fn set_charge_limit(&self, percent: u8) -> io::Result<()> {
+        if !CHARGE_LIMIT_RANGE.contains(&percent) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "charge limit must be {}..={}",
+                    CHARGE_LIMIT_RANGE.start(),
+                    CHARGE_LIMIT_RANGE.end()
+                ),
+            ));
+        }
+        let path = self.find_battery_file("charge_control_end_threshold")?;
+        fs::write(&path, format!("{percent}\n"))
     }
 
     /// hwmon by `name` (`amdgpu`: power1_average in uW, temp1_input in m°C; `asus`: fan*_input),
     /// `class/power_supply/BAT*` (capacity, power_now in uW) and `AC*/online`.
     pub fn telemetry(&self) -> Telemetry {
-        todo!()
+        let mut telemetry = Telemetry::default();
+
+        if let Ok(entries) = fs::read_dir(self.root.join("class/hwmon")) {
+            let mut hwmons: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            hwmons.sort();
+
+            for dir in hwmons {
+                let Some(name) = read_trimmed(&dir.join("name")) else {
+                    continue;
+                };
+                match name.as_str() {
+                    "amdgpu" => {
+                        if telemetry.apu_watts.is_none()
+                            && let Some(uw) = read_f32(&dir.join("power1_average"))
+                        {
+                            telemetry.apu_watts = Some(uw / 1_000_000.0);
+                        }
+                        if telemetry.temp_c.is_none()
+                            && let Some(mc) = read_f32(&dir.join("temp1_input"))
+                        {
+                            telemetry.temp_c = Some(mc / 1000.0);
+                        }
+                    }
+                    "asus" => {
+                        let mut fans: Vec<(u32, u32)> = Vec::new();
+                        if let Ok(files) = fs::read_dir(&dir) {
+                            for entry in files.filter_map(|e| e.ok()) {
+                                let file_name = entry.file_name();
+                                let file_name = file_name.to_string_lossy();
+                                let Some(index) = fan_index(&file_name) else {
+                                    continue;
+                                };
+                                if let Some(rpm) = read_u32(&entry.path()) {
+                                    fans.push((index, rpm));
+                                }
+                            }
+                        }
+                        fans.sort_by_key(|(index, _)| *index);
+                        telemetry
+                            .fan_rpm
+                            .extend(fans.into_iter().map(|(_, rpm)| rpm));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        for dir in self.battery_dirs() {
+            if telemetry.battery_percent.is_none()
+                && let Some(value) = read_trimmed(&dir.join("capacity"))
+            {
+                telemetry.battery_percent = value.parse::<u8>().ok().or_else(|| {
+                    value
+                        .parse::<f32>()
+                        .ok()
+                        .map(|v| v.round().clamp(0.0, 100.0) as u8)
+                });
+            }
+            if telemetry.battery_watts.is_none()
+                && let Some(uw) = read_f32(&dir.join("power_now"))
+            {
+                telemetry.battery_watts = Some(uw / 1_000_000.0);
+            }
+        }
+
+        if let Ok(entries) = fs::read_dir(self.root.join("class/power_supply")) {
+            let mut paths: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .map(|n| n.to_string_lossy().starts_with("AC"))
+                            .unwrap_or(false)
+                })
+                .collect();
+            paths.sort();
+            for dir in paths {
+                if let Some(value) = read_trimmed(&dir.join("online")) {
+                    telemetry.on_ac = match value.as_str() {
+                        "1" => Some(true),
+                        "0" => Some(false),
+                        _ => None,
+                    };
+                    if telemetry.on_ac.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        telemetry
+    }
+}
+
+fn read_trimmed(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_f32(path: &Path) -> Option<f32> {
+    read_trimmed(path)?
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+}
+
+fn read_u32(path: &Path) -> Option<u32> {
+    read_trimmed(path)?.parse::<u32>().ok()
+}
+
+/// Matches `fan<N>_input` and returns its numeric index.
+fn fan_index(file_name: &str) -> Option<u32> {
+    let rest = file_name.strip_prefix("fan")?.strip_suffix("_input")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u32>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(test: &str) -> Self {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("deckpanel-core-{test}-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_file(path: &Path, contents: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, contents).unwrap();
+    }
+
+    fn make_limits(root: &Path, min: [u32; 3], cur: [u32; 3], max: [u32; 3]) {
+        for i in 0..3 {
+            let dir = root
+                .join("class/firmware-attributes/asus-armoury/attributes")
+                .join(LIMITS[i]);
+            write_file(&dir.join("min_value"), &format!("{}\n", min[i]));
+            write_file(&dir.join("current_value"), &format!("{}\n", cur[i]));
+            write_file(&dir.join("max_value"), &format!("{}\n", max[i]));
+        }
+    }
+
+    fn read_current_limits(root: &Path) -> [u32; 3] {
+        let sysfs = Sysfs::new(root);
+        let limits = sysfs.power_limits().unwrap();
+        [limits[0].current, limits[1].current, limits[2].current]
+    }
+
+    #[test]
+    fn power_limits_read_in_order() {
+        let tmp = TempDir::new("limits-read");
+        make_limits(&tmp.path, [7, 15, 15], [10, 18, 22], [25, 30, 35]);
+        let limits = Sysfs::new(&tmp.path).power_limits().unwrap();
+        assert_eq!(
+            limits,
+            [
+                PowerLimit {
+                    current: 10,
+                    min: 7,
+                    max: 25
+                },
+                PowerLimit {
+                    current: 18,
+                    min: 15,
+                    max: 30
+                },
+                PowerLimit {
+                    current: 22,
+                    min: 15,
+                    max: 35
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn power_limits_missing_file_is_error() {
+        let tmp = TempDir::new("limits-missing");
+        make_limits(&tmp.path, [7, 15, 15], [10, 18, 22], [25, 30, 35]);
+        fs::remove_file(
+            tmp.path
+                .join("class/firmware-attributes/asus-armoury/attributes/ppt_pl2_sppt/max_value"),
+        )
+        .unwrap();
+        let err = Sysfs::new(&tmp.path).power_limits().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn set_power_limits_clamps_each_limit_independently() {
+        let tmp = TempDir::new("limits-clamp");
+        make_limits(&tmp.path, [7, 15, 15], [10, 18, 22], [25, 30, 35]);
+        let sysfs = Sysfs::new(&tmp.path);
+
+        let applied = sysfs
+            .set_power_limits(Watts {
+                spl: 1,
+                sppt: 20,
+                fppt: 99,
+            })
+            .unwrap();
+        assert_eq!(
+            applied,
+            Watts {
+                spl: 7,
+                sppt: 20,
+                fppt: 35
+            }
+        );
+        assert_eq!(read_current_limits(&tmp.path), [7, 20, 35]);
+
+        let applied = sysfs
+            .set_power_limits(Watts {
+                spl: 40,
+                sppt: 40,
+                fppt: 40,
+            })
+            .unwrap();
+        assert_eq!(
+            applied,
+            Watts {
+                spl: 25,
+                sppt: 30,
+                fppt: 35
+            }
+        );
+        assert_eq!(read_current_limits(&tmp.path), [25, 30, 35]);
+    }
+
+    #[test]
+    fn set_power_limits_raises_higher_limits_to_preserve_order() {
+        let tmp = TempDir::new("limits-order");
+        make_limits(&tmp.path, [7, 15, 15], [10, 18, 22], [25, 30, 35]);
+        let sysfs = Sysfs::new(&tmp.path);
+
+        // spl is raised only to sppt's clamp, sppt only to fppt's clamp.
+        let applied = sysfs
+            .set_power_limits(Watts {
+                spl: 22,
+                sppt: 20,
+                fppt: 18,
+            })
+            .unwrap();
+        assert_eq!(
+            applied,
+            Watts {
+                spl: 22,
+                sppt: 22,
+                fppt: 22
+            }
+        );
+        assert_eq!(read_current_limits(&tmp.path), [22, 22, 22]);
+
+        let applied = sysfs
+            .set_power_limits(Watts {
+                spl: 10,
+                sppt: 10,
+                fppt: 10,
+            })
+            .unwrap();
+        assert_eq!(
+            applied,
+            Watts {
+                spl: 10,
+                sppt: 15,
+                fppt: 15
+            }
+        );
+        assert_eq!(read_current_limits(&tmp.path), [10, 15, 15]);
+
+        let applied = sysfs
+            .set_power_limits(Watts {
+                spl: 9,
+                sppt: 20,
+                fppt: 20,
+            })
+            .unwrap();
+        assert_eq!(
+            applied,
+            Watts {
+                spl: 9,
+                sppt: 20,
+                fppt: 20
+            }
+        );
+        assert_eq!(read_current_limits(&tmp.path), [9, 20, 20]);
+    }
+
+    #[test]
+    fn set_power_limits_write_failure_propagates() {
+        let tmp = TempDir::new("limits-write-fail");
+        make_limits(&tmp.path, [7, 15, 15], [10, 18, 22], [25, 30, 35]);
+        let sysfs = Sysfs::new(&tmp.path);
+        // Removing a limit directory makes the write fail instead of panicking.
+        fs::remove_dir_all(
+            tmp.path
+                .join("class/firmware-attributes/asus-armoury/attributes/ppt_pl3_fppt"),
+        )
+        .unwrap();
+        let err = sysfs.set_power_limits(Watts::flat(20)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn profile_reads_and_writes_supported_names() {
+        let tmp = TempDir::new("profile");
+        write_file(
+            &tmp.path.join("firmware/acpi/platform_profile"),
+            "balanced\n",
+        );
+        let sysfs = Sysfs::new(&tmp.path);
+        assert_eq!(sysfs.profile().unwrap(), Profile::Balanced);
+
+        for profile in Profile::ALL {
+            sysfs.set_profile(profile).unwrap();
+            assert_eq!(sysfs.profile().unwrap(), profile);
+        }
+
+        write_file(&tmp.path.join("firmware/acpi/platform_profile"), "bogus\n");
+        assert_eq!(
+            sysfs.profile().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn charge_limit_round_trips_and_rejects_out_of_range() {
+        let tmp = TempDir::new("charge");
+        let threshold = tmp
+            .path
+            .join("class/power_supply/BAT0/charge_control_end_threshold");
+        write_file(&threshold, "80\n");
+        let sysfs = Sysfs::new(&tmp.path);
+        assert_eq!(sysfs.charge_limit().unwrap(), 80);
+
+        sysfs.set_charge_limit(40).unwrap();
+        assert_eq!(sysfs.charge_limit().unwrap(), 40);
+        sysfs.set_charge_limit(100).unwrap();
+        assert_eq!(sysfs.charge_limit().unwrap(), 100);
+
+        for bad in [0, 39, 101, 255] {
+            let err = sysfs.set_charge_limit(bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(sysfs.charge_limit().unwrap(), 100);
+        }
+    }
+
+    #[test]
+    fn charge_limit_missing_battery_is_error() {
+        let tmp = TempDir::new("charge-missing");
+        let sysfs = Sysfs::new(&tmp.path);
+        assert_eq!(
+            sysfs.charge_limit().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            sysfs.set_charge_limit(80).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn config_default_has_expected_presets() {
+        let config = Config::default();
+        assert_eq!(config.active, None);
+        let names: Vec<_> = config.presets.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Silent", "Performance", "Turbo", "Custom"]);
+        assert_eq!(config.preset("Silent").unwrap().watts, Watts::flat(10));
+        assert_eq!(config.preset("Performance").unwrap().watts, Watts::flat(15));
+        assert_eq!(config.preset("Turbo").unwrap().watts, Watts::flat(25));
+        assert_eq!(config.preset("Custom").unwrap().watts, Watts::flat(18));
+    }
+
+    #[test]
+    fn config_load_missing_returns_default() {
+        let tmp = TempDir::new("config-missing");
+        let config = Config::load(&tmp.path.join("does-not-exist.toml")).unwrap();
+        assert_eq!(config, Config::default());
+    }
+
+    #[test]
+    fn config_load_broken_is_error() {
+        let tmp = TempDir::new("config-broken");
+        let path = tmp.path.join("config.toml");
+        write_file(&path, "this is not = [valid toml");
+        let err = Config::load(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn config_save_and_load_round_trip_creates_parent() {
+        let tmp = TempDir::new("config-roundtrip");
+        let path = tmp.path.join("nested/dir/config.toml");
+        let mut config = Config {
+            active: Some("Turbo".to_owned()),
+            ..Default::default()
+        };
+        config
+            .upsert(Preset {
+                name: "Mine".to_owned(),
+                watts: Watts {
+                    spl: 8,
+                    sppt: 12,
+                    fppt: 20,
+                },
+                profile: Profile::LowPower,
+            })
+            .unwrap();
+
+        config.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), config);
+
+        // No temp files left next to the target.
+        let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn config_upsert_replaces_trims_and_validates() {
+        let mut config = Config::default();
+        config
+            .upsert(Preset {
+                name: "  Turbo  ".to_owned(),
+                watts: Watts::flat(27),
+                profile: Profile::Balanced,
+            })
+            .unwrap();
+        assert_eq!(config.presets.len(), 4);
+        let turbo = config.preset("Turbo").unwrap();
+        assert_eq!(turbo.watts, Watts::flat(27));
+        assert_eq!(turbo.profile, Profile::Balanced);
+
+        for bad_name in ["", "   ", &"x".repeat(25)] {
+            let err = config
+                .upsert(Preset {
+                    name: bad_name.to_owned(),
+                    watts: Watts::flat(10),
+                    profile: Profile::Balanced,
+                })
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        // 24 characters is allowed.
+        config
+            .upsert(Preset {
+                name: "y".repeat(24),
+                watts: Watts::flat(10),
+                profile: Profile::Balanced,
+            })
+            .unwrap();
+        assert_eq!(config.presets.len(), 5);
+
+        while config.presets.len() < MAX_PRESETS {
+            let n = config.presets.len();
+            config
+                .upsert(Preset {
+                    name: format!("P{n}"),
+                    watts: Watts::flat(10),
+                    profile: Profile::Balanced,
+                })
+                .unwrap();
+        }
+        let err = config
+            .upsert(Preset {
+                name: "TooMany".to_owned(),
+                watts: Watts::flat(10),
+                profile: Profile::Balanced,
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Replacing an existing preset at the cap still works.
+        config
+            .upsert(Preset {
+                name: "P7".to_owned(),
+                watts: Watts::flat(11),
+                profile: Profile::Performance,
+            })
+            .unwrap();
+        assert_eq!(config.presets.len(), MAX_PRESETS);
+        assert_eq!(config.preset("P7").unwrap().watts, Watts::flat(11));
+    }
+
+    #[test]
+    fn config_remove_clears_active_and_keeps_last() {
+        let mut config = Config {
+            active: Some("Turbo".to_owned()),
+            ..Default::default()
+        };
+        config.remove("Turbo").unwrap();
+        assert!(config.preset("Turbo").is_none());
+        assert_eq!(config.active, None);
+        assert_eq!(
+            config.remove("Turbo").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        config.remove("Silent").unwrap();
+        config.remove("Performance").unwrap();
+        assert_eq!(config.presets.len(), 1);
+        let err = config.remove("Custom").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(config.presets.len(), 1);
+    }
+
+    #[test]
+    fn telemetry_reads_all_sensors() {
+        let tmp = TempDir::new("telemetry-full");
+        let root = &tmp.path;
+        write_file(&root.join("class/hwmon/hwmon0/name"), "amdgpu\n");
+        write_file(
+            &root.join("class/hwmon/hwmon0/power1_average"),
+            "12500000\n",
+        );
+        write_file(&root.join("class/hwmon/hwmon0/temp1_input"), "64500\n");
+        write_file(&root.join("class/hwmon/hwmon1/name"), "asus\n");
+        write_file(&root.join("class/hwmon/hwmon1/fan2_input"), "2400\n");
+        write_file(&root.join("class/hwmon/hwmon1/fan1_input"), "1800\n");
+        write_file(&root.join("class/hwmon/hwmon1/fan1_label"), "cpu\n");
+        write_file(&root.join("class/power_supply/BAT0/capacity"), "73\n");
+        write_file(&root.join("class/power_supply/BAT0/power_now"), "8200000\n");
+        write_file(&root.join("class/power_supply/AC0/online"), "1\n");
+
+        let telemetry = Sysfs::new(root).telemetry();
+        assert_eq!(telemetry.apu_watts, Some(12.5));
+        assert_eq!(telemetry.temp_c, Some(64.5));
+        assert_eq!(telemetry.battery_percent, Some(73));
+        assert_eq!(telemetry.battery_watts, Some(8.2));
+        assert_eq!(telemetry.on_ac, Some(true));
+        assert_eq!(telemetry.fan_rpm, vec![1800, 2400]);
+    }
+
+    #[test]
+    fn telemetry_missing_sensors_are_none_not_errors() {
+        let tmp = TempDir::new("telemetry-missing");
+        let root = &tmp.path;
+        // hwmon exists but has no name, and asus has no fan files.
+        write_file(&root.join("class/hwmon/hwmon0/temp1_input"), "50000\n");
+        write_file(&root.join("class/hwmon/hwmon1/name"), "asus\n");
+        write_file(
+            &root.join("class/power_supply/BAT0/model_name"),
+            "battery\n",
+        );
+
+        let telemetry = Sysfs::new(root).telemetry();
+        assert_eq!(telemetry, Telemetry::default());
+
+        // No sysfs tree at all.
+        let empty = TempDir::new("telemetry-empty");
+        let telemetry = Sysfs::new(&empty.path).telemetry();
+        assert_eq!(telemetry, Telemetry::default());
+    }
+
+    #[test]
+    fn telemetry_partial_sensors_and_ac_off() {
+        let tmp = TempDir::new("telemetry-partial");
+        let root = &tmp.path;
+        write_file(&root.join("class/hwmon/hwmon0/name"), "amdgpu\n");
+        write_file(
+            &root.join("class/hwmon/hwmon0/temp1_input"),
+            "not-a-number\n",
+        );
+        write_file(&root.join("class/power_supply/BAT0/capacity"), "55\n");
+        write_file(&root.join("class/power_supply/AC1/online"), "0\n");
+
+        let telemetry = Sysfs::new(root).telemetry();
+        assert_eq!(telemetry.apu_watts, None);
+        assert_eq!(telemetry.temp_c, None);
+        assert_eq!(telemetry.battery_percent, Some(55));
+        assert_eq!(telemetry.battery_watts, None);
+        assert_eq!(telemetry.on_ac, Some(false));
+        assert!(telemetry.fan_rpm.is_empty());
     }
 }

@@ -1,0 +1,729 @@
+use std::{io, path::PathBuf, time::Duration};
+
+use deckpanel_core::{CHARGE_LIMIT_RANGE, Config, Preset, Profile, Sysfs, Watts};
+use deckpanel_ipc::{LimitDto, PresetDto, State};
+use futures_util::lock::Mutex;
+
+use crate::{
+    signals::sleep,
+    traits::{Authorizer, InterceptBackend, ProfileBackend},
+};
+
+/// How long to wait after changing the platform profile before writing power limits again.
+const PROFILE_SETTLE: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceError {
+    Denied,
+    InvalidInput(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for ServiceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServiceError::Denied => f.write_str("authorization denied"),
+            ServiceError::InvalidInput(msg) | ServiceError::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for ServiceError {}
+
+impl From<ServiceError> for zbus::fdo::Error {
+    fn from(err: ServiceError) -> Self {
+        match err {
+            ServiceError::Denied => {
+                zbus::fdo::Error::AccessDenied("polkit authorization denied".into())
+            }
+            ServiceError::InvalidInput(msg) => zbus::fdo::Error::InvalidArgs(msg),
+            ServiceError::Failed(msg) => zbus::fdo::Error::Failed(msg),
+        }
+    }
+}
+
+fn io_error(err: io::Error) -> ServiceError {
+    if err.kind() == io::ErrorKind::InvalidInput {
+        ServiceError::InvalidInput(err.to_string())
+    } else {
+        ServiceError::Failed(err.to_string())
+    }
+}
+
+struct Inner {
+    config: Config,
+    /// Last limits we applied (or read at startup), restored after a profile change.
+    limits: Option<Watts>,
+    /// Unique bus name of the client that enabled input intercept.
+    intercept_owner: Option<String>,
+}
+
+pub struct Service {
+    sysfs: Sysfs,
+    config_path: PathBuf,
+    authorizer: Box<dyn Authorizer>,
+    profile: Box<dyn ProfileBackend>,
+    intercept: Box<dyn InterceptBackend>,
+    profile_settle: Duration,
+    inner: Mutex<Inner>,
+}
+
+impl Service {
+    pub fn load(
+        sysfs: Sysfs,
+        config_path: PathBuf,
+        authorizer: Box<dyn Authorizer>,
+        profile: Box<dyn ProfileBackend>,
+        intercept: Box<dyn InterceptBackend>,
+    ) -> io::Result<Self> {
+        let config = Config::load(&config_path)?;
+        let limits = sysfs.power_limits().ok().map(|limits| Watts {
+            spl: limits[0].current,
+            sppt: limits[1].current,
+            fppt: limits[2].current,
+        });
+        Ok(Self {
+            sysfs,
+            config_path,
+            authorizer,
+            profile,
+            intercept,
+            profile_settle: PROFILE_SETTLE,
+            inner: Mutex::new(Inner {
+                config,
+                limits,
+                intercept_owner: None,
+            }),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn with_profile_settle(mut self, settle: Duration) -> Self {
+        self.profile_settle = settle;
+        self
+    }
+
+    async fn authorize(&self, sender: &str) -> Result<(), ServiceError> {
+        if sender.is_empty() || !self.authorizer.authorize(sender).await {
+            return Err(ServiceError::Denied);
+        }
+        Ok(())
+    }
+
+    pub async fn get_state(&self) -> Result<State, ServiceError> {
+        let limits = self.sysfs.power_limits().map_err(io_error)?;
+        let profile = self
+            .sysfs
+            .profile()
+            .map(|p| p.as_str().to_owned())
+            .unwrap_or_default();
+        let charge_limit = self.sysfs.charge_limit().unwrap_or(0);
+        let inner = self.inner.lock().await;
+        let active_preset = inner
+            .config
+            .active
+            .as_deref()
+            .filter(|name| inner.config.preset(name).is_some())
+            .unwrap_or("")
+            .to_owned();
+        Ok(State {
+            limits: limits.iter().map(|l| LimitDto::from(*l)).collect(),
+            profile,
+            charge_limit,
+            presets: inner.config.presets.iter().map(PresetDto::from).collect(),
+            active_preset,
+        })
+    }
+
+    pub async fn set_tdp(&self, sender: &str, watts: u32) -> Result<(u32, u32, u32), ServiceError> {
+        self.set_limits(sender, Watts::flat(watts)).await
+    }
+
+    pub async fn set_power_limits(
+        &self,
+        sender: &str,
+        spl: u32,
+        sppt: u32,
+        fppt: u32,
+    ) -> Result<(u32, u32, u32), ServiceError> {
+        self.set_limits(sender, Watts { spl, sppt, fppt }).await
+    }
+
+    async fn set_limits(
+        &self,
+        sender: &str,
+        watts: Watts,
+    ) -> Result<(u32, u32, u32), ServiceError> {
+        self.authorize(sender).await?;
+        let mut inner = self.inner.lock().await;
+        let applied = self.sysfs.set_power_limits(watts).map_err(io_error)?;
+        inner.limits = Some(applied);
+        inner.config.active = None;
+        inner.config.save(&self.config_path).map_err(io_error)?;
+        Ok((applied.spl, applied.sppt, applied.fppt))
+    }
+
+    pub async fn set_profile(&self, sender: &str, profile: &str) -> Result<(), ServiceError> {
+        self.authorize(sender).await?;
+        let profile: Profile = profile.parse().map_err(io_error)?;
+        let mut inner = self.inner.lock().await;
+        let limits = match inner.limits {
+            Some(limits) => Some(limits),
+            None => self.sysfs.power_limits().ok().map(|limits| Watts {
+                spl: limits[0].current,
+                sppt: limits[1].current,
+                fppt: limits[2].current,
+            }),
+        };
+        self.profile.set_profile(profile).await.map_err(io_error)?;
+        sleep(self.profile_settle).await;
+        if let Some(limits) = limits {
+            let applied = self.sysfs.set_power_limits(limits).map_err(io_error)?;
+            inner.limits = Some(applied);
+        }
+        inner.config.active = None;
+        inner.config.save(&self.config_path).map_err(io_error)?;
+        Ok(())
+    }
+
+    pub async fn set_charge_limit(&self, sender: &str, percent: u8) -> Result<(), ServiceError> {
+        self.authorize(sender).await?;
+        if !CHARGE_LIMIT_RANGE.contains(&percent) {
+            return Err(ServiceError::InvalidInput(format!(
+                "charge limit must be {}..={}",
+                CHARGE_LIMIT_RANGE.start(),
+                CHARGE_LIMIT_RANGE.end()
+            )));
+        }
+        let _inner = self.inner.lock().await;
+        self.sysfs.set_charge_limit(percent).map_err(io_error)
+    }
+
+    pub async fn apply_preset(&self, sender: &str, name: &str) -> Result<(), ServiceError> {
+        self.authorize(sender).await?;
+        let mut inner = self.inner.lock().await;
+        let preset = inner
+            .config
+            .preset(name)
+            .cloned()
+            .ok_or_else(|| ServiceError::InvalidInput(format!("unknown preset: {name}")))?;
+        self.apply_preset_locked(&mut inner, &preset).await?;
+        inner.config.active = Some(preset.name);
+        inner.config.save(&self.config_path).map_err(io_error)?;
+        Ok(())
+    }
+
+    async fn apply_preset_locked(
+        &self,
+        inner: &mut Inner,
+        preset: &Preset,
+    ) -> Result<(), ServiceError> {
+        // Profile first: the firmware may reset limits when the profile changes.
+        self.profile
+            .set_profile(preset.profile)
+            .await
+            .map_err(io_error)?;
+        sleep(self.profile_settle).await;
+        let applied = self
+            .sysfs
+            .set_power_limits(preset.watts)
+            .map_err(io_error)?;
+        inner.limits = Some(applied);
+        Ok(())
+    }
+
+    pub async fn save_preset(&self, sender: &str, preset: PresetDto) -> Result<(), ServiceError> {
+        self.authorize(sender).await?;
+        let preset = Preset::try_from(preset).map_err(io_error)?;
+        let mut inner = self.inner.lock().await;
+        inner.config.upsert(preset).map_err(io_error)?;
+        inner.config.save(&self.config_path).map_err(io_error)?;
+        Ok(())
+    }
+
+    pub async fn delete_preset(&self, sender: &str, name: &str) -> Result<(), ServiceError> {
+        self.authorize(sender).await?;
+        let mut inner = self.inner.lock().await;
+        inner.config.remove(name).map_err(io_error)?;
+        if inner.config.active.as_deref() == Some(name) {
+            inner.config.active = None;
+        }
+        inner.config.save(&self.config_path).map_err(io_error)?;
+        Ok(())
+    }
+
+    pub async fn set_input_intercept(
+        &self,
+        sender: &str,
+        enabled: bool,
+    ) -> Result<(), ServiceError> {
+        self.authorize(sender).await?;
+        let mut inner = self.inner.lock().await;
+        self.intercept
+            .set_intercept(enabled)
+            .await
+            .map_err(io_error)?;
+        inner.intercept_owner = if enabled {
+            Some(sender.to_owned())
+        } else {
+            None
+        };
+        Ok(())
+    }
+
+    /// Called when a bus name loses its owner. Releases intercept if it was our caller.
+    pub async fn on_name_owner_changed(&self, name: &str, new_owner: &str) -> io::Result<()> {
+        if !new_owner.is_empty() {
+            return Ok(());
+        }
+        let mut inner = self.inner.lock().await;
+        if inner.intercept_owner.as_deref() == Some(name) {
+            let result = self.intercept.set_intercept(false).await;
+            inner.intercept_owner = None;
+            result
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Re-applies the active preset after boot or resume, without asking polkit.
+    pub async fn restore_active(&self) -> Result<(), ServiceError> {
+        let mut inner = self.inner.lock().await;
+        let Some(name) = inner.config.active.clone() else {
+            return Ok(());
+        };
+        let Some(preset) = inner.config.preset(&name).cloned() else {
+            return Ok(());
+        };
+        self.apply_preset_locked(&mut inner, &preset).await
+    }
+
+    /// Releases InputPlumber intercept mode on daemon shutdown.
+    pub async fn shutdown(&self) -> io::Result<()> {
+        let mut inner = self.inner.lock().await;
+        let was_enabled = inner.intercept_owner.take().is_some();
+        if was_enabled {
+            self.intercept.set_intercept(false).await
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::{
+            Arc, Mutex as StdMutex,
+            atomic::{AtomicU64, Ordering},
+        },
+    };
+
+    use deckpanel_core::{LIMITS, PowerLimit};
+
+    use super::*;
+    use crate::traits::BoxFuture;
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "deckpaneld-test-{}-{}",
+                std::process::id(),
+                NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_file(root: &Path, rel: &str, contents: &str) {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, contents).unwrap();
+    }
+
+    fn fake_sysfs(root: &Path) {
+        let base = "class/firmware-attributes/asus-armoury/attributes";
+        for name in LIMITS {
+            let dir = format!("{base}/{name}");
+            write_file(root, &format!("{dir}/current_value"), "12\n");
+            write_file(root, &format!("{dir}/min_value"), "5\n");
+            write_file(root, &format!("{dir}/max_value"), "30\n");
+        }
+        write_file(root, "firmware/acpi/platform_profile", "balanced\n");
+        write_file(
+            root,
+            "class/power_supply/BAT0/charge_control_end_threshold",
+            "80\n",
+        );
+    }
+
+    struct MockAuth {
+        allow: bool,
+        calls: Arc<StdMutex<Vec<String>>>,
+    }
+
+    impl Authorizer for MockAuth {
+        fn authorize<'a>(&'a self, sender: &'a str) -> BoxFuture<'a, bool> {
+            let sender = sender.to_owned();
+            let calls = self.calls.clone();
+            let allow = self.allow;
+            Box::pin(async move {
+                calls.lock().unwrap().push(sender);
+                allow
+            })
+        }
+    }
+
+    struct MockProfile {
+        calls: Arc<StdMutex<Vec<Profile>>>,
+        sysfs: Sysfs,
+        /// Simulates firmware wiping limits when the profile changes.
+        reset_to: Option<Watts>,
+    }
+
+    impl ProfileBackend for MockProfile {
+        fn set_profile<'a>(&'a self, profile: Profile) -> BoxFuture<'a, io::Result<()>> {
+            let calls = self.calls.clone();
+            let sysfs = self.sysfs.clone();
+            let reset_to = self.reset_to;
+            Box::pin(async move {
+                calls.lock().unwrap().push(profile);
+                if let Some(watts) = reset_to {
+                    sysfs.set_power_limits(watts)?;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    struct MockIntercept {
+        calls: Arc<StdMutex<Vec<bool>>>,
+        fail: bool,
+    }
+
+    impl InterceptBackend for MockIntercept {
+        fn set_intercept<'a>(&'a self, enabled: bool) -> BoxFuture<'a, io::Result<()>> {
+            let calls = self.calls.clone();
+            let fail = self.fail;
+            Box::pin(async move {
+                calls.lock().unwrap().push(enabled);
+                if fail {
+                    Err(io::Error::other("InputPlumber unavailable"))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    struct Env {
+        _dir: TempDir,
+        sysfs: Sysfs,
+        config_path: PathBuf,
+        allow: bool,
+        reset_to: Option<Watts>,
+        intercept_fail: bool,
+        auth_calls: Arc<StdMutex<Vec<String>>>,
+        profile_calls: Arc<StdMutex<Vec<Profile>>>,
+        intercept_calls: Arc<StdMutex<Vec<bool>>>,
+    }
+
+    impl Env {
+        fn new() -> Self {
+            let dir = TempDir::new();
+            fake_sysfs(dir.path());
+            Self {
+                sysfs: Sysfs::new(dir.path()),
+                config_path: dir.path().join("var/lib/deckpanel/config.toml"),
+                _dir: dir,
+                allow: true,
+                reset_to: None,
+                intercept_fail: false,
+                auth_calls: Arc::new(StdMutex::new(Vec::new())),
+                profile_calls: Arc::new(StdMutex::new(Vec::new())),
+                intercept_calls: Arc::new(StdMutex::new(Vec::new())),
+            }
+        }
+
+        fn service(&self) -> Service {
+            let auth = MockAuth {
+                allow: self.allow,
+                calls: self.auth_calls.clone(),
+            };
+            let profile = MockProfile {
+                calls: self.profile_calls.clone(),
+                sysfs: self.sysfs.clone(),
+                reset_to: self.reset_to,
+            };
+            let intercept = MockIntercept {
+                calls: self.intercept_calls.clone(),
+                fail: self.intercept_fail,
+            };
+            Service::load(
+                self.sysfs.clone(),
+                self.config_path.clone(),
+                Box::new(auth),
+                Box::new(profile),
+                Box::new(intercept),
+            )
+            .unwrap()
+            .with_profile_settle(Duration::ZERO)
+        }
+    }
+
+    fn test_preset() -> PresetDto {
+        PresetDto {
+            name: "Test".into(),
+            spl: 11,
+            sppt: 12,
+            fppt: 13,
+            profile: "balanced".into(),
+        }
+    }
+
+    fn current_limits(sysfs: &Sysfs) -> [PowerLimit; 3] {
+        sysfs.power_limits().unwrap()
+    }
+
+    #[test]
+    fn unauthorized_changes_are_denied_before_touching_hardware() {
+        let mut env = Env::new();
+        env.allow = false;
+        let service = env.service();
+        let err = zbus::block_on(service.set_tdp(":1.9", 20)).unwrap_err();
+        assert_eq!(err, ServiceError::Denied);
+        assert_eq!(current_limits(&env.sysfs)[0].current, 12);
+        assert_eq!(env.auth_calls.lock().unwrap().as_slice(), [":1.9"]);
+
+        // Invalid input is still denied first when authorization fails.
+        let err = zbus::block_on(service.set_profile(":1.9", "nonsense")).unwrap_err();
+        assert_eq!(err, ServiceError::Denied);
+    }
+
+    #[test]
+    fn set_tdp_writes_clamped_limits_and_clears_active() {
+        let env = Env::new();
+        let service = env.service();
+        zbus::block_on(service.save_preset(":1.1", test_preset())).unwrap();
+        zbus::block_on(service.apply_preset(":1.1", "Test")).unwrap();
+        assert_eq!(
+            zbus::block_on(service.get_state()).unwrap().active_preset,
+            "Test"
+        );
+
+        let applied = zbus::block_on(service.set_tdp(":1.1", 100)).unwrap();
+        assert_eq!(applied, (30, 30, 30));
+        let state = zbus::block_on(service.get_state()).unwrap();
+        assert_eq!(state.active_preset, "");
+        assert_eq!(state.limits[0].current, 30);
+
+        let applied = zbus::block_on(service.set_power_limits(":1.1", 20, 21, 22)).unwrap();
+        assert_eq!(applied, (20, 21, 22));
+        assert_eq!(current_limits(&env.sysfs)[2].current, 22);
+    }
+
+    #[test]
+    fn set_profile_reapplies_last_limits_and_clears_active() {
+        let mut env = Env::new();
+        env.reset_to = Some(Watts::flat(5));
+        let service = env.service();
+        zbus::block_on(service.save_preset(":1.1", test_preset())).unwrap();
+        zbus::block_on(service.apply_preset(":1.1", "Test")).unwrap();
+
+        zbus::block_on(service.set_profile(":1.1", "performance")).unwrap();
+        let calls = env.profile_calls.lock().unwrap().clone();
+        assert_eq!(*calls.last().unwrap(), Profile::Performance);
+        // The mock wiped limits on profile change; the daemon restored the last ones.
+        let limits = current_limits(&env.sysfs);
+        assert_eq!(
+            (limits[0].current, limits[1].current, limits[2].current),
+            (11, 12, 13)
+        );
+        let state = zbus::block_on(service.get_state()).unwrap();
+        assert_eq!(state.active_preset, "");
+        assert_eq!(state.profile, "balanced");
+
+        assert_eq!(
+            zbus::block_on(service.set_profile(":1.1", "bogus")).unwrap_err(),
+            ServiceError::InvalidInput("unknown profile: bogus".into())
+        );
+    }
+
+    #[test]
+    fn apply_preset_sets_profile_before_limits() {
+        let mut env = Env::new();
+        // Every profile change resets limits, so only limits written after the profile survive.
+        env.reset_to = Some(Watts::flat(5));
+        let service = env.service();
+        zbus::block_on(service.save_preset(":1.1", test_preset())).unwrap();
+        zbus::block_on(service.apply_preset(":1.1", "Test")).unwrap();
+
+        assert_eq!(
+            env.profile_calls.lock().unwrap().as_slice(),
+            [Profile::Balanced]
+        );
+        let limits = current_limits(&env.sysfs);
+        assert_eq!(
+            (limits[0].current, limits[1].current, limits[2].current),
+            (11, 12, 13)
+        );
+        let state = zbus::block_on(service.get_state()).unwrap();
+        assert_eq!(state.active_preset, "Test");
+        assert_eq!(
+            zbus::block_on(service.apply_preset(":1.1", "Missing")).unwrap_err(),
+            ServiceError::InvalidInput("unknown preset: Missing".into())
+        );
+    }
+
+    #[test]
+    fn save_and_delete_presets_update_config() {
+        let env = Env::new();
+        let service = env.service();
+        zbus::block_on(service.save_preset(":1.1", test_preset())).unwrap();
+        let state = zbus::block_on(service.get_state()).unwrap();
+        assert!(state.presets.iter().any(|p| p.name == "Test"));
+
+        let bad = PresetDto {
+            name: "Bad".into(),
+            spl: 10,
+            sppt: 10,
+            fppt: 10,
+            profile: "nope".into(),
+        };
+        assert_eq!(
+            zbus::block_on(service.save_preset(":1.1", bad)).unwrap_err(),
+            ServiceError::InvalidInput("unknown profile: nope".into())
+        );
+
+        zbus::block_on(service.apply_preset(":1.1", "Test")).unwrap();
+        zbus::block_on(service.delete_preset(":1.1", "Test")).unwrap();
+        let state = zbus::block_on(service.get_state()).unwrap();
+        assert!(!state.presets.iter().any(|p| p.name == "Test"));
+        assert_eq!(state.active_preset, "");
+    }
+
+    #[test]
+    fn charge_limit_is_validated_and_keeps_active_preset() {
+        let env = Env::new();
+        let service = env.service();
+        zbus::block_on(service.save_preset(":1.1", test_preset())).unwrap();
+        zbus::block_on(service.apply_preset(":1.1", "Test")).unwrap();
+
+        zbus::block_on(service.set_charge_limit(":1.1", 70)).unwrap();
+        assert_eq!(env.sysfs.charge_limit().unwrap(), 70);
+        assert_eq!(
+            zbus::block_on(service.get_state()).unwrap().active_preset,
+            "Test"
+        );
+
+        let err = zbus::block_on(service.set_charge_limit(":1.1", 30)).unwrap_err();
+        assert!(matches!(err, ServiceError::InvalidInput(_)));
+        assert_eq!(env.sysfs.charge_limit().unwrap(), 70);
+    }
+
+    #[test]
+    fn intercept_releases_when_owner_leaves_or_daemon_shuts_down() {
+        let env = Env::new();
+        let service = env.service();
+        zbus::block_on(service.set_input_intercept(":1.5", true)).unwrap();
+        assert_eq!(env.intercept_calls.lock().unwrap().as_slice(), [true]);
+
+        // A different name leaving does not touch intercept.
+        zbus::block_on(service.on_name_owner_changed(":1.6", "")).unwrap();
+        assert_eq!(env.intercept_calls.lock().unwrap().as_slice(), [true]);
+
+        // Our caller leaving releases it once.
+        zbus::block_on(service.on_name_owner_changed(":1.5", "")).unwrap();
+        assert_eq!(
+            env.intercept_calls.lock().unwrap().as_slice(),
+            [true, false]
+        );
+        zbus::block_on(service.on_name_owner_changed(":1.5", "")).unwrap();
+        assert_eq!(
+            env.intercept_calls.lock().unwrap().as_slice(),
+            [true, false]
+        );
+
+        // Re-enable, then daemon shutdown releases it.
+        zbus::block_on(service.set_input_intercept(":1.5", true)).unwrap();
+        zbus::block_on(service.shutdown()).unwrap();
+        assert_eq!(
+            env.intercept_calls.lock().unwrap().as_slice(),
+            [true, false, true, false]
+        );
+        zbus::block_on(service.shutdown()).unwrap();
+        assert_eq!(
+            env.intercept_calls.lock().unwrap().as_slice(),
+            [true, false, true, false]
+        );
+    }
+
+    #[test]
+    fn intercept_failure_is_reported_and_not_owned() {
+        let mut env = Env::new();
+        env.intercept_fail = true;
+        let service = env.service();
+        let err = zbus::block_on(service.set_input_intercept(":1.5", true)).unwrap_err();
+        assert!(matches!(err, ServiceError::Failed(_)));
+        zbus::block_on(service.shutdown()).unwrap();
+        assert_eq!(env.intercept_calls.lock().unwrap().as_slice(), [true]);
+    }
+
+    #[test]
+    fn restore_active_reapplies_preset_after_startup_or_resume() {
+        let env = Env::new();
+        {
+            let service = env.service();
+            zbus::block_on(service.save_preset(":1.1", test_preset())).unwrap();
+            zbus::block_on(service.apply_preset(":1.1", "Test")).unwrap();
+        }
+        // Simulate firmware resetting limits across a reboot/resume.
+        env.sysfs.set_power_limits(Watts::flat(5)).unwrap();
+
+        // A fresh daemon instance loads the persisted config and restores the active preset.
+        env.profile_calls.lock().unwrap().clear();
+        let restored = env.service();
+        zbus::block_on(restored.restore_active()).unwrap();
+        let state = zbus::block_on(restored.get_state()).unwrap();
+        assert_eq!(state.active_preset, "Test");
+        assert_eq!(
+            env.profile_calls.lock().unwrap().as_slice(),
+            [Profile::Balanced]
+        );
+        let limits = current_limits(&env.sysfs);
+        assert_eq!(
+            (limits[0].current, limits[1].current, limits[2].current),
+            (11, 12, 13)
+        );
+    }
+
+    #[test]
+    fn restore_without_active_preset_does_nothing() {
+        let env = Env::new();
+        let service = env.service();
+        zbus::block_on(service.restore_active()).unwrap();
+        assert!(env.profile_calls.lock().unwrap().is_empty());
+        assert_eq!(current_limits(&env.sysfs)[0].current, 12);
+    }
+}

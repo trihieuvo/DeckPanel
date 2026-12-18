@@ -1,0 +1,22 @@
+//! Small async traits so the daemon's logic can be tested without hardware or D-Bus.
+
+use std::{future::Future, io, pin::Pin};
+
+use deckpanel_core::Profile;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Checks whether a bus peer may call a method that changes state.
+pub trait Authorizer: Send + Sync {
+    fn authorize<'a>(&'a self, sender: &'a str) -> BoxFuture<'a, bool>;
+}
+
+/// Switches the platform power profile (power-profiles-daemon or sysfs).
+pub trait ProfileBackend: Send + Sync {
+    fn set_profile<'a>(&'a self, profile: Profile) -> BoxFuture<'a, io::Result<()>>;
+}
+
+/// Sets InputPlumber's gamepad intercept mode (0 off, 2 everything).
+pub trait InterceptBackend: Send + Sync {
+    fn set_intercept<'a>(&'a self, enabled: bool) -> BoxFuture<'a, io::Result<()>>;
+}

@@ -465,7 +465,9 @@ version = "0.1.0"
 dependencies = [
  "deckpanel-core",
  "deckpanel-ipc",
+ "futures-channel",
  "futures-util",
+ "libc",
  "zbus",
 ]
 

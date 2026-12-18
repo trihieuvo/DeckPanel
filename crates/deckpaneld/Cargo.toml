@@ -8,3 +8,5 @@ deckpanel-core.workspace = true
 deckpanel-ipc.workspace = true
 zbus.workspace = true
 futures-util.workspace = true
+futures-channel = "0.3"
+libc = "0.2"
