@@ -11,6 +11,8 @@ use iced::{
 use crate::{
     io::{self, IoHandle},
     message::Message,
+    runtime,
+    screen::ScreenPref,
     state::{App, GamepadStatus, IoCommand, MAX_PRESETS, NavAction, Row as StateRow, UiAction},
 };
 
@@ -40,8 +42,13 @@ impl Default for Ui {
 
 impl Ui {
     pub fn new() -> Self {
+        let mut app = App::new();
+        if let Some(config) = runtime::try_get() {
+            app.connectors = config.connectors.clone();
+            app.screen = config.screen.clone();
+        }
         Self {
-            app: App::new(),
+            app,
             io: None,
             shutdown_sent: false,
         }
@@ -327,7 +334,15 @@ fn header(app: &App) -> El<'_> {
             true,
             Length::Fixed(48.0),
         ),
+        action_button(
+            "✕",
+            Message::RemoteClose,
+            ButtonKind::Danger,
+            true,
+            Length::Fixed(48.0),
+        ),
     ]
+    .spacing(8)
     .align_y(Alignment::Center)
     .into()
 }
@@ -730,6 +745,40 @@ fn fmt_fan(app: &App) -> String {
     format!("{rpms} rpm")
 }
 
+fn screen_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::Screen;
+    let buttons: Vec<El<'_>> = app
+        .screen_options()
+        .into_iter()
+        .map(|option| {
+            let label = match &option {
+                ScreenPref::Handheld => "Màn máy".to_owned(),
+                ScreenPref::Active => "Đang dùng".to_owned(),
+                ScreenPref::Named(name) => name.clone(),
+            };
+            let kind = if app.screen == option {
+                ButtonKind::Selected
+            } else {
+                ButtonKind::Secondary
+            };
+            action_button(
+                label,
+                Message::Ui(UiAction::SetScreen(option)),
+                kind,
+                true,
+                Length::Fill,
+            )
+            .into()
+        })
+        .collect();
+    let content = column![
+        section_title("Màn hình mở bảng", "từ lần mở sau".to_owned()),
+        row(buttons).spacing(8).width(Length::Fill),
+    ]
+    .spacing(8);
+    card(content, highlighted)
+}
+
 fn telemetry_section(app: &App) -> El<'_> {
     let trailing = if app.telemetry_seen {
         "1 giây/lần".to_owned()
@@ -807,6 +856,7 @@ pub fn view(ui: &Ui) -> El<'_> {
     items.push(profile_section(app));
     items.push(charge_section(app));
     items.push(actions_section(app));
+    items.push(screen_section(app));
     items.push(telemetry_section(app));
     items.push(footer(app));
 
@@ -852,7 +902,7 @@ pub fn run_floating() -> Result<(), String> {
 }
 
 /// Layer-shell entry point for Wayland compositors other than GNOME.
-pub fn run_layer_shell() -> Result<(), String> {
+pub fn run_layer_shell(target: Option<String>) -> Result<(), String> {
     use iced_layershell::{
         reexport::{Anchor, KeyboardInteractivity, Layer},
         settings::{LayerShellSettings, Settings, StartMode},
@@ -869,7 +919,7 @@ pub fn run_layer_shell() -> Result<(), String> {
                 size: Some((crate::state::PANEL_WIDTH as u32, 0)),
                 margin: (0, 0, 0, 0),
                 keyboard_interactivity: KeyboardInteractivity::Exclusive,
-                start_mode: StartMode::Active,
+                start_mode: target.map_or(StartMode::Active, StartMode::TargetScreen),
                 events_transparent: false,
             },
             ..Settings::default()

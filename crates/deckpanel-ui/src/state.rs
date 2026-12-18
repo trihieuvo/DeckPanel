@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 use deckpanel_core::{PowerLimit, Profile, Telemetry, Watts};
 use deckpanel_ipc::{PresetDto, State as DaemonState};
 
+use crate::screen::{ScreenPref, is_builtin};
+
 pub const DEBOUNCE: Duration = Duration::from_millis(500);
 pub const PANEL_WIDTH: f32 = 420.0;
 pub const MAX_PRESETS: usize = 8;
@@ -21,6 +23,7 @@ pub enum IoCommand {
     ApplyPreset(String),
     SavePreset(PresetDto),
     DeletePreset(String),
+    SaveScreen(ScreenPref),
     EnableIntercept,
     Shutdown,
 }
@@ -48,6 +51,7 @@ pub enum UiAction {
     SavePreset,
     AddPreset,
     DeletePreset,
+    SetScreen(ScreenPref),
     Refresh,
 }
 
@@ -63,6 +67,7 @@ pub enum Row {
     SavePreset,
     AddPreset,
     DeletePreset,
+    Screen,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +108,9 @@ pub struct App {
     pub telemetry: Telemetry,
     pub telemetry_seen: bool,
     pub gamepad_status: GamepadStatus,
+    /// Monitors connected at launch.
+    pub connectors: Vec<String>,
+    pub screen: ScreenPref,
     pub notice: Option<String>,
     pub closing: bool,
 }
@@ -138,6 +146,8 @@ impl App {
             telemetry: Telemetry::default(),
             telemetry_seen: false,
             gamepad_status: GamepadStatus::Pending,
+            connectors: Vec::new(),
+            screen: ScreenPref::default(),
             notice: None,
             closing: false,
         }
@@ -154,6 +164,7 @@ impl App {
             Row::SavePreset,
             Row::AddPreset,
             Row::DeletePreset,
+            Row::Screen,
         ]);
         rows
     }
@@ -168,19 +179,53 @@ impl App {
             Row::Preset => 44.0 + 56.0 * preset_lines,
             Row::Tdp => 170.0,
             Row::Spl | Row::Sppt | Row::Fppt => 100.0,
-            Row::Profile | Row::Charge => 100.0,
+            Row::Profile | Row::Charge | Row::Screen => 100.0,
             Row::SavePreset => 100.0,
             // Add and delete share one line.
-            Row::AddPreset | Row::DeletePreset => 74.0,
+            Row::AddPreset => 0.0,
+            Row::DeletePreset => 74.0,
         };
+        const HEADER: f32 = 70.0;
+        const TELEMETRY: f32 = 230.0;
         let rows = self.row_list();
         let selected = self.selected_row.min(rows.len() - 1);
-        if rows[selected] == Row::DeletePreset || rows[selected] == Row::AddPreset {
-            return 1.0;
+        if selected == 0 {
+            return 0.0;
         }
-        let top: f32 = rows[..selected].iter().map(height).sum();
-        let total: f32 = rows[..rows.len() - 1].iter().map(height).sum();
-        (top / (total - height(&rows[selected])).max(1.0)).clamp(0.0, 1.0)
+        let top: f32 = HEADER + rows[..selected].iter().map(height).sum::<f32>();
+        let content: f32 = HEADER + TELEMETRY + rows.iter().map(height).sum::<f32>();
+        let row = height(&rows[selected]).max(74.0);
+        (top / (content - row).max(1.0)).clamp(0.0, 1.0)
+    }
+
+    /// Choices for the monitor setting: handheld, active, then external ones.
+    pub fn screen_options(&self) -> Vec<ScreenPref> {
+        let mut options = vec![ScreenPref::Handheld, ScreenPref::Active];
+        options.extend(
+            self.connectors
+                .iter()
+                .filter(|name| !is_builtin(name))
+                .map(|name| ScreenPref::Named(name.clone())),
+        );
+        if !options.contains(&self.screen) {
+            options.push(self.screen.clone());
+        }
+        options
+    }
+
+    fn set_screen(&mut self, screen: ScreenPref) -> Vec<IoCommand> {
+        if screen == self.screen {
+            return Vec::new();
+        }
+        self.screen = screen.clone();
+        vec![IoCommand::SaveScreen(screen)]
+    }
+
+    fn cycle_screen(&mut self, delta: i32) -> Vec<IoCommand> {
+        let options = self.screen_options();
+        let current = options.iter().position(|o| *o == self.screen).unwrap_or(0) as i32;
+        let next = (current + delta).rem_euclid(options.len() as i32) as usize;
+        self.set_screen(options[next].clone())
     }
 
     pub fn current_row(&self) -> Row {
@@ -353,6 +398,7 @@ impl App {
             UiAction::SavePreset => self.save_selected_preset(),
             UiAction::AddPreset => self.add_preset(),
             UiAction::DeletePreset => self.delete_selected_preset(),
+            UiAction::SetScreen(screen) => self.set_screen(screen),
             UiAction::Refresh => vec![IoCommand::RefreshState],
         }
     }
@@ -635,6 +681,7 @@ impl App {
                 self.set_charge(percent)
             }
             Row::SavePreset | Row::AddPreset | Row::DeletePreset => Vec::new(),
+            Row::Screen => self.cycle_screen(delta),
         }
     }
 
@@ -662,6 +709,7 @@ impl App {
             Row::SavePreset => self.save_selected_preset(),
             Row::AddPreset => self.add_preset(),
             Row::DeletePreset => self.delete_selected_preset(),
+            Row::Screen => self.cycle_screen(1),
         }
     }
 }
@@ -1060,7 +1108,8 @@ mod tests {
                 Row::Charge,
                 Row::SavePreset,
                 Row::AddPreset,
-                Row::DeletePreset
+                Row::DeletePreset,
+                Row::Screen,
             ]
         );
         // Navigate to Profile row: Preset(0) Tdp(1) Spl(2) Sppt(3) Fppt(4) Profile(5)
@@ -1089,5 +1138,19 @@ mod tests {
         let cmds = app.handle_input_ready(Ok(()));
         assert_eq!(cmds, vec![IoCommand::EnableIntercept]);
         assert_eq!(app.gamepad_status, GamepadStatus::Ready);
+    }
+
+    #[test]
+    fn screen_setting_cycles_and_is_saved() {
+        let mut app = online();
+        app.connectors = vec!["DP-2".into(), "eDP-1".into()];
+        let now = Instant::now();
+        app.selected_row = app.row_list().len() - 1;
+        assert_eq!(app.current_row(), Row::Screen);
+        let cmds = app.handle_nav(NavAction::Left, false, now);
+        let external = ScreenPref::Named("DP-2".into());
+        assert_eq!(cmds, vec![IoCommand::SaveScreen(external.clone())]);
+        assert_eq!(app.screen, external);
+        assert!(app.handle_ui(UiAction::SetScreen(external), now).is_empty());
     }
 }

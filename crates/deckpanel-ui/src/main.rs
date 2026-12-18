@@ -3,6 +3,7 @@ mod input;
 mod io;
 mod message;
 mod runtime;
+mod screen;
 mod single;
 mod state;
 mod ui;
@@ -42,9 +43,15 @@ fn main() {
         }
     };
 
+    let sysfs_root = cli.sysfs_root.unwrap_or_else(|| PathBuf::from("/sys"));
+    let connectors = screen::connectors(&sysfs_root);
+    let screen = screen::load();
+    let target = screen.target(&connectors);
     let config = RunConfig {
         use_session_bus: cli.session_bus,
-        sysfs_root: cli.sysfs_root.unwrap_or_else(|| PathBuf::from("/sys")),
+        sysfs_root,
+        connectors,
+        screen,
         listener: Mutex::new(Some(listener)),
     };
     if runtime::install(config).is_err() {
@@ -53,7 +60,7 @@ fn main() {
     }
 
     let result = match backend {
-        ResolvedBackend::LayerShell => ui::run_layer_shell(),
+        ResolvedBackend::LayerShell => ui::run_layer_shell(target),
         ResolvedBackend::Floating => ui::run_floating(),
     };
     let _ = std::fs::remove_file(&socket_path);

@@ -6,10 +6,19 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+use crate::screen::ScreenPref;
+
 pub struct RunConfig {
     pub use_session_bus: bool,
     pub sysfs_root: PathBuf,
+    /// Monitors connected at launch.
+    pub connectors: Vec<String>,
+    pub screen: ScreenPref,
     pub listener: Mutex<Option<UnixListener>>,
+}
+
+pub fn try_get() -> Option<&'static RunConfig> {
+    CONFIG.get()
 }
 
 static CONFIG: OnceLock<RunConfig> = OnceLock::new();

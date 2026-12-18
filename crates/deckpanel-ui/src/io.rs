@@ -25,7 +25,7 @@ use iced::futures::{Stream, channel::mpsc::UnboundedSender};
 use crate::{
     input::map_inputplumber_event,
     message::Message,
-    runtime,
+    runtime, screen,
     state::{DEBOUNCE, IoCommand},
 };
 
@@ -319,6 +319,11 @@ impl WorkerState {
                 // Sent whenever InputPlumber (re)appears, which resets its mode.
                 self.intercept_active = false;
                 self.maybe_enable_intercept();
+            }
+            IoCommand::SaveScreen(pref) => {
+                if let Err(error) = screen::save(&pref) {
+                    eprintln!("deckpanel-ui: không lưu được lựa chọn màn hình: {error}");
+                }
             }
             IoCommand::Shutdown => {}
         }
