@@ -18,13 +18,13 @@ deckpanelctl ──────────────────────�
 
 ## Chức năng bản đầu
 
-- [ ] TDP một thanh, mở rộng thành SPL/SPPT/FPPT; mỗi giới hạn clamp riêng.
-- [ ] Chế độ điện low-power / balanced / performance, áp lại TDP sau khi đổi.
-- [ ] Preset sẵn, **sửa được** (lưu đè, thêm, xoá): Silent 10W, Performance 15W, Turbo 25W, Custom 18W.
-- [ ] Giới hạn sạc pin.
-- [ ] Công suất, nhiệt độ, pin, quạt (đọc 1 giây/lần, chỉ khi bảng mở).
-- [ ] Cảm ứng, bàn phím, tay cầm. Chặn tay cầm lọt xuống game khi bảng mở.
-- [ ] Khôi phục preset sau khi khởi động và sau khi ngủ dậy.
+- [x] TDP một thanh, mở rộng thành SPL/SPPT/FPPT; mỗi giới hạn clamp riêng.
+- [x] Chế độ điện low-power / balanced / performance, áp lại TDP sau khi đổi.
+- [x] Preset sẵn, **sửa được** (lưu đè, thêm, xoá): Silent 10W, Performance 15W, Turbo 25W, Custom 18W.
+- [x] Giới hạn sạc pin.
+- [x] Công suất, nhiệt độ, pin, quạt (đọc 1 giây/lần, chỉ khi bảng mở).
+- [x] Cảm ứng, bàn phím, tay cầm. Chặn tay cầm lọt xuống game khi bảng mở.
+- [x] Khôi phục preset sau khi khởi động và sau khi ngủ dậy.
 
 ## Gói việc
 
@@ -43,12 +43,18 @@ deckpanelctl ──────────────────────�
 - Gán nút máy (`deckpanel-agent`). InputPlumber gán Armoury Crate = `QuickAccess`, Command Center = `Guide`; Steam cũng dùng hai nút này.
 - Đường cong quạt, độ sáng, âm lượng, đèn cần analog, tự đổi mức khi cắm sạc.
 
-## Cần thử trên máy thật
+## Đã thử trên máy thật (19/12/2026)
 
+- Cài bằng `packaging/install.sh`; daemon chạy dưới systemd, ghi được TDP, chế độ điện, giới hạn sạc trong sandbox (ghi lại đúng giá trị đang có).
+- `InterceptMode` = 2 khi bảng mở, về 0 khi đóng và khi giao diện bị kill.
+- Bảng nổi đè lên game, đọc đủ công suất, nhiệt độ, pin, quạt. Giao diện khoảng 18 MB, daemon khoảng 5 MB, không tốn CPU khi đứng yên.
+
+## Cần thử tiếp
+
+- Bấm D-pad, A, B thật xem InputPlumber có phát `ui_*` như đã đọc trong binary.
+- Ngủ rồi dậy: preset đang chọn có được áp lại.
 - Đổi chế độ điện có xoá TDP không; `steamos-manager` có ghi đè không.
-- Chặn tay cầm (`InterceptMode`) và nhả khi giao diện bị kill.
-- Bảng nổi đè lên game trên KWin; cảm ứng khi phóng to màn hình.
-- Đo RAM và thời gian mở.
+- Cảm ứng trên màn hình máy; thời gian mở.
 
 ## Lưu ý build
 
