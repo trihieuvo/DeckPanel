@@ -35,6 +35,12 @@ impl InterceptBackend for InputPlumberIntercept {
                 .map_err(|e| io::Error::other(format!("InputPlumber unavailable: {e}")))
         })
     }
+
+    fn client_alive<'a>(&'a self, name: &'a str) -> BoxFuture<'a, bool> {
+        let conn = self.conn.clone();
+        // If the bus cannot be asked, keep the client: NameOwnerChanged still applies.
+        Box::pin(async move { name_has_owner(&conn, name).await.unwrap_or(true) })
+    }
 }
 
 #[zbus::proxy(
@@ -45,6 +51,11 @@ impl InterceptBackend for InputPlumberIntercept {
 trait CompositeDevice {
     #[zbus(property)]
     fn set_intercept_mode(&self, mode: u32) -> zbus::Result<()>;
+}
+
+pub async fn name_has_owner(conn: &Connection, name: &str) -> zbus::Result<bool> {
+    let bus = zbus::fdo::DBusProxy::new(conn).await?;
+    Ok(bus.name_has_owner(name.try_into()?).await?)
 }
 
 async fn set_mode(conn: &Connection, mode: u32) -> zbus::Result<()> {

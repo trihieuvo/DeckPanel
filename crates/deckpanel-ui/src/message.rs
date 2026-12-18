@@ -16,6 +16,7 @@ pub enum Message {
     Key(NavAction, bool),
     Pad(NavAction),
     DebounceTick,
+    Redraw,
     IoReady(IoHandle),
     DaemonState(DaemonState),
     DaemonError(String),

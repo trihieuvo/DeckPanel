@@ -46,7 +46,6 @@ fn main() {
         use_session_bus: cli.session_bus,
         sysfs_root: cli.sysfs_root.unwrap_or_else(|| PathBuf::from("/sys")),
         listener: Mutex::new(Some(listener)),
-        socket_path: socket_path.clone(),
     };
     if runtime::install(config).is_err() {
         eprintln!("deckpanel-ui: runtime đã được cấu hình trước đó");

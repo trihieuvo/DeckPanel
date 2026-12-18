@@ -16,19 +16,34 @@ use std::{
 
 use deckpanel_core::{Sysfs, Telemetry};
 use deckpanel_ipc::DaemonProxy;
-use futures_util::StreamExt;
+use futures_util::{
+    StreamExt,
+    future::{Either, select},
+};
 use iced::futures::{Stream, channel::mpsc::UnboundedSender};
 
-use crate::{input::map_inputplumber_event, message::Message, runtime, state::IoCommand};
+use crate::{
+    input::map_inputplumber_event,
+    message::Message,
+    runtime,
+    state::{DEBOUNCE, IoCommand},
+};
 
 #[derive(Clone)]
 pub struct IoHandle {
     tx: mpsc::Sender<IoCommand>,
+    tick_tx: mpsc::Sender<()>,
 }
 
 impl IoHandle {
     pub fn send(&self, command: IoCommand) {
         let _ = self.tx.send(command);
+    }
+
+    /// Asks for one [`Message::DebounceTick`] once edits have been quiet for a
+    /// debounce period, so the panel does not wake up while idle.
+    pub fn arm_tick(&self) {
+        let _ = self.tick_tx.send(());
     }
 }
 
@@ -45,12 +60,15 @@ pub fn subscription() -> iced::Subscription<Message> {
 fn stream() -> impl Stream<Item = Message> {
     let (out, rx) = iced::futures::channel::mpsc::unbounded::<Message>();
     let (cmd_tx, cmd_rx) = mpsc::channel::<IoCommand>();
-    let _ = out.unbounded_send(Message::IoReady(IoHandle { tx: cmd_tx }));
+    let (tick_tx, tick_rx) = mpsc::channel::<()>();
+    let _ = out.unbounded_send(Message::IoReady(IoHandle {
+        tx: cmd_tx,
+        tick_tx,
+    }));
 
     let config = runtime::get();
     let use_session = config.use_session_bus;
     let sysfs_root = config.sysfs_root.clone();
-    let socket_path = config.socket_path.clone();
     let listener = config
         .listener
         .lock()
@@ -58,18 +76,12 @@ fn stream() -> impl Stream<Item = Message> {
         .and_then(|mut guard| guard.take());
     let shutdown = Arc::new(AtomicBool::new(false));
 
-    spawn_daemon_worker(
-        out.clone(),
-        cmd_rx,
-        shutdown.clone(),
-        use_session,
-        socket_path,
-    );
+    spawn_daemon_worker(out.clone(), cmd_rx, shutdown.clone(), use_session);
     spawn_telemetry(out.clone(), shutdown.clone(), sysfs_root);
-    spawn_ticker(out.clone(), shutdown.clone());
+    spawn_ticker(out.clone(), tick_rx);
     spawn_input_listener(out.clone(), use_session);
     if let Some(listener) = listener {
-        spawn_socket_listener(out, shutdown, listener);
+        spawn_socket_listener(out, listener);
     }
 
     rx
@@ -83,12 +95,13 @@ async fn connect_bus(use_session: bool) -> zbus::Result<zbus::Connection> {
     }
 }
 
-fn spawn_ticker(out: UnboundedSender<Message>, shutdown: Arc<AtomicBool>) {
+fn spawn_ticker(out: UnboundedSender<Message>, arm: mpsc::Receiver<()>) {
+    let quiet = DEBOUNCE + Duration::from_millis(10);
     let _ = thread::Builder::new()
         .name("deckpanel-tick".into())
         .spawn(move || {
-            while !shutdown.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(100));
+            while arm.recv().is_ok() {
+                while arm.recv_timeout(quiet).is_ok() {}
                 if out.unbounded_send(Message::DebounceTick).is_err() {
                     break;
                 }
@@ -110,36 +123,20 @@ fn spawn_telemetry(
                 if out.unbounded_send(Message::Telemetry(telemetry)).is_err() {
                     break;
                 }
-                // Wake up promptly on shutdown while still sampling once per second.
-                for _ in 0..10 {
-                    if shutdown.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(100));
-                }
+                thread::sleep(Duration::from_secs(1));
             }
         });
 }
 
-fn spawn_socket_listener(
-    out: UnboundedSender<Message>,
-    shutdown: Arc<AtomicBool>,
-    listener: UnixListener,
-) {
-    let _ = listener.set_nonblocking(true);
+fn spawn_socket_listener(out: UnboundedSender<Message>, listener: UnixListener) {
     let _ = thread::Builder::new()
         .name("deckpanel-single".into())
         .spawn(move || {
-            while !shutdown.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((_stream, _addr)) => {
-                        let _ = out.unbounded_send(Message::RemoteClose);
-                        break;
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(_) => thread::sleep(Duration::from_millis(50)),
+            // Keep listening while closing, so a new launch cannot steal the socket
+            // path that `main` removes on exit.
+            for stream in listener.incoming() {
+                if stream.is_err() || out.unbounded_send(Message::RemoteClose).is_err() {
+                    break;
                 }
             }
         });
@@ -161,41 +158,46 @@ fn spawn_input_listener(out: UnboundedSender<Message>, use_session: bool) {
     let _ = thread::Builder::new()
         .name("deckpanel-input".into())
         .spawn(move || {
-            let result: Result<(), String> = zbus::block_on(async {
-                let conn = connect_bus(use_session).await.map_err(|e| e.to_string())?;
-                let bus = zbus::fdo::DBusProxy::new(&conn)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let name = zbus::names::BusName::try_from(INPUT_PLUMBER_NAME)
-                    .map_err(|e| e.to_string())?;
-                if !bus.name_has_owner(name).await.map_err(|e| e.to_string())? {
-                    return Err("InputPlumber không chạy".to_owned());
+            loop {
+                if let Err(error) = zbus::block_on(listen_input(&out, use_session))
+                    && out
+                        .unbounded_send(Message::InputReady(Err(error.to_string())))
+                        .is_err()
+                {
+                    break;
                 }
-                let proxy = InputPlumberDeviceProxy::new(&conn)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let mut events = proxy
-                    .receive_input_event()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                // Match rule is registered: the UI may now enable interception.
-                let _ = out.unbounded_send(Message::InputReady(Ok(())));
-                while let Some(signal) = events.next().await {
-                    let Ok(args) = signal.args() else {
-                        continue;
-                    };
-                    if let Some(action) = map_inputplumber_event(args.event, args.value)
-                        && out.unbounded_send(Message::Pad(action)).is_err()
-                    {
-                        break;
-                    }
-                }
-                Ok(())
-            });
-            if let Err(error) = result {
-                let _ = out.unbounded_send(Message::InputReady(Err(error)));
+                thread::sleep(Duration::from_secs(2));
             }
         });
+}
+
+/// Forwards gamepad events until InputPlumber leaves or restarts.
+async fn listen_input(out: &UnboundedSender<Message>, use_session: bool) -> zbus::Result<()> {
+    let conn = connect_bus(use_session).await?;
+    let bus = zbus::fdo::DBusProxy::new(&conn).await?;
+    let mut owner_changes = bus
+        .receive_name_owner_changed_with_args(&[(0, INPUT_PLUMBER_NAME)])
+        .await?;
+    if !bus.name_has_owner(INPUT_PLUMBER_NAME.try_into()?).await? {
+        return Err(zbus::Error::Failure("InputPlumber không chạy".into()));
+    }
+    let proxy = InputPlumberDeviceProxy::new(&conn).await?;
+    let mut events = proxy.receive_input_event().await?;
+    // Match rule is registered: the UI may now enable interception.
+    let _ = out.unbounded_send(Message::InputReady(Ok(())));
+    loop {
+        match select(events.next(), owner_changes.next()).await {
+            Either::Left((Some(signal), _)) => {
+                if let Ok(args) = signal.args()
+                    && let Some(action) = map_inputplumber_event(args.event, args.value)
+                    && out.unbounded_send(Message::Pad(action)).is_err()
+                {
+                    return Ok(());
+                }
+            }
+            _ => return Ok(()),
+        }
+    }
 }
 
 struct WorkerState {
@@ -228,6 +230,8 @@ impl WorkerState {
     fn fail(&mut self, error: String) {
         self.proxy = None;
         self.daemon_ok = false;
+        // A restarted daemon has forgotten us; ask again once it is back.
+        self.intercept_active = false;
         self.emit(Message::DaemonError(error));
     }
 
@@ -296,13 +300,8 @@ impl WorkerState {
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             }),
-            IoCommand::SetProfile { profile, reapply } => self.call(|proxy| {
-                zbus::block_on(proxy.set_profile(profile.as_str())).map_err(|e| e.to_string())?;
-                if let Some(watts) = reapply {
-                    zbus::block_on(proxy.set_power_limits(watts.spl, watts.sppt, watts.fppt))
-                        .map_err(|e| e.to_string())?;
-                }
-                Ok(())
+            IoCommand::SetProfile(profile) => self.call(|proxy| {
+                zbus::block_on(proxy.set_profile(profile.as_str())).map_err(|e| e.to_string())
             }),
             IoCommand::SetChargeLimit(percent) => self.call(|proxy| {
                 zbus::block_on(proxy.set_charge_limit(percent)).map_err(|e| e.to_string())
@@ -317,6 +316,8 @@ impl WorkerState {
             }),
             IoCommand::EnableIntercept => {
                 self.want_intercept = true;
+                // Sent whenever InputPlumber (re)appears, which resets its mode.
+                self.intercept_active = false;
                 self.maybe_enable_intercept();
             }
             IoCommand::Shutdown => {}
@@ -329,7 +330,6 @@ fn spawn_daemon_worker(
     rx: mpsc::Receiver<IoCommand>,
     shutdown: Arc<AtomicBool>,
     use_session: bool,
-    socket_path: std::path::PathBuf,
 ) {
     let _ = thread::Builder::new()
         .name("deckpanel-daemon".into())
@@ -379,6 +379,5 @@ fn spawn_daemon_worker(
             }
 
             shutdown.store(true, Ordering::Relaxed);
-            let _ = std::fs::remove_file(socket_path);
         });
 }

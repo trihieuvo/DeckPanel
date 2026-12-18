@@ -148,6 +148,8 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     if existing.is_some() {
         return Err(format!("object already registered at {OBJECT_PATH}").into());
     }
+    // Best effort: InputPlumber may be absent.
+    let _ = service.reset_intercept().await;
     conn.request_name(BUS_NAME).await?;
 
     let tasks: Vec<Pin<Box<dyn Future<Output = ()> + Send>>> = vec![

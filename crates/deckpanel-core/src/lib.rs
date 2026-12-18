@@ -183,7 +183,10 @@ impl Config {
         let tmp = parent.join(format!(".{file_name}.tmp.{}.{unique}", std::process::id()));
 
         let result = (|| {
-            fs::write(&tmp, text)?;
+            use io::Write;
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
             fs::rename(&tmp, path)
         })();
         if result.is_err() {
@@ -348,7 +351,8 @@ impl Sysfs {
             }
         }
         for i in (0..3).rev() {
-            if wanted[i] > current[i] {
+            // Equal values are written too: the reported value may be a stale cache.
+            if wanted[i] >= current[i] {
                 write(i)?;
             }
         }

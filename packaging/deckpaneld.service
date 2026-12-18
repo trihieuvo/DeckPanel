@@ -14,8 +14,10 @@ ProtectHome=yes
 PrivateTmp=yes
 PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX
-# sysfs is writable only where settings live
-ReadWritePaths=/sys/devices /sys/firmware/acpi /sys/class
+ProtectKernelTunables=yes
+# Both of the above make sysfs read-only; reopen only the trees holding the settings
+# (the /sys/class entries the daemon writes are links into /sys/devices).
+ReadWritePaths=/sys/devices /sys/firmware/acpi
 
 [Install]
 WantedBy=multi-user.target

@@ -13,6 +13,7 @@ if [ "${1:-}" = "--uninstall" ]; then
     systemctl disable --now deckpaneld.service || true
     rm -f $files
     systemctl daemon-reload
+    systemctl reload dbus.service || true
     exit 0
 fi
 

@@ -3,7 +3,10 @@ use std::io;
 use deckpanel_core::{Profile, Sysfs};
 use zbus::Connection;
 
-use crate::traits::{BoxFuture, ProfileBackend};
+use crate::{
+    intercept::name_has_owner,
+    traits::{BoxFuture, ProfileBackend},
+};
 
 const PPD_BUS: &str = "org.freedesktop.UPower.PowerProfiles";
 const PPD_PATH: &str = "/org/freedesktop/UPower/PowerProfiles";
@@ -25,8 +28,13 @@ impl ProfileBackend for SystemProfileBackend {
         let conn = self.conn.clone();
         let sysfs = self.sysfs.clone();
         Box::pin(async move {
-            if set_ppd_profile(&conn, profile).await.is_ok() {
+            let Err(error) = set_ppd_profile(&conn, profile).await else {
                 return Ok(());
+            };
+            // Writing sysfs behind a running power-profiles-daemon would leave the two
+            // disagreeing, so only fall back when it is not there.
+            if name_has_owner(&conn, PPD_BUS).await.unwrap_or(false) {
+                return Err(io::Error::other(format!("power-profiles-daemon: {error}")));
             }
             sysfs.set_profile(profile)
         })

@@ -5,7 +5,7 @@ use std::time::Instant;
 use deckpanel_core::Profile;
 use iced::{
     Alignment, Border, Color, Element, Length, Shadow, Task, Theme,
-    widget::{button, column, container, row, scrollable, slider, space, text},
+    widget::{button, column, container, operation::snap_to, row, scrollable, slider, space, text},
 };
 
 use crate::{
@@ -91,17 +91,18 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
     let now = Instant::now();
     match message {
         Message::Ui(action) => {
+            let rescroll = action == UiAction::ToggleExpand;
             let commands = ui.app.handle_ui(action, now);
-            apply_commands(ui, commands)
+            let task = apply_commands(ui, commands);
+            arm_tick(ui);
+            if rescroll {
+                Task::batch([task, scroll_to_focus(ui)])
+            } else {
+                task
+            }
         }
-        Message::Key(action, repeat) => {
-            let commands = ui.app.handle_nav(action, repeat, now);
-            apply_commands(ui, commands)
-        }
-        Message::Pad(action) => {
-            let commands = ui.app.handle_nav(action, false, now);
-            apply_commands(ui, commands)
-        }
+        Message::Key(action, repeat) => navigate(ui, action, repeat, now),
+        Message::Pad(action) => navigate(ui, action, false, now),
         Message::DebounceTick => {
             let commands = ui.app.tick(now);
             apply_commands(ui, commands)
@@ -136,6 +137,39 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
         Message::ShutdownComplete => iced::exit(),
         _ => Task::none(),
     }
+}
+
+const SCROLL_ID: &str = "panel";
+
+fn navigate(ui: &mut Ui, action: NavAction, repeat: bool, now: Instant) -> Task<Message> {
+    let rows = ui.app.row_list().len();
+    let commands = ui.app.handle_nav(action, repeat, now);
+    let task = apply_commands(ui, commands);
+    if matches!(action, NavAction::Left | NavAction::Right) {
+        arm_tick(ui);
+    }
+    if matches!(action, NavAction::Up | NavAction::Down) || rows != ui.app.row_list().len() {
+        Task::batch([task, scroll_to_focus(ui)])
+    } else {
+        task
+    }
+}
+
+fn arm_tick(ui: &Ui) {
+    if ui.app.pending_debounce()
+        && let Some(io) = &ui.io
+    {
+        io.arm_tick();
+    }
+}
+
+fn scroll_to_focus(ui: &Ui) -> Task<Message> {
+    let offset = scrollable::RelativeOffset {
+        x: 0.0,
+        y: ui.app.focus_fraction(),
+    };
+    // The no-op message makes the new offset get drawn right away.
+    snap_to(SCROLL_ID, offset).chain(Task::done(Message::Redraw))
 }
 
 fn apply_commands(ui: &mut Ui, commands: Vec<IoCommand>) -> Task<Message> {
@@ -337,7 +371,15 @@ fn preset_section(app: &App) -> El<'_> {
             });
         items.push(wrapper.into());
     }
-    let list = column(items).spacing(8).width(Length::Fill);
+    let mut grid: Vec<El<'_>> = Vec::new();
+    let mut items = items.into_iter();
+    while let Some(first) = items.next() {
+        let second = items
+            .next()
+            .unwrap_or_else(|| space().width(Length::Fill).into());
+        grid.push(row![first, second].spacing(8).into());
+    }
+    let list = column(grid).spacing(8).width(Length::Fill);
     let counter = format!(
         "{}/{}",
         if app.presets.is_empty() {
@@ -769,7 +811,10 @@ pub fn view(ui: &Ui) -> El<'_> {
     items.push(footer(app));
 
     let content = column(items).spacing(12).padding(16).width(Length::Fill);
-    let scrolling = scrollable(content).width(Length::Fill).height(Length::Fill);
+    let scrolling = scrollable(content)
+        .id(SCROLL_ID)
+        .width(Length::Fill)
+        .height(Length::Fill);
     container(scrolling)
         .width(Length::Fill)
         .height(Length::Fill)

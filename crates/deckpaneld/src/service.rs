@@ -1,4 +1,4 @@
-use std::{io, path::PathBuf, time::Duration};
+use std::{collections::HashSet, io, path::PathBuf, time::Duration};
 
 use deckpanel_core::{CHARGE_LIMIT_RANGE, Config, Preset, Profile, Sysfs, Watts};
 use deckpanel_ipc::{LimitDto, PresetDto, State};
@@ -52,10 +52,6 @@ fn io_error(err: io::Error) -> ServiceError {
 
 struct Inner {
     config: Config,
-    /// Last limits we applied (or read at startup), restored after a profile change.
-    limits: Option<Watts>,
-    /// Unique bus name of the client that enabled input intercept.
-    intercept_owner: Option<String>,
 }
 
 pub struct Service {
@@ -66,6 +62,8 @@ pub struct Service {
     intercept: Box<dyn InterceptBackend>,
     profile_settle: Duration,
     inner: Mutex<Inner>,
+    /// Bus names that asked for interception; locked apart from hardware state.
+    owners: Mutex<HashSet<String>>,
 }
 
 impl Service {
@@ -77,11 +75,6 @@ impl Service {
         intercept: Box<dyn InterceptBackend>,
     ) -> io::Result<Self> {
         let config = Config::load(&config_path)?;
-        let limits = sysfs.power_limits().ok().map(|limits| Watts {
-            spl: limits[0].current,
-            sppt: limits[1].current,
-            fppt: limits[2].current,
-        });
         Ok(Self {
             sysfs,
             config_path,
@@ -89,11 +82,8 @@ impl Service {
             profile,
             intercept,
             profile_settle: PROFILE_SETTLE,
-            inner: Mutex::new(Inner {
-                config,
-                limits,
-                intercept_owner: None,
-            }),
+            owners: Mutex::new(HashSet::new()),
+            inner: Mutex::new(Inner { config }),
         })
     }
 
@@ -157,7 +147,6 @@ impl Service {
         self.authorize(sender).await?;
         let mut inner = self.inner.lock().await;
         let applied = self.sysfs.set_power_limits(watts).map_err(io_error)?;
-        inner.limits = Some(applied);
         inner.config.active = None;
         inner.config.save(&self.config_path).map_err(io_error)?;
         Ok((applied.spl, applied.sppt, applied.fppt))
@@ -167,19 +156,16 @@ impl Service {
         self.authorize(sender).await?;
         let profile: Profile = profile.parse().map_err(io_error)?;
         let mut inner = self.inner.lock().await;
-        let limits = match inner.limits {
-            Some(limits) => Some(limits),
-            None => self.sysfs.power_limits().ok().map(|limits| Watts {
-                spl: limits[0].current,
-                sppt: limits[1].current,
-                fppt: limits[2].current,
-            }),
-        };
+        // The firmware may reset limits on a profile change: remember what is set now.
+        let limits = self.sysfs.power_limits().ok().map(|limits| Watts {
+            spl: limits[0].current,
+            sppt: limits[1].current,
+            fppt: limits[2].current,
+        });
         self.profile.set_profile(profile).await.map_err(io_error)?;
         sleep(self.profile_settle).await;
         if let Some(limits) = limits {
-            let applied = self.sysfs.set_power_limits(limits).map_err(io_error)?;
-            inner.limits = Some(applied);
+            self.sysfs.set_power_limits(limits).map_err(io_error)?;
         }
         inner.config.active = None;
         inner.config.save(&self.config_path).map_err(io_error)?;
@@ -207,28 +193,22 @@ impl Service {
             .preset(name)
             .cloned()
             .ok_or_else(|| ServiceError::InvalidInput(format!("unknown preset: {name}")))?;
-        self.apply_preset_locked(&mut inner, &preset).await?;
+        self.apply_preset_locked(&preset).await?;
         inner.config.active = Some(preset.name);
         inner.config.save(&self.config_path).map_err(io_error)?;
         Ok(())
     }
 
-    async fn apply_preset_locked(
-        &self,
-        inner: &mut Inner,
-        preset: &Preset,
-    ) -> Result<(), ServiceError> {
+    async fn apply_preset_locked(&self, preset: &Preset) -> Result<(), ServiceError> {
         // Profile first: the firmware may reset limits when the profile changes.
         self.profile
             .set_profile(preset.profile)
             .await
             .map_err(io_error)?;
         sleep(self.profile_settle).await;
-        let applied = self
-            .sysfs
+        self.sysfs
             .set_power_limits(preset.watts)
             .map_err(io_error)?;
-        inner.limits = Some(applied);
         Ok(())
     }
 
@@ -236,19 +216,20 @@ impl Service {
         self.authorize(sender).await?;
         let preset = Preset::try_from(preset).map_err(io_error)?;
         let mut inner = self.inner.lock().await;
-        inner.config.upsert(preset).map_err(io_error)?;
-        inner.config.save(&self.config_path).map_err(io_error)?;
+        let mut config = inner.config.clone();
+        config.upsert(preset).map_err(io_error)?;
+        config.save(&self.config_path).map_err(io_error)?;
+        inner.config = config;
         Ok(())
     }
 
     pub async fn delete_preset(&self, sender: &str, name: &str) -> Result<(), ServiceError> {
         self.authorize(sender).await?;
         let mut inner = self.inner.lock().await;
-        inner.config.remove(name).map_err(io_error)?;
-        if inner.config.active.as_deref() == Some(name) {
-            inner.config.active = None;
-        }
-        inner.config.save(&self.config_path).map_err(io_error)?;
+        let mut config = inner.config.clone();
+        config.remove(name).map_err(io_error)?;
+        config.save(&self.config_path).map_err(io_error)?;
+        inner.config = config;
         Ok(())
     }
 
@@ -258,55 +239,73 @@ impl Service {
         enabled: bool,
     ) -> Result<(), ServiceError> {
         self.authorize(sender).await?;
-        let mut inner = self.inner.lock().await;
-        self.intercept
-            .set_intercept(enabled)
-            .await
-            .map_err(io_error)?;
-        inner.intercept_owner = if enabled {
-            Some(sender.to_owned())
-        } else {
-            None
-        };
+        let mut owners = self.owners.lock().await;
+        if !enabled {
+            return self.release(&mut owners, sender).await.map_err(io_error);
+        }
+        self.intercept.set_intercept(true).await.map_err(io_error)?;
+        owners.insert(sender.to_owned());
+        // The caller may have left while we were working.
+        if !self.intercept.client_alive(sender).await {
+            self.release(&mut owners, sender).await.map_err(io_error)?;
+        }
         Ok(())
     }
 
-    /// Called when a bus name loses its owner. Releases intercept if it was our caller.
-    pub async fn on_name_owner_changed(&self, name: &str, new_owner: &str) -> io::Result<()> {
-        if !new_owner.is_empty() {
-            return Ok(());
-        }
-        let mut inner = self.inner.lock().await;
-        if inner.intercept_owner.as_deref() == Some(name) {
-            let result = self.intercept.set_intercept(false).await;
-            inner.intercept_owner = None;
-            result
+    /// Drops one owner; interception ends with the last one.
+    async fn release(&self, owners: &mut HashSet<String>, name: &str) -> io::Result<()> {
+        if owners.remove(name) && owners.is_empty() {
+            self.intercept.set_intercept(false).await
         } else {
             Ok(())
         }
     }
 
+    /// Called when a bus name loses its owner.
+    pub async fn on_name_owner_changed(&self, name: &str, new_owner: &str) -> io::Result<()> {
+        if !new_owner.is_empty() {
+            return Ok(());
+        }
+        let mut owners = self.owners.lock().await;
+        self.release(&mut owners, name).await
+    }
+
+    /// Releases owners that left while nobody was watching the bus.
+    pub async fn sweep_intercept_owners(&self) -> io::Result<()> {
+        let mut owners = self.owners.lock().await;
+        for name in owners.clone() {
+            if !self.intercept.client_alive(&name).await {
+                self.release(&mut owners, &name).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Clears interception left behind by a previous daemon that did not exit cleanly.
+    pub async fn reset_intercept(&self) -> io::Result<()> {
+        self.intercept.set_intercept(false).await
+    }
+
     /// Re-applies the active preset after boot or resume, without asking polkit.
     pub async fn restore_active(&self) -> Result<(), ServiceError> {
-        let mut inner = self.inner.lock().await;
+        let inner = self.inner.lock().await;
         let Some(name) = inner.config.active.clone() else {
             return Ok(());
         };
         let Some(preset) = inner.config.preset(&name).cloned() else {
             return Ok(());
         };
-        self.apply_preset_locked(&mut inner, &preset).await
+        self.apply_preset_locked(&preset).await
     }
 
     /// Releases InputPlumber intercept mode on daemon shutdown.
     pub async fn shutdown(&self) -> io::Result<()> {
-        let mut inner = self.inner.lock().await;
-        let was_enabled = inner.intercept_owner.take().is_some();
-        if was_enabled {
-            self.intercept.set_intercept(false).await
-        } else {
-            Ok(())
+        let mut owners = self.owners.lock().await;
+        if owners.is_empty() {
+            return Ok(());
         }
+        owners.clear();
+        self.intercept.set_intercept(false).await
     }
 }
 
@@ -676,6 +675,23 @@ mod tests {
         assert_eq!(
             env.intercept_calls.lock().unwrap().as_slice(),
             [true, false, true, false]
+        );
+    }
+
+    #[test]
+    fn intercept_stays_on_until_the_last_owner_releases_it() {
+        let env = Env::new();
+        let service = env.service();
+        zbus::block_on(service.set_input_intercept(":1.5", true)).unwrap();
+        zbus::block_on(service.set_input_intercept(":1.6", true)).unwrap();
+        // Neither a stranger nor one of two owners can switch it off.
+        zbus::block_on(service.set_input_intercept(":1.9", false)).unwrap();
+        zbus::block_on(service.set_input_intercept(":1.5", false)).unwrap();
+        assert_eq!(env.intercept_calls.lock().unwrap().as_slice(), [true, true]);
+        zbus::block_on(service.set_input_intercept(":1.6", false)).unwrap();
+        assert_eq!(
+            env.intercept_calls.lock().unwrap().as_slice(),
+            [true, true, false]
         );
     }
 

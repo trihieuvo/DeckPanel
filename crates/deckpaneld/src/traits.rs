@@ -19,4 +19,9 @@ pub trait ProfileBackend: Send + Sync {
 /// Sets InputPlumber's gamepad intercept mode (0 off, 2 everything).
 pub trait InterceptBackend: Send + Sync {
     fn set_intercept<'a>(&'a self, enabled: bool) -> BoxFuture<'a, io::Result<()>>;
+
+    /// Whether the bus peer that asked for interception is still connected.
+    fn client_alive<'a>(&'a self, _name: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(std::future::ready(true))
+    }
 }

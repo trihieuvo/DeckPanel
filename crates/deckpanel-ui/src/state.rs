@@ -16,10 +16,7 @@ pub enum IoCommand {
     RefreshState,
     SetTdp(u32),
     SetPowerLimits(Watts),
-    SetProfile {
-        profile: Profile,
-        reapply: Option<Watts>,
-    },
+    SetProfile(Profile),
     SetChargeLimit(u8),
     ApplyPreset(String),
     SavePreset(PresetDto),
@@ -161,6 +158,31 @@ impl App {
         rows
     }
 
+    /// Scroll position (0..=1) that keeps the focused row on screen: with the
+    /// offset at `top / (content - row height)` the row is fully visible in any
+    /// viewport at least as tall as itself.
+    pub fn focus_fraction(&self) -> f32 {
+        let preset_lines = self.presets.len().max(1).div_ceil(2) as f32;
+        // Approximate heights in logical pixels, mirroring `ui.rs`.
+        let height = |row: &Row| match row {
+            Row::Preset => 44.0 + 56.0 * preset_lines,
+            Row::Tdp => 170.0,
+            Row::Spl | Row::Sppt | Row::Fppt => 100.0,
+            Row::Profile | Row::Charge => 100.0,
+            Row::SavePreset => 100.0,
+            // Add and delete share one line.
+            Row::AddPreset | Row::DeletePreset => 74.0,
+        };
+        let rows = self.row_list();
+        let selected = self.selected_row.min(rows.len() - 1);
+        if rows[selected] == Row::DeletePreset || rows[selected] == Row::AddPreset {
+            return 1.0;
+        }
+        let top: f32 = rows[..selected].iter().map(height).sum();
+        let total: f32 = rows[..rows.len() - 1].iter().map(height).sum();
+        (top / (total - height(&rows[selected])).max(1.0)).clamp(0.0, 1.0)
+    }
+
     pub fn current_row(&self) -> Row {
         let rows = self.row_list();
         rows[self.selected_row.min(rows.len().saturating_sub(1))]
@@ -170,16 +192,10 @@ impl App {
         self.daemon_online && self.limits_known
     }
 
+    /// The single TDP bar spans the sustained limit; boost limits are raised to
+    /// their own minimum, so 10 W means 10 / 15 / 15.
     pub fn flat_bounds(&self) -> (u32, u32) {
-        let mins: Vec<u32> = self.limits.iter().map(|l| l.min.min(l.max)).collect();
-        let maxs: Vec<u32> = self.limits.iter().map(|l| l.max.max(l.min)).collect();
-        let mut lo = mins.iter().copied().max().unwrap_or(0);
-        let mut hi = maxs.iter().copied().min().unwrap_or(u32::MAX);
-        if lo > hi {
-            lo = mins.iter().copied().min().unwrap_or(0);
-            hi = maxs.iter().copied().max().unwrap_or(lo).max(lo);
-        }
-        (lo, hi)
+        self.limit_range(0)
     }
 
     pub fn flat_value(&self) -> u32 {
@@ -274,7 +290,10 @@ impl App {
             return Vec::new();
         }
         self.closing = true;
-        vec![IoCommand::Shutdown]
+        // An edit still waiting for its debounce must not be lost.
+        let mut commands = self.flush_pending();
+        commands.push(IoCommand::Shutdown);
+        commands
     }
 
     fn warn(&mut self, message: impl Into<String>) {
@@ -290,6 +309,8 @@ impl App {
                         self.warn("Daemon chưa chạy");
                         return Vec::new();
                     }
+                    // The preset replaces any edit that has not been sent yet.
+                    self.pending = None;
                     vec![IoCommand::ApplyPreset(preset.name)]
                 } else {
                     Vec::new()
@@ -423,20 +444,20 @@ impl App {
     /// Called on every UI timer tick; emits the pending TDP write once it has
     /// been stable for [`DEBOUNCE`].
     pub fn tick(&mut self, now: Instant) -> Vec<IoCommand> {
-        let Some(pending) = &self.pending else {
-            return Vec::new();
-        };
-        if now < pending.deadline {
+        if self.pending.as_ref().is_none_or(|p| now < p.deadline) {
             return Vec::new();
         }
-        let pending = self.pending.take().expect("checked above");
-        match pending.apply {
-            PendingApply::Flat(watts) => vec![IoCommand::SetTdp(watts)],
-            PendingApply::Custom(watts) => vec![IoCommand::SetPowerLimits(watts)],
+        self.flush_pending()
+    }
+
+    fn flush_pending(&mut self) -> Vec<IoCommand> {
+        match self.pending.take().map(|p| p.apply) {
+            Some(PendingApply::Flat(watts)) => vec![IoCommand::SetTdp(watts)],
+            Some(PendingApply::Custom(watts)) => vec![IoCommand::SetPowerLimits(watts)],
+            None => Vec::new(),
         }
     }
 
-    #[cfg(test)]
     pub fn pending_debounce(&self) -> bool {
         self.pending.is_some()
     }
@@ -450,13 +471,7 @@ impl App {
             return Vec::new();
         }
         self.profile = profile;
-        // Reapply the last value the daemon reported, not an unsent debounced edit.
-        let reapply = self.limits_known.then(|| Watts {
-            spl: self.limits[0].current,
-            sppt: self.limits[1].current,
-            fppt: self.limits[2].current,
-        });
-        vec![IoCommand::SetProfile { profile, reapply }]
+        vec![IoCommand::SetProfile(profile)]
     }
 
     fn cycle_profile(&mut self, delta: i32) -> Vec<IoCommand> {
@@ -787,27 +802,30 @@ mod tests {
     }
 
     #[test]
-    fn flat_tdp_respects_mins_and_never_underflows() {
+    fn flat_tdp_reaches_the_sustained_minimum() {
         let mut app = online();
+        for (limit, (min, max)) in app.limits.iter_mut().zip([(7, 25), (15, 30), (15, 35)]) {
+            (limit.min, limit.max) = (min, max);
+        }
         let t0 = Instant::now();
-        app.handle_ui(UiAction::NudgeFlat(-100), t0);
-        let (lo, _) = app.flat_bounds();
-        assert_eq!(lo, 8); // max of each limit's min
+        app.handle_ui(UiAction::SetFlat(10), t0);
         assert_eq!(
             app.watts,
             Watts {
-                spl: 8,
-                sppt: 8,
-                fppt: 8
+                spl: 10,
+                sppt: 15,
+                fppt: 15
             }
         );
+        app.handle_ui(UiAction::NudgeFlat(-100), t0);
+        assert_eq!(app.watts.spl, 7);
         app.handle_ui(UiAction::NudgeFlat(1000), t0);
         assert_eq!(
             app.watts,
             Watts {
-                spl: 30,
-                sppt: 30,
-                fppt: 30
+                spl: 25,
+                sppt: 25,
+                fppt: 25
             }
         );
     }
@@ -862,13 +880,7 @@ mod tests {
         let mut app = online();
         let t0 = Instant::now();
         let cmds = app.handle_ui(UiAction::SetProfile(Profile::Performance), t0);
-        assert_eq!(
-            cmds,
-            vec![IoCommand::SetProfile {
-                profile: Profile::Performance,
-                reapply: Some(app.watts),
-            }]
-        );
+        assert_eq!(cmds, vec![IoCommand::SetProfile(Profile::Performance)]);
         assert!(
             app.handle_ui(UiAction::SetProfile(Profile::Performance), t0)
                 .is_empty()
@@ -878,17 +890,7 @@ mod tests {
         let mut editing = online();
         editing.handle_ui(UiAction::SetFlat(22), t0);
         let cmds = editing.handle_ui(UiAction::SetProfile(Profile::Performance), t0);
-        assert_eq!(
-            cmds,
-            vec![IoCommand::SetProfile {
-                profile: Profile::Performance,
-                reapply: Some(Watts {
-                    spl: 15,
-                    sppt: 18,
-                    fppt: 25
-                }),
-            }]
-        );
+        assert_eq!(cmds, vec![IoCommand::SetProfile(Profile::Performance)]);
         assert_eq!(editing.tick(t0 + DEBOUNCE), vec![IoCommand::SetTdp(22)]);
 
         let cmds = app.cycle_profile(1);
@@ -1034,9 +1036,9 @@ mod tests {
         assert!(app.tdp_expanded);
         app.handle_nav(NavAction::Enter, false, t0);
         assert!(!app.tdp_expanded);
-        // Esc closes once.
+        // Esc closes once, sending the edit that was still waiting first.
         let cmds = app.handle_nav(NavAction::Close, false, t0);
-        assert_eq!(cmds, vec![IoCommand::Shutdown]);
+        assert_eq!(cmds, vec![IoCommand::SetTdp(16), IoCommand::Shutdown]);
         assert!(app.handle_nav(NavAction::Close, false, t0).is_empty());
         assert!(app.closing);
     }

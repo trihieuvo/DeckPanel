@@ -10,7 +10,6 @@ pub struct RunConfig {
     pub use_session_bus: bool,
     pub sysfs_root: PathBuf,
     pub listener: Mutex<Option<UnixListener>>,
-    pub socket_path: PathBuf,
 }
 
 static CONFIG: OnceLock<RunConfig> = OnceLock::new();

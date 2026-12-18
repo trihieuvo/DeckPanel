@@ -83,6 +83,9 @@ async fn watch_name_owner_changed_once(service: &Service, conn: &Connection) -> 
         .member("NameOwnerChanged")
         .build()?;
     let mut stream = MessageStream::for_match_rule(rule, conn, None).await?;
+    if let Err(err) = service.sweep_intercept_owners().await {
+        eprintln!("deckpaneld: releasing stale input intercept failed: {err}");
+    }
     while let Some(message) = stream.next().await {
         let message = message?;
         let Ok((name, _old_owner, new_owner)) =
@@ -99,6 +102,8 @@ async fn watch_name_owner_changed_once(service: &Service, conn: &Connection) -> 
     Ok(())
 }
 
+const RESUME_SETTLE: Duration = Duration::from_millis(1500);
+
 /// Re-applies the active preset when systemd-logind reports resume.
 pub async fn watch_prepare_for_sleep(service: Arc<Service>, conn: Connection) {
     loop {
@@ -112,6 +117,7 @@ pub async fn watch_prepare_for_sleep(service: Arc<Service>, conn: Connection) {
 async fn watch_prepare_for_sleep_once(service: &Service, conn: &Connection) -> zbus::Result<()> {
     let rule = MatchRule::builder()
         .msg_type(MessageType::Signal)
+        .sender("org.freedesktop.login1")
         .interface("org.freedesktop.login1.Manager")
         .member("PrepareForSleep")
         .path("/org/freedesktop/login1")
@@ -123,7 +129,12 @@ async fn watch_prepare_for_sleep_once(service: &Service, conn: &Connection) -> z
             continue;
         };
         // true = about to sleep; false = resuming.
-        if !starting && let Err(err) = service.restore_active().await {
+        if starting {
+            continue;
+        }
+        // Give the firmware and power-profiles-daemon time to finish resuming.
+        sleep(RESUME_SETTLE).await;
+        if let Err(err) = service.restore_active().await {
             eprintln!("deckpaneld: restoring active preset after resume failed: {err}");
         }
     }
