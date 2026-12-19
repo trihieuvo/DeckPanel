@@ -508,61 +508,20 @@ impl Service {
         Ok(applied)
     }
 
+    /// The controller cannot be read back, so the state is the saved choice.
     pub async fn get_rgb_state(&self) -> Result<RgbStateDto, ServiceError> {
         let _hardware = self.hardware.lock().await;
         let inner = self.inner.lock().await;
         let configured = inner.config.rgb.clone().map(|rgb| rgb.sanitize());
-        if !self.sysfs.rgb_supported() {
-            return Ok(RgbStateDto {
-                available: false,
-                enabled: false,
-                brightness: configured
-                    .as_ref()
-                    .map_or(RGB_DEFAULT_BRIGHTNESS, |rgb| rgb.brightness),
-                color: configured.as_ref().map_or(0xFF_FF_FF, |rgb| rgb.color),
-            });
-        }
-        match self.sysfs.rgb_reading() {
-            Ok(reading) => {
-                let enabled = reading.enabled();
-                let brightness = if enabled {
-                    reading.percent().clamp(1, 100)
-                } else {
-                    configured
-                        .as_ref()
-                        .map(|rgb| rgb.brightness)
-                        .unwrap_or_else(|| {
-                            let percent = reading.percent();
-                            if percent > 0 {
-                                percent
-                            } else {
-                                RGB_DEFAULT_BRIGHTNESS
-                            }
-                        })
-                };
-                let color = if enabled {
-                    reading.color()
-                } else {
-                    configured
-                        .as_ref()
-                        .map_or_else(|| reading.color(), |rgb| rgb.color)
-                };
-                Ok(RgbStateDto {
-                    available: true,
-                    enabled,
-                    brightness,
-                    color,
-                })
-            }
-            Err(_) => Ok(RgbStateDto {
-                available: false,
-                enabled: false,
-                brightness: configured
-                    .as_ref()
-                    .map_or(RGB_DEFAULT_BRIGHTNESS, |rgb| rgb.brightness),
-                color: configured.as_ref().map_or(0xFF_FF_FF, |rgb| rgb.color),
-            }),
-        }
+        let available = self.sysfs.rgb_supported();
+        Ok(RgbStateDto {
+            available,
+            enabled: available && configured.as_ref().is_some_and(|rgb| rgb.enabled),
+            brightness: configured
+                .as_ref()
+                .map_or(RGB_DEFAULT_BRIGHTNESS, |rgb| rgb.brightness),
+            color: configured.as_ref().map_or(0xFF_FF_FF, |rgb| rgb.color),
+        })
     }
 
     pub async fn set_rgb(
@@ -1466,11 +1425,11 @@ mod tests {
             let dir = format!("{base}/{name}");
             write_file(root, &format!("{dir}/current_value"), "1\n");
         }
-        let led = "class/leds/ally:rgb:joystick_rings";
-        write_file(root, &format!("{led}/brightness"), "128\n");
-        write_file(root, &format!("{led}/max_brightness"), "255\n");
-        write_file(root, &format!("{led}/multi_index"), "rgb rgb rgb rgb\n");
-        write_file(root, &format!("{led}/multi_intensity"), "0 0 0 0\n");
+        let hid = "class/hidraw/hidraw2/device";
+        write_file(root, &format!("{hid}/uevent"), "HID_ID=0003:00000B05:00001ABE\n");
+        fs::create_dir_all(root.join(hid)).unwrap();
+        fs::write(root.join(hid).join("report_descriptor"), [0x85, 0x5A]).unwrap();
+        write_file(root, "dev/hidraw2", "");
     }
 
     fn gpu_level(root: &Path) -> String {
@@ -2799,8 +2758,14 @@ mod tests {
         assert_eq!(fs::read_to_string(&od).unwrap().trim(), REAL_OD.trim());
     }
 
+    /// Level and RGB bytes of the last packets sent to the fake controller.
+    fn sent_color(env: &Env) -> (u8, [u8; 3]) {
+        let sent = fs::read(env._dir.path().join("dev/hidraw2")).unwrap();
+        (sent[68], [sent[132], sent[133], sent[134]])
+    }
+
     #[test]
-    fn set_rgb_writes_led_and_saves_config_and_restores_on_resume() {
+    fn set_rgb_sends_packets_saves_config_and_restores_on_resume() {
         let env = Env::new();
         let service = env.service();
         let initial = zbus::block_on(service.get_rgb_state()).unwrap();
@@ -2809,110 +2774,52 @@ mod tests {
         assert_eq!(initial.color, 0xFF_FF_FF);
         assert_eq!(initial.brightness, 50);
 
-        zbus::block_on(service.set_rgb(":1.1", true, 0xFF_00_00, 75)).unwrap();
-        let led = env
-            ._dir
-            .path()
-            .join("class/leds/ally:rgb:joystick_rings");
-        assert_eq!(
-            fs::read_to_string(led.join("multi_intensity"))
-                .unwrap()
-                .trim(),
-            "16711680 16711680 16711680 16711680"
-        );
-        let raw: u8 = fs::read_to_string(led.join("brightness"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        assert_eq!(raw, 191);
+        zbus::block_on(service.set_rgb(":1.1", true, 0xFF_00_00, 100)).unwrap();
+        assert_eq!(sent_color(&env), (3, [255, 0, 0]));
         let state = zbus::block_on(service.get_rgb_state()).unwrap();
         assert!(state.enabled);
         assert_eq!(state.color, 0xFF_00_00);
-        assert_eq!(state.brightness, 75);
         let saved = Config::load(&env.config_path).unwrap();
         assert_eq!(
             saved.rgb,
             Some(RgbConfig {
                 enabled: true,
                 color: 0xFF_00_00,
-                brightness: 75
+                brightness: 100
             })
         );
 
-        // Turn off: hardware brightness 0, saved choice kept.
+        // Resume: the controller lost the color, the daemon sends it again.
+        fs::write(env._dir.path().join("dev/hidraw2"), "").unwrap();
+        zbus::block_on(env.service().restore_all()).unwrap();
+        assert_eq!(sent_color(&env), (3, [255, 0, 0]));
+
         zbus::block_on(service.set_rgb(":1.1", false, 0x00_00_FF, 40)).unwrap();
-        assert_eq!(
-            fs::read_to_string(led.join("brightness"))
-                .unwrap()
-                .trim(),
-            "0"
-        );
+        assert_eq!(sent_color(&env), (0, [0, 0, 0]));
         let state = zbus::block_on(service.get_rgb_state()).unwrap();
         assert!(!state.enabled);
         assert_eq!(state.brightness, 40);
         assert_eq!(state.color, 0x00_00_FF);
-
-        // Simulate an external reset (driver lost the values), then resume restore.
-        fs::write(led.join("brightness"), "128\n").unwrap();
-        fs::write(led.join("multi_intensity"), "0 0 0 0\n").unwrap();
-        let restored = env.service();
-        zbus::block_on(restored.restore_all()).unwrap();
-        assert_eq!(
-            fs::read_to_string(led.join("multi_intensity"))
-                .unwrap()
-                .trim(),
-            "255 255 255 255"
-        );
-        assert_eq!(
-            fs::read_to_string(led.join("brightness"))
-                .unwrap()
-                .trim(),
-            "0"
-        );
     }
 
     #[test]
     fn restore_all_never_touches_rgb_when_never_configured() {
         let env = Env::new();
-        let led = env
-            ._dir
-            .path()
-            .join("class/leds/ally:rgb:joystick_rings");
-        fs::write(led.join("brightness"), "77\n").unwrap();
-        fs::write(led.join("multi_intensity"), "1 2 3 4\n").unwrap();
-        let service = env.service();
-        zbus::block_on(service.restore_all()).unwrap();
-        assert_eq!(
-            fs::read_to_string(led.join("brightness")).unwrap().trim(),
-            "77"
-        );
-        assert_eq!(
-            fs::read_to_string(led.join("multi_intensity"))
-                .unwrap()
-                .trim(),
-            "1 2 3 4"
-        );
+        zbus::block_on(env.service().restore_all()).unwrap();
+        assert!(fs::read(env._dir.path().join("dev/hidraw2")).unwrap().is_empty());
     }
 
     #[test]
-    fn set_rgb_rejects_bad_input_and_missing_led() {
+    fn set_rgb_rejects_bad_input_and_missing_controller() {
         let env = Env::new();
         let service = env.service();
-        assert!(matches!(
-            zbus::block_on(service.set_rgb(":1.1", true, 0xFF_00_00, 0)),
-            Err(ServiceError::InvalidInput(_))
-        ));
-        assert!(matches!(
-            zbus::block_on(service.set_rgb(":1.1", true, 0xFF_00_00, 101)),
-            Err(ServiceError::InvalidInput(_))
-        ));
-        fs::remove_dir_all(
-            env._dir
-                .path()
-                .join("class/leds/ally:rgb:joystick_rings"),
-        )
-        .unwrap();
+        for brightness in [0, 101] {
+            assert!(matches!(
+                zbus::block_on(service.set_rgb(":1.1", true, 0xFF_00_00, brightness)),
+                Err(ServiceError::InvalidInput(_))
+            ));
+        }
+        fs::remove_dir_all(env._dir.path().join("class/hidraw")).unwrap();
         let state = zbus::block_on(service.get_rgb_state()).unwrap();
         assert!(!state.available);
         assert!(matches!(
@@ -2922,9 +2829,8 @@ mod tests {
 
         let mut env = Env::new();
         env.allow = false;
-        let service = env.service();
         assert_eq!(
-            zbus::block_on(service.set_rgb(":1.9", true, 0xFF_00_00, 50)).unwrap_err(),
+            zbus::block_on(env.service().set_rgb(":1.9", true, 0xFF_00_00, 50)).unwrap_err(),
             ServiceError::Denied
         );
     }

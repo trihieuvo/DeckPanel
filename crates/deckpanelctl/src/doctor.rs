@@ -316,7 +316,7 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
         (
             "sysfs RGB",
             facts.sysfs_rgb,
-            "kiểm tra LED ally:rgb:joystick_rings (driver asus_rog_ally)",
+            "kiểm tra hidraw của tay cầm 0b05:1abe",
         ),
         (
             "sysfs firmware",

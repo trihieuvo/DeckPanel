@@ -16,8 +16,9 @@ PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX
 ProtectKernelTunables=yes
 # Both of the above make sysfs read-only; reopen only the trees holding the settings.
-# The /sys/class entries the daemon writes (firmware-attributes, power_supply and
-# ally:rgb:joystick_rings) are links into /sys/devices, so they are writable here.
+# The /sys/class entries the daemon writes (firmware-attributes, power_supply) are
+# links into /sys/devices, so they are writable here. The RGB rings are written
+# through /dev/hidraw*, so do not add PrivateDevices=.
 ReadWritePaths=/sys/devices /sys/firmware/acpi
 
 [Install]

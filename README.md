@@ -36,12 +36,11 @@ Mỗi mục in một dòng `OK` / `CẢNH BÁO` / `LỖI` kèm cách sửa; mã 
 
 ## Đèn RGB, tuỳ chọn firmware, xoay màn hình, chuột + phím, MangoHud
 
-- **Đèn RGB** (`/sys/class/leds/ally:rgb:joystick_rings`, 4 vùng `0xRRGGBB` trong
-  `multi_intensity`, độ sáng 0..255): bật/tắt, chọn màu sẵn (Trắng, Đỏ, Xanh lá,
-  Xanh dương, Tím, Cam) và độ sáng trong tab Hệ thống hoặc qua
+- **Đèn RGB** quanh cần analog: daemon gửi gói thẳng tới `hidraw` của tay cầm
+  (`0b05:1abe`, report `0x5A`), vì LED của kernel cắt màu về 255 và không làm đèn
+  sáng. Độ sáng giảm bằng cách giảm giá trị màu. Bộ điều khiển không đọc lại được
+  nên trạng thái là lựa chọn đã lưu; chưa từng chỉnh thì không đụng đèn.
   `deckpanelctl rgb`, `rgb on|off`, `rgb color <tên|RRGGBB>`, `rgb brightness <1-100>`.
-  Lựa chọn được lưu vào `config.toml`; nếu chưa từng chỉnh thì daemon không đụng đèn.
-  Đã chỉnh thì áp lại khi khởi động và sau khi ngủ dậy. Không có LED thì mục này mờ/ẩn.
 - **Tuỳ chọn firmware** (`boot_sound`, `mcu_powersave` trong
   `class/firmware-attributes/asus-armoury/attributes`): công tắc trong tab Hệ thống
   hoặc `deckpanelctl firmware [boot-sound|mcu-powersave on|off]`. Ghi qua daemon,
@@ -107,7 +106,7 @@ Build và cài:
 ```bash
 cd packaging/arch
 makepkg -f
-sudo pacman -U deckpanel-0.1.0-3-x86_64.pkg.tar.zst
+sudo pacman -U deckpanel-0.1.0-4-x86_64.pkg.tar.zst
 ```
 
 Nếu vừa cài bằng `install.sh`, gỡ bản đó trước để tránh hai bản cùng chạy:

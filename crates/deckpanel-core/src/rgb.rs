@@ -1,16 +1,26 @@
-//! Analog RGB joystick-ring LED (`class/leds/ally:rgb:joystick_rings`).
+//! Analog stick RGB rings of the ROG Ally.
 //!
-//! The ASUS driver exposes four zones (`multi_index` contains one `rgb` token
-//! per zone). Each zone in `multi_intensity` is a decimal 0xRRGGBB value and
-//! `brightness` is 0..=255.
+//! The kernel LED (`ally:rgb:joystick_rings`) caps every packed 0xRRGGBB value
+//! at 255 and lights nothing on the real machine, so the packets go straight to
+//! the controller's hidraw node, the same way HHD does it.
 
-use std::{fs, io, path::PathBuf};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 
 use crate::Sysfs;
 
-pub const RGB_LED_DIR: &str = "class/leds/ally:rgb:joystick_rings";
+/// `HID_ID` of the ROG Ally controller as it appears in `uevent`.
+const RGB_HID_ID: &str = "00000B05:00001ABE";
+/// Report descriptor item declaring report ID 0x5A, which takes LED packets.
+const RGB_REPORT_ITEM: [u8; 2] = [0x85, 0x5A];
+const RGB_PACKET_LEN: usize = 64;
 /// Preset colors offered by the UI and `deckpanelctl`.
 pub const RGB_PRESET_COLORS: [u32; 6] = [
     0xFF_FF_FF, // Trắng
@@ -67,38 +77,38 @@ impl RgbConfig {
     }
 }
 
-/// Live RGB state read from sysfs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RgbReading {
-    pub brightness: u8,
-    pub zones: Vec<u32>,
-}
-
-impl RgbReading {
-    /// The LED is on only if brightness is non-zero and at least one zone has
-    /// a non-black color.
-    pub fn enabled(&self) -> bool {
-        self.brightness > 0 && self.zones.iter().any(|color| *color & 0x00FF_FFFF != 0)
-    }
-
-    pub fn color(&self) -> u32 {
-        self.zones
-            .iter()
-            .map(|color| *color & 0x00FF_FFFF)
-            .find(|color| *color != 0)
-            .unwrap_or(RGB_DEFAULT_COLOR)
-    }
-
-    /// Brightness as 0..=100 %.
-    pub fn percent(&self) -> u8 {
-        ((u32::from(self.brightness) * 100 + 127) / 255) as u8
-    }
-}
-
-/// Converts 1..=100 % to the hardware 0..=255 range.
-pub fn rgb_brightness_to_raw(percent: u8) -> u8 {
-    let percent = u32::from(percent.clamp(0, 100));
-    ((percent * 255 + 50) / 100) as u8
+/// Packets for one solid color on all zones. The controller has only a few
+/// brightness levels, so the percentage scales the color instead.
+pub fn rgb_packets(config: &RgbConfig) -> [[u8; RGB_PACKET_LEN]; 5] {
+    let config = config.sanitize();
+    let (level, color) = if config.enabled {
+        (3, config.color)
+    } else {
+        (0, 0)
+    };
+    let scale = |shift: u32| {
+        (((color >> shift) & 0xFF) * u32::from(config.brightness) + 50) as u16 / 100
+    };
+    let packet = |bytes: &[u8]| {
+        let mut full = [0u8; RGB_PACKET_LEN];
+        full[..bytes.len()].copy_from_slice(bytes);
+        full
+    };
+    [
+        packet(b"\x5AASUS Tech.Inc."),
+        packet(&[0x5A, 0xBA, 0xC5, 0xC4, level]),
+        packet(&[
+            0x5A,
+            0xB3,
+            0,
+            0,
+            scale(16) as u8,
+            scale(8) as u8,
+            scale(0) as u8,
+        ]),
+        packet(&[0x5A, 0xB5]),
+        packet(&[0x5A, 0xB4]),
+    ]
 }
 
 /// Parses `RRGGBB`, `#RRGGBB` or `0xRRGGBB`.
@@ -130,108 +140,50 @@ pub fn parse_rgb_preset(name: &str) -> Option<u32> {
     }
 }
 
-fn read_trimmed(path: &std::path::Path) -> Option<String> {
-    fs::read_to_string(path)
-        .ok()
-        .map(|text| text.trim().to_owned())
-        .filter(|text| !text.is_empty())
-}
-
 impl Sysfs {
-    fn rgb_dir(&self) -> PathBuf {
-        self.root.join(RGB_LED_DIR)
+    /// hidraw node of the LED controller. A fake sysfs root looks for the node
+    /// under `<root>/dev`, so tests never reach the real device.
+    fn rgb_node(&self) -> Option<PathBuf> {
+        let dev = if self.root == Path::new("/sys") {
+            PathBuf::from("/dev")
+        } else {
+            self.root.join("dev")
+        };
+        fs::read_dir(self.root.join("class/hidraw"))
+            .ok()?
+            .flatten()
+            .find(|entry| {
+                let device = entry.path().join("device");
+                fs::read_to_string(device.join("uevent"))
+                    .is_ok_and(|text| text.contains(RGB_HID_ID))
+                    && fs::read(device.join("report_descriptor"))
+                        .is_ok_and(|bytes| bytes.windows(2).any(|w| w == RGB_REPORT_ITEM))
+            })
+            .map(|entry| dev.join(entry.file_name()))
     }
 
     pub fn rgb_supported(&self) -> bool {
-        let dir = self.rgb_dir();
-        dir.join("brightness").exists()
-            && dir.join("multi_intensity").exists()
-            && dir.join("multi_index").exists()
+        self.rgb_node().is_some()
     }
 
-    fn rgb_zone_count(&self) -> io::Result<usize> {
-        let dir = self.rgb_dir();
-        let index = read_trimmed(&dir.join("multi_index")).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "RGB multi_index not found")
-        })?;
-        let zones = index.split_whitespace().count();
-        if zones == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "RGB multi_index is empty",
-            ));
-        }
-        Ok(zones)
-    }
-
-    /// Reads live brightness and per-zone 0xRRGGBB values.
-    pub fn rgb_reading(&self) -> io::Result<RgbReading> {
-        let dir = self.rgb_dir();
-        let zones = self.rgb_zone_count()?;
-        let brightness_text = read_trimmed(&dir.join("brightness")).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "RGB brightness not found")
-        })?;
-        let brightness = brightness_text.parse::<u8>().map_err(|err| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid RGB brightness: {err}"),
-            )
-        })?;
-        let intensity_text = read_trimmed(&dir.join("multi_intensity")).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "RGB multi_intensity not found")
-        })?;
-        let values: Vec<u32> = intensity_text
-            .split_whitespace()
-            .map(|token| {
-                token.parse::<u32>().map_err(|err| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("invalid RGB intensity {token}: {err}"),
-                    )
-                })
-            })
-            .collect::<Result<_, _>>()?;
-        if values.len() < zones {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "RGB multi_intensity has {} values for {zones} zones",
-                    values.len()
-                ),
-            ));
-        }
-        Ok(RgbReading {
-            brightness,
-            zones: values.into_iter().take(zones).collect(),
-        })
-    }
-
-    /// Applies one solid color to every zone and the brightness. When disabled
-    /// brightness is written as 0; color is still stored so turning it back on
-    /// uses the selected color.
+    /// Applies one solid color to every zone, or turns the rings off.
     pub fn set_rgb(&self, config: &RgbConfig) -> io::Result<()> {
-        self.rgb_zone_count()?;
-        let config = config.sanitize();
-        let dir = self.rgb_dir();
-        let zones = self.rgb_zone_count()?;
-        let color = config.color & 0x00FF_FFFF;
-        let intensity = std::iter::repeat_n(color.to_string(), zones)
-            .collect::<Vec<_>>()
-            .join(" ");
-        fs::write(dir.join("multi_intensity"), format!("{intensity}\n"))?;
-        let raw = if config.enabled {
-            rgb_brightness_to_raw(config.brightness)
-        } else {
-            0
-        };
-        fs::write(dir.join("brightness"), format!("{raw}\n"))
+        let node = self
+            .rgb_node()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "RGB hidraw not found"))?;
+        let mut device = fs::OpenOptions::new().write(true).open(node)?;
+        for packet in rgb_packets(config) {
+            // One write call is one HID report.
+            device.write_all(&packet)?;
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     fn temp(tag: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -246,83 +198,61 @@ mod tests {
         path
     }
 
-    fn fake_led(root: &Path) {
-        let dir = root.join(RGB_LED_DIR);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("brightness"), "128\n").unwrap();
-        fs::write(dir.join("max_brightness"), "255\n").unwrap();
-        fs::write(dir.join("multi_index"), "rgb rgb rgb rgb\n").unwrap();
-        fs::write(dir.join("multi_intensity"), "0 0 0 0\n").unwrap();
+    fn fake_hidraw(root: &Path, name: &str, descriptor: &[u8]) {
+        let device = root.join("class/hidraw").join(name).join("device");
+        fs::create_dir_all(&device).unwrap();
+        fs::write(device.join("uevent"), "HID_ID=0003:00000B05:00001ABE\n").unwrap();
+        fs::write(device.join("report_descriptor"), descriptor).unwrap();
+        fs::create_dir_all(root.join("dev")).unwrap();
+        fs::write(root.join("dev").join(name), "").unwrap();
     }
 
     #[test]
-    fn reads_and_writes_four_rgb_zones_as_hex_colors() {
-        let root = temp("rw");
-        fake_led(&root);
+    fn writes_packets_only_to_the_interface_with_the_led_report() {
+        let root = temp("node");
+        fake_hidraw(&root, "hidraw0", &[0x85, 0x01]);
+        fake_hidraw(&root, "hidraw2", &[0x06, 0x85, 0x5A, 0xC0]);
         let sysfs = Sysfs::new(&root);
         assert!(sysfs.rgb_supported());
-        let reading = sysfs.rgb_reading().unwrap();
-        assert_eq!(reading.brightness, 128);
-        assert_eq!(reading.zones, vec![0, 0, 0, 0]);
-        assert!(!reading.enabled());
-        assert_eq!(reading.percent(), 50);
-
         sysfs
             .set_rgb(&RgbConfig {
                 enabled: true,
-                color: 0xFF_00_00,
-                brightness: 100,
-            })
-            .unwrap();
-        let intensity = fs::read_to_string(root.join(RGB_LED_DIR).join("multi_intensity")).unwrap();
-        assert_eq!(intensity.trim(), "16711680 16711680 16711680 16711680");
-        let brightness = fs::read_to_string(root.join(RGB_LED_DIR).join("brightness")).unwrap();
-        assert_eq!(brightness.trim(), "255");
-        let reading = sysfs.rgb_reading().unwrap();
-        assert!(reading.enabled());
-        assert_eq!(reading.color(), 0xFF_00_00);
-
-        // Off keeps the stored color in multi_intensity but writes brightness 0.
-        sysfs
-            .set_rgb(&RgbConfig {
-                enabled: false,
-                color: 0x12_34_56,
+                color: 0xFF_80_00,
                 brightness: 50,
             })
             .unwrap();
-        let brightness = fs::read_to_string(root.join(RGB_LED_DIR).join("brightness")).unwrap();
-        assert_eq!(brightness.trim(), "0");
-        let intensity = fs::read_to_string(root.join(RGB_LED_DIR).join("multi_intensity")).unwrap();
-        assert_eq!(intensity.trim(), "1193046 1193046 1193046 1193046");
-        let reading = sysfs.rgb_reading().unwrap();
-        assert!(!reading.enabled());
-        assert_eq!(reading.color(), 0x12_34_56);
+        let sent = fs::read(root.join("dev/hidraw2")).unwrap();
+        assert_eq!(sent.len(), 5 * RGB_PACKET_LEN);
+        assert_eq!(&sent[..15], b"\x5AASUS Tech.Inc.");
+        assert_eq!(&sent[64..69], &[0x5A, 0xBA, 0xC5, 0xC4, 3]);
+        assert_eq!(&sent[128..135], &[0x5A, 0xB3, 0, 0, 128, 64, 0]);
+        assert_eq!(&sent[192..194], &[0x5A, 0xB5]);
+        assert_eq!(&sent[256..258], &[0x5A, 0xB4]);
+        assert!(fs::read(root.join("dev/hidraw0")).unwrap().is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn missing_or_malformed_led_is_not_supported_or_errors() {
+    fn off_sends_black_and_missing_controller_is_an_error() {
+        let off = rgb_packets(&RgbConfig {
+            enabled: false,
+            color: 0xFF_FF_FF,
+            brightness: 100,
+        });
+        assert_eq!(off[1][4], 0);
+        assert_eq!(&off[2][4..7], &[0, 0, 0]);
         let root = temp("missing");
         let sysfs = Sysfs::new(&root);
         assert!(!sysfs.rgb_supported());
-        assert_eq!(sysfs.rgb_reading().unwrap_err().kind(), io::ErrorKind::NotFound);
         assert_eq!(
             sysfs.set_rgb(&RgbConfig::default()).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
-
-        fake_led(&root);
-        fs::write(
-            root.join(RGB_LED_DIR).join("multi_intensity"),
-            "1 2\n",
-        )
-        .unwrap();
-        assert_eq!(sysfs.rgb_reading().unwrap_err().kind(), io::ErrorKind::InvalidData);
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn color_parsing_and_brightness_scaling() {
+    fn color_parsing() {
         assert_eq!(parse_rgb_color("#ff8000"), Some(0xFF_80_00));
         assert_eq!(parse_rgb_color("0x00FF00"), Some(0x00_FF_00));
         assert_eq!(parse_rgb_color("123456"), Some(0x12_34_56));
@@ -331,8 +261,5 @@ mod tests {
         assert_eq!(parse_rgb_preset("red"), Some(0xFF_00_00));
         assert_eq!(parse_rgb_preset("Tím"), Some(0x80_00_FF));
         assert_eq!(parse_rgb_preset("#010203"), Some(0x01_02_03));
-        assert_eq!(rgb_brightness_to_raw(0), 0);
-        assert_eq!(rgb_brightness_to_raw(50), 128);
-        assert_eq!(rgb_brightness_to_raw(100), 255);
     }
 }
