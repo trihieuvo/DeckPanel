@@ -3,24 +3,90 @@
 Bảng chỉnh nhanh kiểu Armoury Crate cho ROG Ally trên Linux, viết bằng Rust.
 
 Kế hoạch chi tiết và tiến độ: [docs/PLAN.md](docs/PLAN.md).
+Thiết kế 7 tính năng: [docs/THIET-KE-7-TINH-NANG.md](docs/THIET-KE-7-TINH-NANG.md).
 
 ## Thành phần
 
-- `deckpanel-core`: đọc và kiểm tra giới hạn phần cứng.
-- `deckpaneld`: dịch vụ nền chạy quyền root (chưa làm).
-- `deckpanelctl`: lệnh dòng lệnh. Hiện có `status`.
-- Giao diện nổi (`iced` + `iced_layershell`): chưa làm.
+- `deckpanel-core`: đọc và kiểm tra giới hạn phần cứng, đường cong quạt, CPU boost, GPU.
+- `deckpaneld`: dịch vụ nền chạy quyền root, ghi `/sys`, lưu cấu hình ở `/var/lib/deckpanel/config.toml`.
+- `deckpanelctl`: lệnh dòng lệnh (`status`, `doctor`, TDP, quạt, preset, ...).
+- `deckpanel-agent`: dịch vụ người dùng, mở bảng bằng nút Armoury Crate và báo pin yếu.
+- `deckpanel-ui`: bảng nổi (`iced` + `iced_layershell`).
 
-## Thứ tự làm
-
-1. Dịch vụ nền và lệnh: TDP, chế độ điện, giới hạn sạc.
-2. Bắt tín hiệu nút bấm.
-3. Bảng nổi.
-4. Đường cong quạt.
+Đường cong quạt do DeckPanel ghi (Tự động của firmware không bị đụng tới) luôn giữ
+tối thiểu 10% ở mọi nhiệt độ; nhiệt độ cao vẫn có sàn an toàn cao hơn.
 
 ## Chạy thử
 
 ```bash
-cargo test
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p deckpanelctl -- status
+cargo run -p deckpanelctl -- doctor
 ```
+
+`deckpanelctl doctor` chỉ đọc, không cần sudo và không ghi gì: kiểm tra daemon/D-Bus,
+agent, InputPlumber `CompositeDevice0`/`InterceptMode`, polkit, các điều khiển sysfs,
+`wpctl`/`pactl`/`kscreen-doctor`, power-profiles-daemon, steamos-manager và bản cài trùng.
+Mỗi mục in một dòng `OK` / `CẢNH BÁO` / `LỖI` kèm cách sửa; mã thoát khác 0 chỉ khi có `LỖI`.
+
+## Cài từ mã nguồn (install.sh)
+
+```bash
+cargo build --release --locked
+sudo packaging/install.sh
+```
+
+`install.sh` cài binary vào `/usr/local/bin`, unit vào `/etc/systemd/system` và
+`/etc/systemd/user`, D-Bus conf vào `/etc/dbus-1/system.d`, polkit vào
+`/usr/share/polkit-1/actions`, desktop vào `/usr/local/share/applications`.
+
+Gỡ cài đặt mà vẫn giữ cấu hình:
+
+```bash
+sudo packaging/install.sh --uninstall
+```
+
+Lệnh này disable service, gỡ đủ 9 file đã cài và reload systemd/D-Bus; nó **không**
+đụng `/var/lib/deckpanel` (preset, cấu hình quạt, TDP đã lưu). Muốn xoá hẳn cấu hình:
+`sudo rm -rf /var/lib/deckpanel`.
+
+## Gói Arch (`packaging/arch/PKGBUILD`)
+
+PKGBUILD gọi `cargo build --release --locked` ngay trên checkout local (không tự
+tải nguồn, không `cargo update`) và cài vào đường dẫn chuẩn của gói:
+
+- binary: `/usr/bin/{deckpaneld,deckpanelctl,deckpanel-ui,deckpanel-agent}`
+- unit: `/usr/lib/systemd/system/deckpaneld.service`, `/usr/lib/systemd/user/deckpanel-agent.service`
+- D-Bus conf: `/usr/share/dbus-1/system.d/io.github.deckpanel.conf`
+- polkit: `/usr/share/polkit-1/actions/io.github.deckpanel.policy`
+- desktop: `/usr/share/applications/deckpanel.desktop`
+
+Unit được sửa `ExecStart` sang `/usr/bin` lúc đóng gói; các file nguồn trong `packaging/`
+vẫn dành cho `install.sh`. Việc bật service làm bằng file `.install` của gói (không
+dùng symlink trong gói): `post_install` chạy `systemctl enable --now deckpaneld.service`
+và `systemctl --global enable deckpanel-agent.service`; `post_upgrade` restart daemon
+và restart agent của các phiên đang chạy; `pre_remove` dừng/disable cả hai trước khi gỡ.
+Không script nào xoá `/var/lib/deckpanel`.
+
+Build và cài:
+
+```bash
+cd packaging/arch
+makepkg -f
+sudo pacman -U deckpanel-0.1.0-1-x86_64.pkg.tar.zst
+```
+
+Nếu vừa cài bằng `install.sh`, gỡ bản đó trước để tránh hai bản cùng chạy:
+
+```bash
+sudo packaging/install.sh --uninstall
+cd packaging/arch && makepkg -f
+sudo pacman -U deckpanel-*.pkg.tar.zst
+# Agent của phiên hiện tại (nếu chưa đăng xuất/đăng nhập lại):
+systemctl --user enable --now deckpanel-agent.service
+```
+
+Cập nhật: build lại và `sudo pacman -U ...` (script `.install` tự restart daemon).
+Gỡ gói: `sudo pacman -Rns deckpanel` (giữ nguyên `/var/lib/deckpanel`); muốn xoá cấu
+hình thì `sudo rm -rf /var/lib/deckpanel`.

@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use deckpanel_core::{BatteryStatus, FanMode, Profile};
+use deckpanel_core::{BatteryStatus, FAN_MIN_PCT, FanMode, Profile};
 use deckpanel_ipc::PowerAction;
 use iced::{
     Alignment, Border, Color, Element, Length, Shadow, Task, Theme,
@@ -396,6 +396,30 @@ fn button_style(
     }
 }
 
+fn action_button_sized<'a>(
+    label: impl Into<String>,
+    message: Message,
+    kind: ButtonKind,
+    enabled: bool,
+    width: Length,
+    font_size: f32,
+    padding: [f32; 2],
+) -> iced::widget::Button<'a, Message> {
+    let label = text(label.into())
+        .size(font_size)
+        .wrapping(iced::widget::text::Wrapping::None)
+        .color(if enabled { TEXT_COLOR } else { MUTED_COLOR });
+    let mut widget = button(label)
+        .width(width)
+        .height(48)
+        .padding(padding)
+        .style(button_style(kind, enabled));
+    if enabled {
+        widget = widget.on_press(message);
+    }
+    widget
+}
+
 fn action_button<'a>(
     label: impl Into<String>,
     message: Message,
@@ -403,18 +427,7 @@ fn action_button<'a>(
     enabled: bool,
     width: Length,
 ) -> iced::widget::Button<'a, Message> {
-    let label = text(label.into())
-        .size(17)
-        .color(if enabled { TEXT_COLOR } else { MUTED_COLOR });
-    let mut widget = button(label)
-        .width(width)
-        .height(48)
-        .padding([8.0, 12.0])
-        .style(button_style(kind, enabled));
-    if enabled {
-        widget = widget.on_press(message);
-    }
-    widget
+    action_button_sized(label, message, kind, enabled, width, 17.0, [8.0, 12.0])
 }
 
 fn card<'a>(content: impl Into<El<'a>>, highlighted: bool) -> El<'a> {
@@ -570,7 +583,7 @@ fn audio_output_section(app: &App) -> El<'_> {
     let content: El<'_> = match app.current_audio_output() {
         Some(output) => {
             let switchable = app.audio_outputs.len() > 1;
-            let label = truncate_label(&output.name, 30);
+            let label = truncate_label(&output.name, 26);
             column![
                 text("Đầu ra âm thanh").size(16).color(MUTED_COLOR),
                 row![
@@ -581,12 +594,14 @@ fn audio_output_section(app: &App) -> El<'_> {
                         switchable,
                         Length::Fixed(48.0),
                     ),
-                    action_button(
+                    action_button_sized(
                         label,
                         Message::Ui(UiAction::CycleAudioOutput(1)),
                         ButtonKind::Secondary,
                         switchable,
                         Length::Fill,
+                        14.0,
+                        [8.0, 8.0],
                     ),
                     action_button(
                         ">",
@@ -866,22 +881,25 @@ fn preset_section(app: &App) -> El<'_> {
     for (index, preset) in app.presets.iter().enumerate() {
         let selected = index == app.selected_preset;
         let active = preset.name == app.active_preset;
+        let name = truncate_label(&preset.name, 14);
         let label = if active {
-            format!("{}  •  {} W", preset.name, preset.spl)
+            format!("{name}  •  {} W", preset.spl)
         } else {
-            format!("{}  {} W", preset.name, preset.spl)
+            format!("{name}  {} W", preset.spl)
         };
         let kind = if selected {
             ButtonKind::Selected
         } else {
             ButtonKind::Secondary
         };
-        let widget = action_button(
+        let widget = action_button_sized(
             label,
             Message::Ui(UiAction::ApplyPreset(index)),
             kind,
             app.daemon_online,
             Length::Fill,
+            14.0,
+            [8.0, 6.0],
         );
         let wrapper = container(widget)
             .width(Length::Fill)
@@ -1275,12 +1293,14 @@ fn fan_mode_section(app: &App) -> El<'_> {
                 } else {
                     ButtonKind::Secondary
                 };
-                action_button(
+                action_button_sized(
                     fan_mode_label(mode),
                     Message::Ui(UiAction::SetFanMode(mode)),
                     kind,
                     enabled,
                     Length::Fill,
+                    14.0,
+                    [8.0, 4.0],
                 )
                 .into()
             })
@@ -1334,7 +1354,7 @@ fn fan_curve_section(app: &App) -> El<'_> {
         hint,
     ]
     .align_y(Alignment::Center);
-    let bar = slider(0..=100u8, pct, move |value| {
+    let bar = slider(FAN_MIN_PCT..=100u8, pct, move |value| {
         Message::Ui(UiAction::SetFanPoint(selected, value))
     })
     .step(5u8)
@@ -1386,23 +1406,35 @@ fn ac_policy_section(app: &App) -> El<'_> {
         .align_y(Alignment::Center),
         policy_highlighted,
     );
+    let ac_label = truncate_label(
+        &format!("Khi cắm sạc: {}", ac_preset_label(&app.ac_preset)),
+        32,
+    );
+    let battery_label = truncate_label(
+        &format!("Khi dùng pin: {}", ac_preset_label(&app.battery_preset)),
+        32,
+    );
     let ac_card = card(
-        action_button(
-            format!("Khi cắm sạc: {}", ac_preset_label(&app.ac_preset)),
+        action_button_sized(
+            ac_label,
             Message::Ui(UiAction::CycleAcPreset(true, 1)),
             ButtonKind::Secondary,
             enabled,
             Length::Fill,
+            14.0,
+            [8.0, 8.0],
         ),
         app.current_row() == StateRow::AcPreset,
     );
     let battery_card = card(
-        action_button(
-            format!("Khi dùng pin: {}", ac_preset_label(&app.battery_preset)),
+        action_button_sized(
+            battery_label,
             Message::Ui(UiAction::CycleAcPreset(false, 1)),
             ButtonKind::Secondary,
             enabled,
             Length::Fill,
+            14.0,
+            [8.0, 8.0],
         ),
         app.current_row() == StateRow::BatteryPreset,
     );
@@ -1595,19 +1627,21 @@ fn screen_section(app: &App) -> El<'_> {
             let label = match &option {
                 ScreenPref::Handheld => "Màn máy".to_owned(),
                 ScreenPref::Active => "Đang dùng".to_owned(),
-                ScreenPref::Named(name) => name.clone(),
+                ScreenPref::Named(name) => truncate_label(name, 16),
             };
             let kind = if app.screen == option {
                 ButtonKind::Selected
             } else {
                 ButtonKind::Secondary
             };
-            action_button(
+            action_button_sized(
                 label,
                 Message::Ui(UiAction::SetScreen(option)),
                 kind,
                 true,
                 Length::Fill,
+                14.0,
+                [8.0, 4.0],
             )
             .into()
         })
@@ -1639,12 +1673,14 @@ fn power_section(app: &App) -> El<'_> {
             } else {
                 ButtonKind::Secondary
             };
-            action_button(
+            action_button_sized(
                 power_label(action),
                 Message::Ui(UiAction::PowerPress(action)),
                 kind,
                 enabled,
                 Length::Fill,
+                14.0,
+                [8.0, 4.0],
             )
             .into()
         })

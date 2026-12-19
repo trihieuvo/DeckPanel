@@ -1,3 +1,5 @@
+mod doctor;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -13,13 +15,14 @@ Cách dùng:
 
 Lệnh:
   status                                          Xem trạng thái hiện tại
+  doctor                                          Kiểm tra hệ thống (chỉ đọc, không cần sudo)
   tdp <W>                                         Đặt TDP cho cả 3 giới hạn
   limits <spl> <sppt> <fppt>                      Đặt từng giới hạn công suất (W)
   profile <low-power|balanced|performance>        Đổi chế độ điện
   charge <40-100>                                 Đặt giới hạn sạc pin (%)
   fan                                             Xem đường cong quạt
   fan <auto|quiet|cool|custom>                    Đổi chế độ quạt
-  fan curve <p1> ... <p8>                         Đặt 8 điểm % (hoặc temp:pct)
+  fan curve <p1> ... <p8>                         Đặt 8 điểm % (10-100, hoặc temp:pct)
   ac                                              Xem tự đổi preset theo nguồn
   ac <on|off> [preset cắm] [preset pin]           Bật/tắt (dùng - để bỏ gán)
   cpu-boost                                       Xem CPU Boost
@@ -49,6 +52,7 @@ struct Cli {
 enum Command {
     Help,
     Status,
+    Doctor,
     Tdp(u32),
     Limits { spl: u32, sppt: u32, fppt: u32 },
     Profile(Profile),
@@ -119,9 +123,9 @@ fn parse_charge(s: &str) -> Result<u8, String> {
 fn parse_fan_pct(s: &str) -> Result<u8, String> {
     let value = s
         .parse::<u8>()
-        .map_err(|_| format!("phần trăm quạt phải là số nguyên 0..=100: {s}"))?;
-    if value > 100 {
-        return Err(format!("phần trăm quạt phải nằm trong 0..=100: {s}"));
+        .map_err(|_| format!("phần trăm quạt phải là số nguyên 10..=100: {s}"))?;
+    if !(10..=100).contains(&value) {
+        return Err(format!("phần trăm quạt phải nằm trong 10..=100: {s}"));
     }
     Ok(value)
 }
@@ -196,6 +200,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 return Err("status không nhận tham số".to_owned());
             }
             Command::Status
+        }
+        "doctor" => {
+            if rest.len() != 1 {
+                return Err("doctor không nhận tham số".to_owned());
+            }
+            Command::Doctor
         }
         "tdp" => {
             if rest.len() != 2 {
@@ -523,7 +533,7 @@ async fn run(cli: &Cli) -> Result<(), String> {
         .map_err(|e| format!("không tạo được proxy D-Bus: {}", one_line(e)))?;
 
     match &cli.command {
-        Command::Help | Command::Status => unreachable!(),
+        Command::Help | Command::Status | Command::Doctor => unreachable!(),
         Command::Tdp(watts) => {
             let (spl, sppt, fppt) = proxy
                 .set_tdp(*watts)
@@ -710,6 +720,16 @@ fn main() -> ExitCode {
         }
     };
 
+    if matches!(cli.command, Command::Doctor) {
+        let checks = doctor::run(cli.session_bus, cli.sysfs_root.as_deref());
+        doctor::print_checks(&checks);
+        return if doctor::has_errors(&checks) {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
+
     match zbus::block_on(run(&cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
@@ -800,13 +820,13 @@ mod tests {
         assert_eq!(points[0], (FAN_TEMPS[0], 10));
         assert_eq!(points[7], (FAN_TEMPS[7], 80));
         let Command::Fan(FanCommand::Curve(points)) = ok(&[
-            "fan", "curve", "40:5", "45:10", "55:18", "65:28", "75:45", "80:60", "85:78", "90:95",
+            "fan", "curve", "40:10", "45:10", "55:18", "65:28", "75:45", "80:60", "85:78", "90:95",
         ])
         .command
         else {
             panic!("expected fan curve");
         };
-        assert_eq!(points[0], (40, 5));
+        assert_eq!(points[0], (40, 10));
 
         assert_eq!(ok(&["ac"]).command, Command::Ac(AcCommand::Show));
         assert_eq!(
@@ -892,6 +912,8 @@ mod tests {
         assert!(parse(&["fan", "turbo"]).is_err());
         assert!(parse(&["fan", "curve", "10"]).is_err());
         assert!(parse(&["fan", "curve", "1", "2", "3", "4", "5", "6", "7", "101"]).is_err());
+        assert!(parse(&["fan", "curve", "9", "10", "20", "30", "40", "50", "60", "80"]).is_err());
+        assert!(parse(&["fan", "curve", "40:9", "45:10", "55:20", "65:30", "75:40", "80:50", "85:60", "90:80"]).is_err());
         assert!(parse(&["ac", "maybe"]).is_err());
         assert!(parse(&["preset"]).is_err());
         assert!(parse(&["preset", "save", "X", "1", "2", "3"]).is_err());

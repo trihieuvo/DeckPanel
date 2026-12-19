@@ -1,0 +1,65 @@
+# Maintainer: Võ Trí Hiệu <hieu981.vn@gmail.com>
+#
+# Local Arch package built from this repository (no network source fetch).
+# Build:  cd packaging/arch && makepkg -f
+# Install: sudo pacman -U deckpanel-*.pkg.tar.zst
+
+pkgname=deckpanel
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Quick power settings panel for ROG Ally on Linux"
+arch=('x86_64')
+url="https://example.invalid/deckpanel"
+license=('custom')
+depends=('glibc' 'gcc-libs')
+optdepends=(
+  'wireplumber: volume, microphone and audio output via wpctl'
+  'libpulse: audio change sync via pactl'
+  'kscreen: refresh rate and VRR via kscreen-doctor'
+  'power-profiles-daemon: platform profile switching'
+  'inputplumber: Armoury Crate button and gamepad input'
+  'spectacle: screenshot tool action'
+  'upower: battery time and low-battery alerts'
+)
+install=deckpanel.install
+source=()
+sha256sums=()
+
+_repo_dir="$(cd "$startdir/../.." && pwd)"
+
+build() {
+  cd "$_repo_dir"
+  # Build from the local checkout; --locked never updates Cargo.lock.
+  cargo build --release --locked
+}
+
+package() {
+  cd "$_repo_dir"
+
+  for bin in deckpaneld deckpanelctl deckpanel-ui deckpanel-agent; do
+    install -Dm755 "target/release/$bin" "$pkgdir/usr/bin/$bin"
+  done
+
+  install -d "$pkgdir/usr/lib/systemd/system" "$pkgdir/usr/lib/systemd/user"
+  sed 's|/usr/local/bin/|/usr/bin/|g' packaging/deckpaneld.service \
+    > "$pkgdir/usr/lib/systemd/system/deckpaneld.service"
+  sed 's|/usr/local/bin/|/usr/bin/|g' packaging/deckpanel-agent.service \
+    > "$pkgdir/usr/lib/systemd/user/deckpanel-agent.service"
+  chmod 644 \
+    "$pkgdir/usr/lib/systemd/system/deckpaneld.service" \
+    "$pkgdir/usr/lib/systemd/user/deckpanel-agent.service"
+
+  install -Dm644 packaging/io.github.deckpanel.conf \
+    "$pkgdir/usr/share/dbus-1/system.d/io.github.deckpanel.conf"
+
+  install -d "$pkgdir/usr/share/polkit-1/actions"
+  sed 's|/usr/local/bin/|/usr/bin/|g' packaging/io.github.deckpanel.policy \
+    > "$pkgdir/usr/share/polkit-1/actions/io.github.deckpanel.policy"
+  chmod 644 "$pkgdir/usr/share/polkit-1/actions/io.github.deckpanel.policy"
+
+  install -d "$pkgdir/usr/share/applications"
+  sed -e 's|/usr/local/bin/|/usr/bin/|g' -e 's|/usr/local/share/|/usr/share/|g' \
+    packaging/deckpanel.desktop \
+    > "$pkgdir/usr/share/applications/deckpanel.desktop"
+  chmod 644 "$pkgdir/usr/share/applications/deckpanel.desktop"
+}

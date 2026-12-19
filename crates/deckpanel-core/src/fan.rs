@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::Sysfs;
 
 pub const FAN_TEMPS: [u8; 8] = [35, 45, 55, 65, 75, 80, 85, 90];
-pub const FAN_QUIET_PCT: [u8; 8] = [5, 10, 18, 28, 45, 60, 78, 95];
+/// Never let a DeckPanel-written curve stop the fan completely.
+pub const FAN_MIN_PCT: u8 = 10;
+pub const FAN_QUIET_PCT: [u8; 8] = [10, 10, 18, 28, 45, 60, 78, 95];
 pub const FAN_COOL_PCT: [u8; 8] = [20, 30, 45, 60, 75, 85, 95, 100];
 pub const FAN_CUSTOM_PCT: [u8; 8] = [10, 18, 28, 42, 58, 72, 85, 100];
 
@@ -24,6 +26,7 @@ pub fn default_fan_custom_points() -> [(u8, u8); 8] {
 }
 
 /// Lower percentage required by the hard thermal safety floor at `temp` °C.
+/// Every temperature keeps the fan at least at [`FAN_MIN_PCT`].
 pub fn fan_safety_floor(temp: u8) -> u8 {
     if temp >= 95 {
         100
@@ -34,14 +37,15 @@ pub fn fan_safety_floor(temp: u8) -> u8 {
     } else if temp >= 70 {
         30
     } else {
-        0
+        FAN_MIN_PCT
     }
 }
 
 /// Clamps a curve into the safe envelope: temperatures are 30..=95, non-decreasing,
 /// with `85 <= last <= 95`; percentages are non-decreasing, stay within
 /// 0..=100, and keep the EC-interpolated curve (endpoints held) at or above
-/// [`fan_safety_floor`] for every integer temperature from 30 to 100 °C.
+/// [`fan_safety_floor`] (and therefore at least [`FAN_MIN_PCT`]) for every
+/// integer temperature from 30 to 100 °C.
 pub fn enforce_fan_safety(points: [(u8, u8); 8]) -> [(u8, u8); 8] {
     let mut temps = [0u8; 8];
     let mut last_temp = 30u8;
@@ -53,7 +57,7 @@ pub fn enforce_fan_safety(points: [(u8, u8); 8]) -> [(u8, u8); 8] {
     temps[7] = temps[7].max(85);
 
     let mut pcts = [0u8; 8];
-    let mut last_pct = 0u8;
+    let mut last_pct = FAN_MIN_PCT;
     for (i, (_, pct)) in points.iter().enumerate() {
         let pct = (*pct)
             .min(100)
@@ -479,6 +483,21 @@ mod tests {
         assert_eq!(low[7].0, 85);
         // Held from 85 °C through 100 °C, and 95 °C requires 100 %.
         assert_eq!(low[7].1, 100);
+        assert!(low.iter().all(|point| point.1 >= FAN_MIN_PCT));
+        assert_eq!(low[0].1, FAN_MIN_PCT);
+        // Every DeckPanel curve keeps the fan spinning even at the coldest point.
+        for points in [
+            FanMode::Quiet.points(default_fan_custom_points()).unwrap(),
+            FanMode::Cool.points(default_fan_custom_points()).unwrap(),
+            FanMode::Custom.points(default_fan_custom_points()).unwrap(),
+        ] {
+            for temp in 30..=100u8 {
+                assert!(fan_curve_pct(points, temp) + 1e-4 >= f32::from(FAN_MIN_PCT));
+            }
+            for (_, pct) in points {
+                assert!(pct >= FAN_MIN_PCT);
+            }
+        }
 
         // Every integer temperature from 30 to 100 °C meets the floor.
         for temp in 30..=100u8 {
@@ -533,6 +552,7 @@ mod tests {
             let curve = enforce_fan_safety(raw);
             for temp in 30..=100u8 {
                 let floor = f32::from(fan_safety_floor(temp));
+                assert!(floor >= f32::from(FAN_MIN_PCT));
                 assert!(
                     fan_curve_pct(curve, temp) + 1e-4 >= floor,
                     "seed {seed} temp {temp} curve {curve:?}"
@@ -586,8 +606,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             applied,
-            fan_points_from_pct([5, 10, 20, 30, 45, 60, 80, 100])
+            fan_points_from_pct([10, 10, 20, 30, 45, 60, 80, 100])
         );
+        for temp in 30..=100u8 {
+            assert!(fan_curve_pct(applied, temp) + 1e-4 >= f32::from(FAN_MIN_PCT));
+        }
         for ch in ["pwm1", "pwm2"] {
             assert_eq!(read_enable(&tmp.path, ch), "1");
             for n in 1..=8 {

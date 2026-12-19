@@ -1176,6 +1176,13 @@ custom = [[20, 0], [70, 0], [75, 0], [80, 0], [85, 0], [90, 0], [96, 0], [99, 0]
         assert!(loaded.fan.custom[0].0 >= 30);
         assert_eq!(loaded.fan.custom[7].0, 95);
         assert_eq!(loaded.fan.custom[7].1, 100);
+        assert!(
+            loaded
+                .fan
+                .custom
+                .iter()
+                .all(|point| point.1 >= FAN_MIN_PCT)
+        );
 
         let mut unsafe_config = loaded.clone();
         unsafe_config.fan.custom = [(10, 0); 8];

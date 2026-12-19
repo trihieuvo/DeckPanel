@@ -1,0 +1,45 @@
+# shellcheck shell=bash
+# Package hooks for deckpanel. /var/lib/deckpanel holds user configuration and
+# is deliberately never touched here (or on removal).
+
+_restart_user_agents() {
+  local action="$1" runtime uid user
+  for runtime in /run/user/[0-9]*; do
+    [ -S "$runtime/bus" ] || continue
+    uid="${runtime##*/}"
+    user="$(id -un "$uid" 2>/dev/null)" || continue
+    runuser -u "$user" -- env \
+      XDG_RUNTIME_DIR="$runtime" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
+      systemctl --user "$action" deckpanel-agent.service >/dev/null 2>&1 || true
+  done
+}
+
+post_install() {
+  systemctl daemon-reload
+  systemctl reload dbus.service >/dev/null 2>&1 || true
+  systemctl enable --now deckpaneld.service
+  # Global enable: every user session starts the agent at login.
+  systemctl --global enable deckpanel-agent.service
+  _restart_user_agents start
+}
+
+post_upgrade() {
+  systemctl daemon-reload
+  systemctl reload dbus.service >/dev/null 2>&1 || true
+  systemctl enable deckpaneld.service
+  systemctl restart deckpaneld.service
+  systemctl --global enable deckpanel-agent.service
+  _restart_user_agents try-restart
+}
+
+pre_remove() {
+  systemctl disable --now deckpaneld.service >/dev/null 2>&1 || true
+  systemctl --global disable deckpanel-agent.service >/dev/null 2>&1 || true
+  _restart_user_agents stop
+}
+
+post_remove() {
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl reload dbus.service >/dev/null 2>&1 || true
+}

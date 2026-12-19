@@ -909,7 +909,7 @@ impl App {
         let prev = if index > 0 {
             self.fan_custom[index - 1].1
         } else {
-            0
+            deckpanel_core::FAN_MIN_PCT
         };
         let next = if index < 7 {
             self.fan_custom[index + 1].1
