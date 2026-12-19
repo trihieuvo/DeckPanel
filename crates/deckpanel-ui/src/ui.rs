@@ -729,29 +729,19 @@ pub fn layer_style(_ui: &Ui, _theme: &Theme) -> iced::theme::Style {
 type El<'a> = Element<'a, Message>;
 
 // ---------------------------------------------------------------------------
-// Reusable UI primitives (Direction A: Floating Glass Blade)
+// Reusable UI primitives (Style 1: Optical Liquid Glass)
 // ---------------------------------------------------------------------------
-
-fn icon_badge<'a>(kind: Icon, color: Color) -> El<'a> {
-    container(icons::icon(kind, theme::CARD_ICON_SIZE, color))
-        .width(Length::Fixed(theme::CARD_ICON_BOX))
-        .height(Length::Fixed(theme::CARD_ICON_BOX))
-        .center_x(Length::Fixed(theme::CARD_ICON_BOX))
-        .center_y(Length::Fixed(theme::CARD_ICON_BOX))
-        .style(theme::icon_box_style)
-        .into()
-}
 
 fn card_head<'a>(kind: Icon, icon_color: Color, title: &'a str, trailing: Option<El<'a>>) -> El<'a> {
     let mut r = row![
-        icon_badge(kind, icon_color),
+        icons::icon(kind, theme::CARD_ICON_SIZE, icon_color),
         text(title)
-            .size(14.5)
-            .font(FONT_BOLD)
+            .size(13.5)
+            .font(FONT_SEMIBOLD)
             .color(theme::TEXT_PRIMARY),
         space().width(Length::Fill),
     ]
-    .spacing(9)
+    .spacing(8)
     .align_y(Alignment::Center);
     if let Some(trail) = trailing {
         r = r.push(trail);
@@ -762,18 +752,79 @@ fn card_head<'a>(kind: Icon, icon_color: Color, title: &'a str, trailing: Option
 fn focus_bar<'a>(t: f32) -> El<'a> {
     container(
         container(space())
-            .width(Length::Fixed(4.0))
+            .width(Length::Fixed(3.0))
             .height(Length::Fill)
             .style(theme::focus_bar_style_t(t)),
     )
     .padding(Padding {
-        top: 17.0,
+        top: 10.0,
         right: 0.0,
-        bottom: 17.0,
+        bottom: 10.0,
         left: 1.0,
     })
     .height(Length::Fill)
     .into()
+}
+
+fn segmented_track<'a>(content: impl Into<El<'a>>) -> El<'a> {
+    container(content)
+        .width(Length::Fill)
+        .padding(3.0)
+        .style(theme::segmented_track_style)
+        .into()
+}
+
+fn segmented_row<'a>(buttons: Vec<El<'a>>) -> El<'a> {
+    segmented_track(
+        row(buttons)
+            .spacing(theme::SEG_GAP)
+            .width(Length::Fill),
+    )
+}
+
+fn segmented_two_col<'a>(mut items: Vec<El<'a>>) -> El<'a> {
+    let mut rows: Vec<El<'a>> = Vec::new();
+    let mut iter = items.drain(..);
+    while let Some(first) = iter.next() {
+        let second = iter
+            .next()
+            .unwrap_or_else(|| space().width(Length::Fill).into());
+        rows.push(
+            row![first, second]
+                .spacing(theme::SEG_GAP)
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+    segmented_track(
+        column(rows)
+            .spacing(theme::SEG_GAP)
+            .width(Length::Fill),
+    )
+}
+
+fn segmented_three_col<'a>(items: Vec<El<'a>>) -> El<'a> {
+    let mut rows: Vec<El<'a>> = Vec::new();
+    let mut iter = items.into_iter();
+    while let Some(first) = iter.next() {
+        let second = iter
+            .next()
+            .unwrap_or_else(|| space().width(Length::Fill).into());
+        let third = iter
+            .next()
+            .unwrap_or_else(|| space().width(Length::Fill).into());
+        rows.push(
+            row![first, second, third]
+                .spacing(theme::SEG_GAP)
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+    segmented_track(
+        column(rows)
+            .spacing(theme::SEG_GAP)
+            .width(Length::Fill),
+    )
 }
 
 fn card<'a>(content: impl Into<El<'a>>, focused: bool) -> El<'a> {
@@ -875,7 +926,6 @@ fn pill_button_sized<'a>(
 }
 
 fn m3_switch<'a>(t: f32, enabled: bool) -> El<'a> {
-    let fx = current_fx();
     let t = t.clamp(0.0, 1.0);
     let track_bg = if !enabled {
         theme::rgba(255, 255, 255, 0.06)
@@ -885,26 +935,17 @@ fn m3_switch<'a>(t: f32, enabled: bool) -> El<'a> {
     let track_border = if !enabled {
         theme::rgba(255, 255, 255, 0.08)
     } else {
-        lerp_color(theme::RIM_CARD, theme::ACCENT_BRIGHT, t)
+        lerp_color(theme::rgba(255, 255, 255, 0.14), theme::rgba(255, 255, 255, 0.30), t)
     };
     let knob_color = if !enabled {
-        theme::TEXT_MUTED
+        theme::rgba(255, 255, 255, 0.42)
     } else {
-        lerp_color(theme::TEXT_SECONDARY, theme::ON_ACCENT, t)
+        Color::WHITE
     };
-    let travel = (theme::SWITCH_TRACK_W - 8.0 - theme::SWITCH_KNOB_SIZE).max(0.0);
-    let knob_left = 4.0 + travel * t;
+    let inset = 3.0;
+    let travel = (theme::SWITCH_TRACK_W - inset * 2.0 - theme::SWITCH_KNOB_SIZE).max(0.0);
+    let knob_left = inset + travel * t;
     let knob_top = ((theme::SWITCH_TRACK_H - theme::SWITCH_KNOB_SIZE) * 0.5).max(0.0);
-    let shadow = if fx.is_gpu && enabled && t > 0.05 {
-        let base = theme::FOCUS_SHADOW_GPU;
-        iced::Shadow {
-            color: Color::from_rgba(base.color.r, base.color.g, base.color.b, base.color.a * t),
-            offset: iced::Vector::new(0.0, base.offset.y * t),
-            blur_radius: base.blur_radius * t,
-        }
-    } else {
-        iced::Shadow::default()
-    };
     let knob = container(space())
         .width(Length::Fixed(theme::SWITCH_KNOB_SIZE))
         .height(Length::Fixed(theme::SWITCH_KNOB_SIZE))
@@ -928,10 +969,10 @@ fn m3_switch<'a>(t: f32, enabled: bool) -> El<'a> {
         background: Some(track_bg.into()),
         border: iced::Border {
             color: track_border,
-            width: 1.5,
+            width: 1.0,
             radius: theme::RADIUS_FULL.into(),
         },
-        shadow,
+        shadow: iced::Shadow::default(),
         ..container::Style::default()
     });
     container(track)
@@ -940,6 +981,91 @@ fn m3_switch<'a>(t: f32, enabled: bool) -> El<'a> {
         .center_x(Length::Fixed(theme::SWITCH_TRACK_W))
         .center_y(Length::Fixed(theme::TOUCH_HEIGHT))
         .into()
+}
+
+/// Pure visual overlay wrapper that guarantees zero pointer/touch/event
+/// interception (used for the directional specular glass bevel rim).
+struct PassiveOverlay<'a, Msg> {
+    inner: Element<'a, Msg>,
+}
+
+impl<'a, Msg> PassiveOverlay<'a, Msg> {
+    fn new(inner: impl Into<Element<'a, Msg>>) -> Self {
+        Self {
+            inner: inner.into(),
+        }
+    }
+}
+
+impl<Msg> iced_core::Widget<Msg, Theme, iced_renderer::Renderer> for PassiveOverlay<'_, Msg> {
+    fn tag(&self) -> iced_core::widget::tree::Tag {
+        self.inner.as_widget().tag()
+    }
+
+    fn state(&self) -> iced_core::widget::tree::State {
+        self.inner.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<iced_core::widget::Tree> {
+        vec![iced_core::widget::Tree::new(&self.inner)]
+    }
+
+    fn diff(&self, tree: &mut iced_core::widget::Tree) {
+        tree.diff_children(std::slice::from_ref(&self.inner));
+    }
+
+    fn size(&self) -> iced::Size<Length> {
+        self.inner.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced_core::widget::Tree,
+        renderer: &iced_renderer::Renderer,
+        limits: &iced_core::layout::Limits,
+    ) -> iced_core::layout::Node {
+        self.inner
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn mouse_interaction(
+        &self,
+        _tree: &iced_core::widget::Tree,
+        _layout: iced_core::Layout<'_>,
+        _cursor: iced_core::mouse::Cursor,
+        _viewport: &iced::Rectangle,
+        _renderer: &iced_renderer::Renderer,
+    ) -> iced_core::mouse::Interaction {
+        iced_core::mouse::Interaction::None
+    }
+
+    fn draw(
+        &self,
+        tree: &iced_core::widget::Tree,
+        renderer: &mut iced_renderer::Renderer,
+        theme: &Theme,
+        style: &iced_core::renderer::Style,
+        layout: iced_core::Layout<'_>,
+        cursor: iced_core::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        self.inner.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+}
+
+impl<'a, Msg: 'a> From<PassiveOverlay<'a, Msg>> for Element<'a, Msg> {
+    fn from(overlay: PassiveOverlay<'a, Msg>) -> Self {
+        Element::new(overlay)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1161,49 +1287,6 @@ fn liquid_slider_u32<'a>(
         .into()
 }
 
-fn two_col_grid<'a>(mut items: Vec<El<'a>>) -> El<'a> {
-    let mut rows: Vec<El<'a>> = Vec::new();
-    let mut iter = items.drain(..);
-    while let Some(first) = iter.next() {
-        let second = iter
-            .next()
-            .unwrap_or_else(|| space().width(Length::Fill).into());
-        rows.push(
-            row![first, second]
-                .spacing(theme::CONTROL_GAP)
-                .width(Length::Fill)
-                .into(),
-        );
-    }
-    column(rows)
-        .spacing(theme::CONTROL_GAP)
-        .width(Length::Fill)
-        .into()
-}
-
-fn three_col_grid<'a>(items: Vec<El<'a>>) -> El<'a> {
-    let mut rows: Vec<El<'a>> = Vec::new();
-    let mut iter = items.into_iter();
-    while let Some(first) = iter.next() {
-        let second = iter
-            .next()
-            .unwrap_or_else(|| space().width(Length::Fill).into());
-        let third = iter
-            .next()
-            .unwrap_or_else(|| space().width(Length::Fill).into());
-        rows.push(
-            row![first, second, third]
-                .spacing(theme::CONTROL_GAP)
-                .width(Length::Fill)
-                .into(),
-        );
-    }
-    column(rows)
-        .spacing(theme::CONTROL_GAP)
-        .width(Length::Fill)
-        .into()
-}
-
 fn status_banner<'a>(message: String, kind: BannerKind) -> El<'a> {
     container(
         text(message)
@@ -1253,12 +1336,12 @@ fn muted_value<'a>(val: impl Into<String>) -> El<'a> {
 fn bumper_hint<'a>(label: &'static str) -> El<'a> {
     container(
         text(label)
-            .size(11)
-            .font(FONT_EXTRABOLD)
+            .size(10)
+            .font(FONT_BOLD)
             .color(theme::TEXT_MUTED)
             .wrapping(iced::widget::text::Wrapping::None),
     )
-    .padding([3.0, 10.0])
+    .padding([2.0, 8.0])
     .style(theme::bumper_hint_style)
     .into()
 }
@@ -1277,8 +1360,8 @@ fn rail_tab_icon(tab: Tab) -> Icon {
 fn section_header<'a>(label: &'a str) -> El<'a> {
     container(
         text(label)
-            .size(10.5)
-            .font(FONT_EXTRABOLD)
+            .size(10.0)
+            .font(FONT_BOLD)
             .color(theme::TEXT_MUTED)
             .wrapping(iced::widget::text::Wrapping::None),
     )
@@ -1286,7 +1369,7 @@ fn section_header<'a>(label: &'a str) -> El<'a> {
         top: 4.0,
         right: 4.0,
         bottom: 0.0,
-        left: 6.0,
+        left: 4.0,
     })
     .into()
 }
@@ -1362,10 +1445,10 @@ fn nav_rail(app: &App, tab_indicator_pos: f32) -> El<'_> {
             .width(Length::Fill)
             .height(Length::Fixed(theme::RAIL_TAB_HEIGHT))
             .style(move |_theme| container::Style {
-                background: Some(theme::ACCENT_CONTAINER.into()),
+                background: Some(theme::glass_lens_bg(false)),
                 border: iced::Border {
-                    color: theme::ACCENT_BORDER,
-                    width: 1.5,
+                    color: theme::RIM_LENS,
+                    width: 1.0,
                     radius: theme::RADIUS_RAIL_TAB.into(),
                 },
                 shadow: indicator_shadow,
@@ -1385,42 +1468,8 @@ fn nav_rail(app: &App, tab_indicator_pos: f32) -> El<'_> {
     ]
     .push_under(indicator_layer);
 
-    let bat_pct = app
-        .telemetry
-        .battery_percent
-        .map_or_else(|| "—".to_owned(), |p| format!("{p}%"));
-    let bat_color = match app.weak_battery() {
-        Some((_, true)) => theme::DANGER,
-        Some((_, false)) => theme::WARN,
-        None => theme::OK,
-    };
-    let watts_str = app
-        .telemetry
-        .apu_watts
-        .map_or_else(|| "—".to_owned(), |w| format!("{w:.1}W"));
-    let bat_pill = container(
-        column![
-            text(bat_pct)
-                .size(14)
-                .font(FONT_EXTRABOLD)
-                .color(bat_color)
-                .wrapping(iced::widget::text::Wrapping::None),
-            text(watts_str)
-                .size(10)
-                .font(FONT_BOLD)
-                .color(theme::TEXT_SECONDARY)
-                .wrapping(iced::widget::text::Wrapping::None),
-        ]
-        .spacing(2)
-        .align_x(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .center_x(Length::Fill)
-    .padding([8.0, 3.0])
-    .style(theme::rail_battery_style);
-
     let refresh_btn = button(
-        container(icons::icon(Icon::Refresh, 20.0, theme::TEXT_PRIMARY))
+        container(icons::icon(Icon::Refresh, 17.0, theme::TEXT_SECONDARY))
             .center_x(Length::Fill)
             .center_y(Length::Fill),
     )
@@ -1431,7 +1480,7 @@ fn nav_rail(app: &App, tab_indicator_pos: f32) -> El<'_> {
     .on_press(Message::Ui(UiAction::Refresh));
 
     let close_btn = button(
-        container(icons::icon(Icon::Close, 20.0, theme::DANGER))
+        container(icons::icon(Icon::Close, 17.0, theme::TEXT_SECONDARY))
             .center_x(Length::Fill)
             .center_y(Length::Fill),
     )
@@ -1447,7 +1496,6 @@ fn nav_rail(app: &App, tab_indicator_pos: f32) -> El<'_> {
             tab_stack,
             bumper_hint("RB"),
             space().height(Length::Fill),
-            bat_pill,
             refresh_btn,
             close_btn,
         ]
@@ -1461,7 +1509,15 @@ fn nav_rail(app: &App, tab_indicator_pos: f32) -> El<'_> {
     .height(Length::Fill)
     .style(theme::rail_inner_style(fx.blur_active));
 
-    container(rail_inner)
+    let rail_layered: El<'_> = stack![
+        rail_inner,
+        PassiveOverlay::new(icons::glass_specular_rim(theme::RADIUS_RAIL)),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into();
+
+    container(rail_layered)
         .width(Length::Fixed(theme::RAIL_WIDTH))
         .height(Length::Fill)
         .style(theme::rim_style(theme::RADIUS_RAIL, fx.is_gpu))
@@ -1472,71 +1528,74 @@ fn nav_rail(app: &App, tab_indicator_pos: f32) -> El<'_> {
 // Sheet header & telemetry strip
 // ---------------------------------------------------------------------------
 
-fn tele_chip<'a>(label: &'a str, value: String, portion: u16) -> El<'a> {
+fn vertical_divider<'a>() -> El<'a> {
+    container(space())
+        .width(Length::Fixed(1.0))
+        .height(Length::Fixed(28.0))
+        .style(theme::divider_style)
+        .into()
+}
+
+fn tele_cell<'a>(label: &'a str, value: String, portion: u16) -> El<'a> {
     container(
         column![
             text(label.to_uppercase())
-                .size(10.5)
+                .size(9.5)
                 .font(FONT_BOLD)
                 .color(theme::TEXT_MUTED)
                 .wrapping(iced::widget::text::Wrapping::None),
             text(value)
-                .size(12.0)
-                .font(FONT_EXTRABOLD)
+                .size(13.0)
+                .font(FONT_BOLD)
                 .color(theme::TEXT_PRIMARY)
                 .wrapping(iced::widget::text::Wrapping::None),
         ]
         .spacing(2),
     )
     .width(Length::FillPortion(portion))
-    .padding([6.0, 8.0])
+    .padding([2.0, 4.0])
     .clip(true)
-    .style(theme::tele_chip_style)
     .into()
 }
 
 fn blade_header(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let (dot_color, status_text) = if app.daemon_online {
-        (theme::OK, s.daemon_online)
+    let (dot_color, text_color, status_text) = if app.daemon_online {
+        (theme::OK, theme::TEXT_SECONDARY, s.daemon_online)
     } else {
-        (theme::DANGER, s.daemon_offline)
+        (theme::DANGER, theme::DANGER, s.daemon_offline)
     };
-    let daemon_pill = container(
-        row![
-            container(space())
-                .width(Length::Fixed(7.0))
-                .height(Length::Fixed(7.0))
-                .style(theme::dot_style(dot_color)),
-            text(status_text)
-                .size(11.5)
-                .font(FONT_BOLD)
-                .color(dot_color)
-                .wrapping(iced::widget::text::Wrapping::None),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-    )
-    .padding([5.0, 11.0])
-    .style(theme::daemon_pill_style(app.daemon_online));
+    let daemon_status = row![
+        container(space())
+            .width(Length::Fixed(6.0))
+            .height(Length::Fixed(6.0))
+            .style(theme::dot_style(dot_color)),
+        text(status_text)
+            .size(11.0)
+            .font(FONT_MEDIUM)
+            .color(text_color)
+            .wrapping(iced::widget::text::Wrapping::None),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
 
     let header_top = row![
         row![
             text("DeckPanel")
-                .size(21)
-                .font(FONT_EXTRABOLD)
+                .size(17.0)
+                .font(FONT_BOLD)
                 .color(theme::TEXT_PRIMARY)
                 .wrapping(iced::widget::text::Wrapping::None),
             text(app.tab.label(app.lang))
-                .size(13.5)
-                .font(FONT_BOLD)
-                .color(theme::ACCENT_BRIGHT)
+                .size(12.5)
+                .font(FONT_MEDIUM)
+                .color(theme::TEXT_MUTED)
                 .wrapping(iced::widget::text::Wrapping::None),
         ]
-        .spacing(9)
+        .spacing(8)
         .align_y(Alignment::End),
         space().width(Length::Fill),
-        daemon_pill,
+        daemon_status,
     ]
     .align_y(Alignment::Center);
 
@@ -1556,12 +1615,16 @@ fn blade_header(app: &App) -> El<'_> {
             .join("/")
     };
     let strip = row![
-        tele_chip(s.metric_battery, bat_chip_val, 14),
-        tele_chip(s.metric_power, fmt_watts(app.telemetry.apu_watts), 10),
-        tele_chip(s.metric_temp, fmt_temp(app.telemetry.temp_c), 9),
-        tele_chip(s.metric_fan, fan_chip_val, 11),
+        tele_cell(s.metric_battery, bat_chip_val, 14),
+        vertical_divider(),
+        tele_cell(s.metric_power, fmt_watts(app.telemetry.apu_watts), 10),
+        vertical_divider(),
+        tele_cell(s.metric_temp, fmt_temp(app.telemetry.temp_c), 9),
+        vertical_divider(),
+        tele_cell(s.metric_fan, fan_chip_val, 11),
     ]
-    .spacing(6)
+    .spacing(8)
+    .align_y(Alignment::Center)
     .width(Length::Fill);
 
     column![header_top, strip]
@@ -1592,15 +1655,15 @@ fn brightness_section(app: &App) -> El<'_> {
             column![
                 card_head(
                     Icon::Sun,
-                    theme::ACCENT_BRIGHT,
+                    theme::TEXT_SECONDARY,
                     s.brightness,
-                    Some(value_text(format!("{percent}%"), 15.0, theme::TEXT_PRIMARY)),
+                    Some(value_text(format!("{percent}%"), 14.0, theme::TEXT_PRIMARY)),
                 ),
                 liquid_slider_u8(1, 100, percent, 1, true, |value| {
                     Message::Ui(UiAction::SetBrightness(value))
                 }),
             ]
-            .spacing(10)
+            .spacing(8)
             .into()
         }
         None => column![
@@ -1638,9 +1701,9 @@ fn volume_section(app: &App) -> El<'_> {
             column![
                 card_head(
                     Icon::Volume,
-                    theme::ACCENT_BRIGHT,
+                    theme::TEXT_SECONDARY,
                     s.volume,
-                    Some(value_text(trailing, 15.0, theme::TEXT_PRIMARY)),
+                    Some(value_text(trailing, 14.0, theme::TEXT_PRIMARY)),
                 ),
                 row![
                     liquid_slider_u8(0, 100, percent, 1, true, |value| {
@@ -1672,7 +1735,7 @@ fn audio_output_section(app: &App) -> El<'_> {
             let switchable = app.audio_outputs.len() > 1;
             let label = truncate_label(&output.name, 34);
             column![
-                card_head(Icon::Speaker, theme::ACCENT_BRIGHT, s.audio_output, None),
+                card_head(Icon::Speaker, theme::TEXT_SECONDARY, s.audio_output, None),
                 row![
                     pill_button_sized(
                         "‹",
@@ -1736,18 +1799,18 @@ struct ToggleCard<'a> {
 
 fn toggle_card(spec: ToggleCard<'_>) -> El<'_> {
     let top = row![
-        icon_badge(spec.icon, spec.icon_color),
+        icons::icon(spec.icon, theme::CARD_ICON_SIZE, spec.icon_color),
         column![
             text(spec.title)
-                .size(14.5)
-                .font(FONT_BOLD)
+                .size(13.5)
+                .font(FONT_SEMIBOLD)
                 .color(theme::TEXT_PRIMARY),
             text(spec.status)
-                .size(12)
+                .size(11.5)
                 .font(FONT_MEDIUM)
                 .color(spec.status_color),
         ]
-        .spacing(2)
+        .spacing(1)
         .width(Length::Fill),
         m3_switch(
             match switch_index(spec.icon) {
@@ -1791,7 +1854,7 @@ fn mic_section(app: &App) -> El<'_> {
     toggle_card(ToggleCard {
         icon: Icon::Mic,
         icon_color: if enabled {
-            theme::ACCENT_BRIGHT
+            theme::TEXT_SECONDARY
         } else {
             theme::TEXT_MUTED
         },
@@ -1827,7 +1890,7 @@ fn refresh_rate_section(app: &App) -> El<'_> {
                     if selected {
                         ButtonKind::Selected
                     } else {
-                        ButtonKind::Secondary
+                        ButtonKind::Segment
                     },
                     enabled,
                     Length::Fill,
@@ -1838,13 +1901,13 @@ fn refresh_rate_section(app: &App) -> El<'_> {
         column![
             card_head(
                 Icon::Display,
-                theme::ACCENT_BRIGHT,
+                theme::TEXT_SECONDARY,
                 s.refresh_rate,
                 Some(muted_value(output)),
             ),
-            row(buttons).spacing(theme::CONTROL_GAP).width(Length::Fill),
+            segmented_row(buttons),
         ]
-        .spacing(10)
+        .spacing(9)
         .into()
     } else {
         column![
@@ -1872,7 +1935,7 @@ fn vrr_section(app: &App) -> El<'_> {
                     if selected {
                         ButtonKind::Selected
                     } else {
-                        ButtonKind::Secondary
+                        ButtonKind::Segment
                     },
                     !locked,
                     Length::Fill,
@@ -1881,10 +1944,10 @@ fn vrr_section(app: &App) -> El<'_> {
             })
             .collect();
         column![
-            card_head(Icon::Display, theme::ACCENT_BRIGHT, s.vrr, None),
-            row(buttons).spacing(theme::CONTROL_GAP).width(Length::Fill),
+            card_head(Icon::Display, theme::TEXT_SECONDARY, s.vrr, None),
+            segmented_row(buttons),
         ]
-        .spacing(10)
+        .spacing(9)
         .into()
     } else {
         column![
@@ -1912,7 +1975,7 @@ fn rotation_section(app: &App) -> El<'_> {
                     if selected {
                         ButtonKind::Selected
                     } else {
-                        ButtonKind::Secondary
+                        ButtonKind::Segment
                     },
                     !locked,
                     Length::Fill,
@@ -1921,10 +1984,10 @@ fn rotation_section(app: &App) -> El<'_> {
             })
             .collect();
         column![
-            card_head(Icon::Rotate, theme::ACCENT_BRIGHT, s.rotation, None),
-            two_col_grid(buttons),
+            card_head(Icon::Rotate, theme::TEXT_SECONDARY, s.rotation, None),
+            segmented_two_col(buttons),
         ]
-        .spacing(10)
+        .spacing(9)
         .into()
     } else {
         column![
@@ -1992,7 +2055,7 @@ fn input_mode_section(app: &App) -> El<'_> {
                 if app.input_mode == mode {
                     ButtonKind::Selected
                 } else {
-                    ButtonKind::Secondary
+                    ButtonKind::Segment
                 },
                 enabled,
                 Length::Fill,
@@ -2003,19 +2066,17 @@ fn input_mode_section(app: &App) -> El<'_> {
     let content = column![
         card_head(
             Icon::Gamepad,
-            theme::ACCENT_BRIGHT,
+            theme::TEXT_SECONDARY,
             s.input_mode,
             Some(muted_value(trailing)),
         ),
-        row(buttons)
-            .spacing(theme::CONTROL_GAP)
-            .width(Length::Fill),
+        segmented_row(buttons),
         text(s.input_armoury_hint)
-            .size(12)
-            .color(theme::TEXT_SECONDARY)
+            .size(11.5)
+            .color(theme::TEXT_MUTED)
             .wrapping(iced::widget::text::Wrapping::Word),
     ]
-    .spacing(10);
+    .spacing(9);
     card(content, focused)
 }
 
@@ -2024,7 +2085,7 @@ fn quick_actions_section(app: &App) -> El<'_> {
     let focused = app.current_row() == StateRow::Tools;
     let fps_enabled = app.daemon_online;
     let content = column![
-        card_head(Icon::Hud, theme::ACCENT_BRIGHT, s.quick_actions, None),
+        card_head(Icon::Hud, theme::TEXT_SECONDARY, s.quick_actions, None),
         row![
             pill_button_sized(
                 s.steam_fps_short,
@@ -2113,7 +2174,7 @@ fn radio_section<'a>(
     toggle_card(ToggleCard {
         icon: kind,
         icon_color: if enabled {
-            theme::ACCENT_BRIGHT
+            theme::TEXT_SECONDARY
         } else {
             theme::TEXT_MUTED
         },
@@ -2207,7 +2268,7 @@ fn preset_section(app: &App) -> El<'_> {
                     if active {
                         ButtonKind::Selected
                     } else {
-                        ButtonKind::Secondary
+                        ButtonKind::Segment
                     },
                     app.daemon_online,
                     active || (focused && selected),
@@ -2217,7 +2278,7 @@ fn preset_section(app: &App) -> El<'_> {
                 .into()
             })
             .collect();
-        two_col_grid(items)
+        segmented_two_col(items)
     };
     let counter = format!(
         "{}/{}",
@@ -2232,13 +2293,13 @@ fn preset_section(app: &App) -> El<'_> {
         column![
             card_head(
                 Icon::Bolt,
-                theme::ACCENT_BRIGHT,
+                theme::TEXT_SECONDARY,
                 s.presets,
                 Some(muted_value(counter)),
             ),
             body,
         ]
-        .spacing(10),
+        .spacing(9),
         focused,
     )
 }
@@ -2255,12 +2316,12 @@ fn tdp_section(app: &App) -> El<'_> {
 
     let head = card_head(
         Icon::Bolt,
-        theme::ACCENT_BRIGHT,
+        theme::TEXT_SECONDARY,
         "TDP",
         Some(value_text(
             format!("{} W", app.watts.spl),
-            21.0,
-            theme::ACCENT_BRIGHT,
+            18.0,
+            theme::TEXT_PRIMARY,
         )),
     );
 
@@ -2427,7 +2488,7 @@ fn profile_section(app: &App) -> El<'_> {
                 if app.profile == profile {
                     ButtonKind::Selected
                 } else {
-                    ButtonKind::Secondary
+                    ButtonKind::Segment
                 },
                 editable,
                 Length::Fill,
@@ -2439,13 +2500,13 @@ fn profile_section(app: &App) -> El<'_> {
         column![
             card_head(
                 Icon::Gauge,
-                theme::ACCENT_BRIGHT,
+                theme::TEXT_SECONDARY,
                 s.profile_title,
                 Some(muted_value(profile_label(app.lang, app.profile))),
             ),
-            row(buttons).spacing(theme::CONTROL_GAP).width(Length::Fill),
+            segmented_row(buttons),
         ]
-        .spacing(10),
+        .spacing(9),
         focused,
     )
 }
@@ -2464,7 +2525,7 @@ fn cpu_boost_section(app: &App) -> El<'_> {
     toggle_card(ToggleCard {
         icon: Icon::Cpu,
         icon_color: if app.cpu_boost_supported {
-            theme::ACCENT_BRIGHT
+            theme::TEXT_SECONDARY
         } else {
             theme::TEXT_MUTED
         },
@@ -2497,40 +2558,39 @@ fn gpu_clock_section(app: &App) -> El<'_> {
         card_head(
             Icon::Cpu,
             if app.gpu_supported {
-                theme::ACCENT_BRIGHT
+                theme::TEXT_SECONDARY
             } else {
                 theme::TEXT_MUTED
             },
             s.gpu_clock,
             Some(muted_value(trailing)),
         ),
-        row![
+        segmented_row(vec![
             pill_button(
                 s.auto,
                 Message::Ui(UiAction::SetGpuMode(false)),
                 if selected_lock {
-                    ButtonKind::Secondary
+                    ButtonKind::Segment
                 } else {
                     ButtonKind::Selected
                 },
                 enabled,
                 Length::Fill,
-            ),
+            )
+            .into(),
             pill_button(
                 s.gpu_lock,
                 Message::Ui(UiAction::SetGpuMode(true)),
                 if selected_lock {
                     ButtonKind::Selected
                 } else {
-                    ButtonKind::Secondary
+                    ButtonKind::Segment
                 },
                 enabled,
                 Length::Fill,
-            ),
-        ]
-        .spacing(theme::CONTROL_GAP)
-        .width(Length::Fill)
-        .into(),
+            )
+            .into(),
+        ]),
     ];
     if !app.gpu_supported {
         lines.push(
@@ -2609,7 +2669,7 @@ fn fan_mode_section(app: &App) -> El<'_> {
     let mut lines: Vec<El<'_>> = vec![card_head(
         Icon::Fan,
         if app.fan_available {
-            theme::ACCENT_BRIGHT
+            theme::TEXT_SECONDARY
         } else {
             theme::TEXT_MUTED
         },
@@ -2633,7 +2693,7 @@ fn fan_mode_section(app: &App) -> El<'_> {
                     if selected_mode == mode {
                         ButtonKind::Selected
                     } else {
-                        ButtonKind::Secondary
+                        ButtonKind::Segment
                     },
                     enabled,
                     Length::Fill,
@@ -2641,7 +2701,7 @@ fn fan_mode_section(app: &App) -> El<'_> {
                 .into()
             })
             .collect();
-        lines.push(two_col_grid(buttons));
+        lines.push(segmented_two_col(buttons));
     }
     card(column(lines).spacing(10), focused)
 }
@@ -2916,7 +2976,7 @@ fn charge_section(app: &App) -> El<'_> {
                     if app.charge_limit == percent {
                         ButtonKind::Selected
                     } else {
-                        ButtonKind::Secondary
+                        ButtonKind::Segment
                     },
                     enabled,
                     Length::Fill,
@@ -2924,10 +2984,7 @@ fn charge_section(app: &App) -> El<'_> {
                 .into()
             })
             .collect();
-        row(buttons)
-            .spacing(theme::CONTROL_GAP)
-            .width(Length::Fill)
-            .into()
+        segmented_row(buttons)
     };
     let trailing = if supported {
         format!("{}%", app.charge_limit)
@@ -2939,7 +2996,7 @@ fn charge_section(app: &App) -> El<'_> {
             card_head(
                 Icon::Battery,
                 if supported {
-                    theme::ACCENT_BRIGHT
+                    theme::TEXT_SECONDARY
                 } else {
                     theme::TEXT_MUTED
                 },
@@ -2972,7 +3029,7 @@ fn ac_policy_section(app: &App) -> El<'_> {
     let policy_card = toggle_card(ToggleCard {
         icon: Icon::Bolt,
         icon_color: if enabled {
-            theme::ACCENT_BRIGHT
+            theme::TEXT_SECONDARY
         } else {
             theme::TEXT_MUTED
         },
@@ -3056,7 +3113,7 @@ fn screen_section(app: &App) -> El<'_> {
                 if app.screen == *option {
                     ButtonKind::Selected
                 } else {
-                    ButtonKind::Secondary
+                    ButtonKind::Segment
                 },
                 true,
                 Length::Fill,
@@ -3065,24 +3122,21 @@ fn screen_section(app: &App) -> El<'_> {
         })
         .collect();
     let grid: El<'_> = if buttons.len() <= 3 {
-        row(buttons)
-            .spacing(theme::CONTROL_GAP)
-            .width(Length::Fill)
-            .into()
+        segmented_row(buttons)
     } else {
-        two_col_grid(buttons)
+        segmented_two_col(buttons)
     };
     card(
         column![
             card_head(
                 Icon::Display,
-                theme::ACCENT_BRIGHT,
+                theme::TEXT_SECONDARY,
                 s.screen_title,
                 Some(muted_value(s.screen_hint)),
             ),
             grid,
         ]
-        .spacing(10),
+        .spacing(9),
         focused,
     )
 }
@@ -3167,7 +3221,7 @@ fn rgb_effect_section(app: &App) -> El<'_> {
                 if app.rgb_effect == effect {
                     ButtonKind::Selected
                 } else {
-                    ButtonKind::Secondary
+                    ButtonKind::Segment
                 },
                 enabled,
                 Length::Fill,
@@ -3177,12 +3231,12 @@ fn rgb_effect_section(app: &App) -> El<'_> {
         .collect();
     let mut content = column![
         text(s.rgb_effect_title)
-            .size(14)
-            .font(FONT_BOLD)
+            .size(13.5)
+            .font(FONT_SEMIBOLD)
             .color(theme::TEXT_PRIMARY),
-        two_col_grid(buttons),
+        segmented_two_col(buttons),
     ]
-    .spacing(10);
+    .spacing(9);
     if app.rgb_effect == 3 {
         content = content.push(
             text(s.rgb_battery_hint)
@@ -3205,16 +3259,16 @@ fn rgb_color_section(app: &App) -> El<'_> {
             let kind = if selected {
                 ButtonKind::Selected
             } else {
-                ButtonKind::Secondary
+                ButtonKind::Segment
             };
             let content = row![
                 container(space())
-                    .width(Length::Fixed(13.0))
-                    .height(Length::Fixed(13.0))
+                    .width(Length::Fixed(12.0))
+                    .height(Length::Fixed(12.0))
                     .style(theme::swatch_style(u32_to_color(color))),
                 text(rgb_color_label(app.lang, color))
                     .size(12.5)
-                    .font(FONT_BOLD)
+                    .font(FONT_SEMIBOLD)
                     .color(theme::button_text_color(kind, enabled))
                     .wrapping(iced::widget::text::Wrapping::None),
             ]
@@ -3236,16 +3290,16 @@ fn rgb_color_section(app: &App) -> El<'_> {
         column![
             row![
                 text(s.rgb_color_title)
-                    .size(14)
-                    .font(FONT_BOLD)
+                    .size(13.5)
+                    .font(FONT_SEMIBOLD)
                     .color(theme::TEXT_PRIMARY),
                 space().width(Length::Fill),
                 muted_value(rgb_color_label(app.lang, app.rgb_color)),
             ]
             .align_y(Alignment::Center),
-            three_col_grid(buttons),
+            segmented_three_col(buttons),
         ]
-        .spacing(10),
+        .spacing(9),
         focused,
     )
 }
@@ -3297,7 +3351,7 @@ fn firmware_section<'a>(
     toggle_card(ToggleCard {
         icon: kind,
         icon_color: if supported {
-            theme::ACCENT_BRIGHT
+            theme::TEXT_SECONDARY
         } else {
             theme::TEXT_MUTED
         },
@@ -3360,7 +3414,7 @@ fn power_section(app: &App) -> El<'_> {
             } else if selected {
                 ButtonKind::Selected
             } else {
-                ButtonKind::Secondary
+                ButtonKind::Segment
             };
             pill_button_sized(
                 power_label(app.lang, action),
@@ -3383,10 +3437,7 @@ fn power_section(app: &App) -> El<'_> {
             s.power_title,
             Some(muted_value(power_label(app.lang, app.power_choice))),
         ),
-        row(buttons)
-            .spacing(theme::CONTROL_GAP)
-            .width(Length::Fill)
-            .into(),
+        segmented_row(buttons),
     ];
     if let Some(error) = &app.power_error {
         body.push(status_banner(app.lang.power_error(error), BannerKind::Danger));
@@ -3576,13 +3627,21 @@ fn footer_gamepad_status(lang: Lang, status: &GamepadStatus) -> (String, Color) 
 fn blade_footer(app: &App) -> El<'_> {
     let s = app.lang.strings();
     let (gamepad_text, gamepad_color) = footer_gamepad_status(app.lang, &app.gamepad_status);
+    let label_color = if matches!(app.gamepad_status, GamepadStatus::Ready) {
+        theme::TEXT_SECONDARY
+    } else {
+        gamepad_color
+    };
     let status_row = container(
         row![
-            icons::icon(Icon::Gamepad, 15.0, gamepad_color),
+            container(space())
+                .width(Length::Fixed(6.0))
+                .height(Length::Fixed(6.0))
+                .style(theme::dot_style(gamepad_color)),
             text(gamepad_text)
-                .size(11.5)
-                .font(FONT_BOLD)
-                .color(gamepad_color)
+                .size(11.0)
+                .font(FONT_MEDIUM)
+                .color(label_color)
                 .wrapping(iced::widget::text::Wrapping::None),
         ]
         .spacing(6)
@@ -3593,11 +3652,11 @@ fn blade_footer(app: &App) -> El<'_> {
     let content = column![
         status_row,
         text(s.footer_controls)
-            .size(11)
-            .color(theme::TEXT_SECONDARY)
+            .size(10.5)
+            .color(theme::TEXT_MUTED)
             .wrapping(iced::widget::text::Wrapping::Word),
     ]
-    .spacing(3)
+    .spacing(2)
     .padding(theme::FOOTER_PAD)
     .width(Length::Fill);
     content.into()
@@ -3786,7 +3845,15 @@ pub fn view(ui: &Ui) -> El<'_> {
     .height(Length::Fill)
     .style(theme::sheet_inner_style(fx.blur_active));
 
-    let sheet = container(sheet_inner)
+    let sheet_layered: El<'_> = stack![
+        sheet_inner,
+        PassiveOverlay::new(icons::glass_specular_rim(theme::RADIUS_SHEET)),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into();
+
+    let sheet = container(sheet_layered)
         .width(Length::Fill)
         .max_width(theme::SHEET_WIDTH)
         .height(Length::Fill)
@@ -4082,8 +4149,21 @@ mod tests {
             theme::RAIL_BLUR_BOT,
         ] {
             assert!(
-                (0.80..=0.851).contains(&c.a),
-                "blur surface alpha out of range: {}",
+                (0.45..=0.62).contains(&c.a),
+                "blur surface alpha out of Style 1 optical glass range: {}",
+                c.a
+            );
+        }
+        for c in [
+            theme::SHELL_TOP,
+            theme::SHELL_MID,
+            theme::SHELL_BOT,
+            theme::RAIL_TOP,
+            theme::RAIL_BOT,
+        ] {
+            assert!(
+                (0.82..=0.92).contains(&c.a),
+                "non-blur fallback alpha out of high-contrast range: {}",
                 c.a
             );
         }

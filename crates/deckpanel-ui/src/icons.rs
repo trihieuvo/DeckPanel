@@ -281,7 +281,8 @@ impl canvas::Program<Message> for IconProgram {
 }
 
 // ---------------------------------------------------------------------------
-// Liquid-fill slider visual (44px tall, layered beneath a transparent slider)
+// Optical glass slider visual (32px touch hit target, sleek 6px optical rail
+// + luminous white glass fill + 16px circular frosted thumb).
 // ---------------------------------------------------------------------------
 
 pub fn liquid_fill_bar<'a>(fraction: f32, enabled: bool) -> Element<'a, Message> {
@@ -313,79 +314,163 @@ impl canvas::Program<Message> for LiquidFillProgram {
         let mut frame = Frame::new(renderer, bounds.size());
         let w = bounds.width.max(1.0);
         let h = bounds.height.max(1.0);
-        let r = theme::RADIUS_SLIDER.min(h / 2.0);
 
-        // Track background
-        let track = Path::rounded_rectangle(Point::ORIGIN, bounds.size(), border::Radius::new(r));
-        frame.fill(&track, theme::GLASS_TRACK);
+        let thumb_r = 8.0_f32;
+        let rail_h = 6.0_f32;
+        let rail_r = rail_h * 0.5;
+        let rail_x = thumb_r;
+        let rail_w = (w - thumb_r * 2.0).max(1.0);
+        let rail_y = (h - rail_h) * 0.5;
 
-        // Liquid fill bar
-        let inner = 1.0;
-        let fill_max_w = (w - inner * 2.0).max(0.0);
-        let fill_w = fill_max_w * self.fraction;
-        if fill_w > 2.0 {
-            let fr = (r - 1.0).min(fill_w / 2.0).max(2.0);
+        // Recessed smoked optical track
+        let track = Path::rounded_rectangle(
+            Point::new(rail_x, rail_y),
+            Size::new(rail_w, rail_h),
+            border::Radius::new(rail_r),
+        );
+        frame.fill(&track, theme::TRACK_BG);
+        frame.stroke(
+            &track,
+            Stroke::default()
+                .with_color(theme::RIM_TRACK)
+                .with_width(1.0),
+        );
+
+        // Luminous optical fill
+        let fill_w = (rail_w * self.fraction).clamp(0.0, rail_w);
+        if fill_w > 1.5 {
+            let fr = rail_r.min(fill_w * 0.5);
             let fill_path = Path::rounded_rectangle(
-                Point::new(inner, inner),
-                Size::new(fill_w, (h - inner * 2.0).max(0.0)),
+                Point::new(rail_x, rail_y),
+                Size::new(fill_w, rail_h),
                 border::Radius::new(fr),
             );
             let (left_color, right_color) = if self.enabled {
-                (theme::rgba(51, 134, 235, 0.42), theme::ACCENT)
+                (theme::rgba(255, 255, 255, 0.46), theme::rgba(255, 255, 255, 0.90))
             } else {
-                (theme::rgba(140, 155, 180, 0.25), theme::rgba(140, 155, 180, 0.35))
+                (theme::rgba(165, 178, 200, 0.22), theme::rgba(165, 178, 200, 0.36))
             };
-            let grad = Linear::new(Point::new(inner, 0.0), Point::new(inner + fill_w, 0.0))
+            let grad = Linear::new(Point::new(rail_x, 0.0), Point::new(rail_x + fill_w, 0.0))
                 .add_stop(0.0, left_color)
                 .add_stop(1.0, right_color);
             frame.fill(&fill_path, grad);
-
-            // Top specular highlight line inside liquid fill
-            if fill_w > fr * 2.0 {
-                let sheen = Path::line(
-                    Point::new(inner + fr * 0.7, inner + 1.0),
-                    Point::new(inner + fill_w - fr * 0.7, inner + 1.0),
-                );
-                frame.stroke(
-                    &sheen,
-                    Stroke::default()
-                        .with_color(theme::rgba(255, 255, 255, 0.38))
-                        .with_width(1.2)
-                        .with_line_cap(LineCap::Round),
-                );
-            }
         }
 
-        // Crisp vertical white pill thumb inside the fill edge
-        let thumb_w = 6.0;
-        let thumb_h = 22.0;
-        let thumb_x = (fill_w - 10.0).clamp(8.0, (w - thumb_w - 8.0).max(8.0));
-        let thumb_y = (h - thumb_h) / 2.0;
-        let thumb_path = Path::rounded_rectangle(
-            Point::new(thumb_x, thumb_y),
-            Size::new(thumb_w, thumb_h),
-            border::Radius::new(3.0),
-        );
+        // Crisp circular optical glass thumb
+        let cx = rail_x + fill_w;
+        let cy = h * 0.5;
+        let halo = Path::circle(Point::new(cx, cy), thumb_r + 1.25);
+        frame.fill(&halo, theme::rgba(0, 0, 0, if self.enabled { 0.34 } else { 0.22 }));
+
+        let thumb = Path::circle(Point::new(cx, cy), thumb_r);
         frame.fill(
-            &thumb_path,
+            &thumb,
             if self.enabled {
-                Color::from_rgba8(255, 255, 255, 0.96)
+                Color::from_rgba8(255, 255, 255, 0.98)
             } else {
-                Color::from_rgba8(200, 210, 225, 0.5)
+                Color::from_rgba8(200, 210, 225, 0.55)
             },
         );
-
-        // Outer subtle glass border
-        let border_path = Path::rounded_rectangle(
-            Point::new(0.5, 0.5),
-            Size::new((w - 1.0).max(0.0), (h - 1.0).max(0.0)),
-            border::Radius::new((r - 0.5).max(1.0)),
-        );
         frame.stroke(
-            &border_path,
+            &thumb,
             Stroke::default()
-                .with_color(theme::RIM_CARD)
-                .with_width(1.0),
+                .with_color(theme::rgba(255, 255, 255, if self.enabled { 0.9 } else { 0.35 }))
+                .with_width(0.8),
+        );
+
+        vec![frame.into_geometry()]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Universal directional specular glass bevel + top optical sheen
+// (standard 2D canvas — identical on wgpu and tiny-skia across all DEs/VMs)
+// ---------------------------------------------------------------------------
+
+pub fn glass_specular_rim<'a>(radius: f32) -> Element<'a, Message> {
+    canvas::Canvas::new(GlassSpecularRimProgram { radius })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+struct GlassSpecularRimProgram {
+    radius: f32,
+}
+
+impl canvas::Program<Message> for GlassSpecularRimProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width.max(2.0);
+        let h = bounds.height.max(2.0);
+        let r = self.radius.min(w * 0.5).min(h * 0.5);
+
+        // Subtle top-edge optical glass sheen (fades to transparent over top 64px)
+        let sheen_h = 64.0_f32.min(h * 0.22);
+        let sheen_rect = Path::rounded_rectangle(
+            Point::new(1.0, 1.0),
+            Size::new((w - 2.0).max(0.0), sheen_h),
+            border::Radius {
+                top_left: (r - 1.0).max(0.0),
+                top_right: (r - 1.0).max(0.0),
+                bottom_right: 0.0,
+                bottom_left: 0.0,
+            },
+        );
+        let sheen_grad = Linear::new(Point::new(0.0, 1.0), Point::new(0.0, 1.0 + sheen_h))
+            .add_stop(0.0, theme::rgba(255, 255, 255, 0.06))
+            .add_stop(0.35, theme::rgba(255, 255, 255, 0.02))
+            .add_stop(1.0, theme::rgba(255, 255, 255, 0.0));
+        frame.fill(&sheen_rect, sheen_grad);
+
+        // Crisp 1px top inner catch-light line
+        if w > r * 2.0 + 4.0 {
+            let top_catch = Path::line(
+                Point::new(r * 0.85, 1.5),
+                Point::new(w - r * 0.85, 1.5),
+            );
+            let catch_grad = Linear::new(Point::new(r * 0.85, 1.5), Point::new(w - r * 0.85, 1.5))
+                .add_stop(0.0, theme::rgba(255, 255, 255, 0.34))
+                .add_stop(0.5, theme::rgba(255, 255, 255, 0.20))
+                .add_stop(1.0, theme::rgba(255, 255, 255, 0.08));
+            frame.stroke(
+                &top_catch,
+                Stroke {
+                    style: canvas::Style::Gradient(catch_grad.into()),
+                    width: 1.0,
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                },
+            );
+        }
+
+        // Directional 1.25px specular bevel perimeter (bright top-left → soft shadow → caustic bottom-right)
+        let rim_path = Path::rounded_rectangle(
+            Point::new(0.65, 0.65),
+            Size::new((w - 1.3).max(0.0), (h - 1.3).max(0.0)),
+            border::Radius::new((r - 0.65).max(0.5)),
+        );
+        let rim_grad = Linear::new(Point::new(0.0, 0.0), Point::new(w, h))
+            .add_stop(0.0, theme::rgba(255, 255, 255, 0.56))
+            .add_stop(0.26, theme::rgba(255, 255, 255, 0.17))
+            .add_stop(0.62, theme::rgba(255, 255, 255, 0.04))
+            .add_stop(1.0, theme::rgba(255, 255, 255, 0.25));
+        frame.stroke(
+            &rim_path,
+            Stroke {
+                style: canvas::Style::Gradient(rim_grad.into()),
+                width: 1.25,
+                ..Stroke::default()
+            },
         );
 
         vec![frame.into_geometry()]
@@ -425,7 +510,7 @@ impl canvas::Program<Message> for FanCurveProgram {
         let mut frame = Frame::new(renderer, bounds.size());
         let w = bounds.width.max(1.0);
         let h = bounds.height.max(1.0);
-        let r = 14.0;
+        let r = theme::RADIUS_SUB_CARD;
 
         let bg = Path::rounded_rectangle(Point::ORIGIN, bounds.size(), border::Radius::new(r));
         frame.fill(&bg, theme::GRAPH_BG);
@@ -465,8 +550,8 @@ impl canvas::Program<Message> for FanCurveProgram {
         area.line_to(Point::new(coords[7].x, base_y));
         area.close();
         let area_grad = Linear::new(Point::new(0.0, pad_top), Point::new(0.0, base_y))
-            .add_stop(0.0, theme::rgba(78, 152, 247, 0.44))
-            .add_stop(1.0, theme::rgba(78, 152, 247, 0.03));
+            .add_stop(0.0, theme::rgba(154, 212, 255, 0.34))
+            .add_stop(1.0, theme::rgba(154, 212, 255, 0.02));
         frame.fill(&area.build(), area_grad);
 
         // Curve polyline

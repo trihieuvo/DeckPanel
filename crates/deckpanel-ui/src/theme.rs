@@ -1,8 +1,12 @@
-//! Design tokens and widget styles for Direction A ("Floating Glass Blade").
+//! Design tokens and widget styles for Style 1 ("Optical Liquid Glass").
 //!
-//! All colors, gradients, borders, radii, shadows, and spacing live here so
-//! future theming (light glass, dynamic accent seeds, KWin blur) only changes
-//! tokens in one module.
+//! Portable across Wayland compositors, DEs, WMs, and VMs:
+//! - Uses standard `ext_background_effect_v1` blur when available (`blur_active`),
+//!   allowing low-alpha smoked obsidian glass (`0.48–0.58`) to refract the scene.
+//! - Automatically steps up to high-contrast deep smoked obsidian (`0.84–0.90`)
+//!   when running on a DE/WM/VM without compositor blur or on CPU `tiny-skia`.
+//! - Tight concentric radii (`16 / 14 / 11 / 9 / 7 px`), recessed smoked wells,
+//!   illuminated glass-lens active controls, and restrained monochrome + ice accent.
 
 use iced::{
     Background, Border, Color, Degrees, Gradient, Padding, Radians, Shadow, Theme, Vector,
@@ -12,7 +16,7 @@ use iced::{
 };
 
 // ---------------------------------------------------------------------------
-// Layout & spacing tokens (matching docs/design/drafts/a.html)
+// Layout & spacing tokens
 // ---------------------------------------------------------------------------
 
 /// Visual gap between the floating blades and top/right/bottom screen edges.
@@ -23,182 +27,189 @@ pub const SCREEN_MARGIN: f32 = 24.0;
 pub const SHADOW_PAD_TOP: f32 = SCREEN_MARGIN;
 pub const SHADOW_PAD_RIGHT: f32 = SCREEN_MARGIN;
 pub const SHADOW_PAD_BOTTOM: f32 = SCREEN_MARGIN;
-pub const SHADOW_PAD_LEFT: f32 = 36.0;
+pub const SHADOW_PAD_LEFT: f32 = 34.0;
 /// Layer-shell compositor margin (top, right, bottom) on CPU `tiny-skia` fallback.
 pub const LAYER_MARGIN: i32 = SCREEN_MARGIN as i32;
 
 /// Width of the detached vertical navigation rail.
-pub const RAIL_WIDTH: f32 = 82.0;
+pub const RAIL_WIDTH: f32 = 72.0;
 /// Horizontal gap between the vertical rail and the main blade sheet.
-pub const BLADE_GAP: f32 = 12.0;
+pub const BLADE_GAP: f32 = 10.0;
 /// Target width of the main content blade on 1280×720.
-pub const SHEET_WIDTH: f32 = 486.0;
+pub const SHEET_WIDTH: f32 = 472.0;
 /// Combined visual width of both detached capsules (excluding shadow apron).
 pub const PANEL_WIDTH: f32 = RAIL_WIDTH + BLADE_GAP + SHEET_WIDTH;
 /// Default floating window width (matches wgpu surface width).
 pub const LAYER_SURFACE_WIDTH: u32 = (PANEL_WIDTH + SHADOW_PAD_LEFT + SHADOW_PAD_RIGHT) as u32;
 
-pub const RAIL_PAD_V: f32 = 12.0;
-pub const RAIL_PAD_H: f32 = 7.0;
-pub const RAIL_GAP: f32 = 6.0;
-pub const RAIL_TAB_HEIGHT: f32 = 56.0;
-pub const RAIL_ICON_BTN_SIZE: f32 = 44.0;
+pub const RAIL_PAD_V: f32 = 10.0;
+pub const RAIL_PAD_H: f32 = 6.0;
+pub const RAIL_GAP: f32 = 5.0;
+pub const RAIL_TAB_HEIGHT: f32 = 54.0;
+pub const RAIL_ICON_BTN_SIZE: f32 = 38.0;
 
 pub const HEADER_PAD: Padding = Padding {
-    top: 16.0,
-    right: 18.0,
-    bottom: 12.0,
-    left: 18.0,
-};
-pub const SCROLL_PAD: Padding = Padding {
-    top: 12.0,
+    top: 14.0,
     right: 16.0,
-    bottom: 18.0,
+    bottom: 10.0,
     left: 16.0,
 };
-pub const FOOTER_PAD: Padding = Padding {
+pub const SCROLL_PAD: Padding = Padding {
     top: 10.0,
-    right: 18.0,
-    bottom: 12.0,
-    left: 18.0,
-};
-pub const CARD_PAD: Padding = Padding {
-    top: 12.0,
     right: 14.0,
-    bottom: 12.0,
+    bottom: 14.0,
     left: 14.0,
 };
-pub const SUB_CARD_PAD: Padding = Padding {
-    top: 10.0,
-    right: 12.0,
+pub const FOOTER_PAD: Padding = Padding {
+    top: 8.0,
+    right: 16.0,
     bottom: 10.0,
-    left: 12.0,
+    left: 16.0,
+};
+pub const CARD_PAD: Padding = Padding {
+    top: 11.0,
+    right: 13.0,
+    bottom: 11.0,
+    left: 13.0,
+};
+pub const SUB_CARD_PAD: Padding = Padding {
+    top: 9.0,
+    right: 11.0,
+    bottom: 9.0,
+    left: 11.0,
 };
 
-pub const CARD_GAP: f32 = 10.0;
-pub const CONTROL_GAP: f32 = 8.0;
-pub const TOUCH_HEIGHT: f32 = 44.0;
-pub const SLIDER_HEIGHT: f32 = 44.0;
-pub const STEP_BTN_WIDTH: f32 = 48.0;
-pub const STEP_WIDE_WIDTH: f32 = 60.0;
-pub const SWITCH_TRACK_W: f32 = 58.0;
-pub const SWITCH_TRACK_H: f32 = 34.0;
-pub const SWITCH_KNOB_SIZE: f32 = 24.0;
-pub const CARD_ICON_BOX: f32 = 30.0;
-pub const CARD_ICON_SIZE: f32 = 17.0;
-pub const RAIL_ICON_SIZE: f32 = 20.0;
+pub const CARD_GAP: f32 = 9.0;
+pub const CONTROL_GAP: f32 = 6.0;
+pub const SEG_GAP: f32 = 4.0;
+pub const TOUCH_HEIGHT: f32 = 38.0;
+pub const SLIDER_HEIGHT: f32 = 32.0;
+pub const STEP_BTN_WIDTH: f32 = 44.0;
+pub const STEP_WIDE_WIDTH: f32 = 56.0;
+pub const SWITCH_TRACK_W: f32 = 46.0;
+pub const SWITCH_TRACK_H: f32 = 26.0;
+pub const SWITCH_KNOB_SIZE: f32 = 20.0;
+pub const CARD_ICON_SIZE: f32 = 16.0;
+pub const RAIL_ICON_SIZE: f32 = 18.0;
 
 // ---------------------------------------------------------------------------
-// Corner radii
+// Concentric corner radii (restrained optical geometry)
 // ---------------------------------------------------------------------------
 
-pub const RADIUS_RAIL: f32 = 30.0;
-pub const RADIUS_SHEET: f32 = 32.0;
-pub const RADIUS_CARD: f32 = 22.0;
-pub const RADIUS_SUB_CARD: f32 = 16.0;
-pub const RADIUS_SLIDER: f32 = 16.0;
-pub const RADIUS_PILL: f32 = 15.0;
-pub const RADIUS_RAIL_TAB: f32 = 20.0;
-pub const RADIUS_RAIL_ICON_BTN: f32 = 18.0;
-pub const RADIUS_RAIL_BAT: f32 = 18.0;
-pub const RADIUS_TELE_CHIP: f32 = 14.0;
-pub const RADIUS_METRIC_TILE: f32 = 16.0;
-pub const RADIUS_FAN_CHIP: f32 = 13.0;
-pub const RADIUS_BANNER: f32 = 15.0;
-pub const RADIUS_ICON_BOX: f32 = 10.0;
+pub const RADIUS_RAIL: f32 = 14.0;
+pub const RADIUS_SHEET: f32 = 16.0;
+pub const RADIUS_CARD: f32 = 11.0;
+pub const RADIUS_SUB_CARD: f32 = 9.0;
+pub const RADIUS_TRACK: f32 = 9.0;
+pub const RADIUS_PILL: f32 = 7.0;
+pub const RADIUS_RAIL_TAB: f32 = 9.0;
+pub const RADIUS_RAIL_ICON_BTN: f32 = 9.0;
+pub const RADIUS_BUMPER: f32 = 5.0;
+pub const RADIUS_METRIC_TILE: f32 = 9.0;
+pub const RADIUS_FAN_CHIP: f32 = 7.0;
+pub const RADIUS_BANNER: f32 = 9.0;
 pub const RADIUS_FULL: f32 = 999.0;
 
 // ---------------------------------------------------------------------------
-// Color palette (Dark Glass + Cobalt Blue seed hsl(214, 92%, 64%))
-//
-// Alpha values for the main shell/rail stay opaque enough over bright
-// backgrounds both with KWin blur (0.80–0.85) and without it (0.87–0.92).
+// Color palette (Optical Liquid Glass — Smoked Obsidian + Ice Specular)
 // ---------------------------------------------------------------------------
 
 pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
     Color::from_rgba8(r, g, b, a)
 }
 
-// Accent tokens
-pub const ACCENT: Color = rgba(78, 152, 247, 1.0); // hsl(214, 92%, 64%)
-pub const ACCENT_BRIGHT: Color = rgba(136, 190, 252, 1.0); // hsl(214, 96%, 76%)
-pub const ACCENT_SOFT: Color = rgba(78, 152, 247, 0.22);
-pub const ACCENT_CONTAINER: Color = rgba(51, 134, 235, 0.32); // hsl(214, 82%, 56%) @ 0.32
-pub const ACCENT_CONTAINER_HOVER: Color = rgba(66, 146, 242, 0.42);
-pub const ACCENT_BORDER: Color = rgba(145, 195, 253, 0.78);
-pub const ON_ACCENT: Color = rgba(7, 19, 33, 1.0);
+// Restrained luminous ice accent (switches, focus bar, primary confirm)
+pub const ACCENT: Color = rgba(108, 184, 255, 1.0);
+pub const ACCENT_BRIGHT: Color = rgba(154, 212, 255, 1.0);
+pub const ACCENT_SOFT: Color = rgba(120, 192, 255, 0.16);
+pub const ON_ACCENT: Color = rgba(9, 14, 24, 1.0);
 
-// Glass surfaces: semi-transparent (fallback when blur is unavailable).
-pub const SHELL_TOP: Color = rgba(28, 34, 48, 0.87);
-pub const SHELL_MID: Color = rgba(16, 20, 30, 0.91);
-pub const SHELL_BOT: Color = rgba(22, 27, 40, 0.87);
+// Glass surfaces: universal fallback when compositor blur is unavailable (DEs/WMs/VMs).
+pub const SHELL_TOP: Color = rgba(22, 26, 36, 0.84);
+pub const SHELL_MID: Color = rgba(12, 15, 22, 0.89);
+pub const SHELL_BOT: Color = rgba(17, 21, 30, 0.85);
 
-pub const RAIL_TOP: Color = rgba(30, 36, 52, 0.88);
-pub const RAIL_BOT: Color = rgba(15, 19, 29, 0.92);
+pub const RAIL_TOP: Color = rgba(24, 28, 39, 0.86);
+pub const RAIL_BOT: Color = rgba(12, 15, 22, 0.90);
 
-// Glass alpha values used when KWin blur is active (0.80–0.85 for crisp contrast).
-pub const SHELL_BLUR_TOP: Color = rgba(28, 34, 48, 0.80);
-pub const SHELL_BLUR_MID: Color = rgba(16, 20, 30, 0.85);
-pub const SHELL_BLUR_BOT: Color = rgba(22, 27, 40, 0.81);
+// Glass surfaces when standard Wayland compositor blur (`ext_background_effect_v1`) is active.
+// Translucent smoked obsidian (0.55–0.62) lets KWin/Wayland blur refract color & light
+// while preserving crisp white-text readability even over bright daylight wallpapers.
+pub const SHELL_BLUR_TOP: Color = rgba(15, 19, 28, 0.55);
+pub const SHELL_BLUR_MID: Color = rgba(10, 13, 20, 0.62);
+pub const SHELL_BLUR_BOT: Color = rgba(14, 18, 27, 0.57);
 
-pub const RAIL_BLUR_TOP: Color = rgba(30, 36, 52, 0.82);
-pub const RAIL_BLUR_BOT: Color = rgba(15, 19, 29, 0.85);
+pub const RAIL_BLUR_TOP: Color = rgba(15, 19, 28, 0.57);
+pub const RAIL_BLUR_BOT: Color = rgba(10, 13, 20, 0.62);
 
-pub const CARD_TOP: Color = rgba(255, 255, 255, 0.095);
-pub const CARD_BOT: Color = rgba(255, 255, 255, 0.04);
-pub const CARD_FOCUS_TOP: Color = rgba(126, 178, 246, 0.22);
-pub const CARD_FOCUS_BOT: Color = rgba(255, 255, 255, 0.075);
+// Recessed smoked glass wells (eliminates grey-on-grey card slop)
+pub const CARD_TOP: Color = rgba(6, 9, 16, 0.34);
+pub const CARD_BOT: Color = rgba(5, 8, 14, 0.28);
+pub const CARD_FOCUS_TOP: Color = rgba(18, 24, 38, 0.42);
+pub const CARD_FOCUS_BOT: Color = rgba(8, 12, 20, 0.34);
 
-pub const SUB_CARD_BG: Color = rgba(0, 0, 0, 0.22);
-pub const GRAPH_BG: Color = rgba(0, 0, 0, 0.24);
+pub const SUB_CARD_BG: Color = rgba(0, 0, 0, 0.32);
+pub const TRACK_BG: Color = rgba(0, 0, 0, 0.38);
+pub const GRAPH_BG: Color = rgba(0, 0, 0, 0.34);
 
-pub const GLASS_PILL: Color = rgba(255, 255, 255, 0.09);
-pub const GLASS_PILL_HOVER: Color = rgba(255, 255, 255, 0.155);
-pub const GLASS_PILL_PRESSED: Color = rgba(255, 255, 255, 0.055);
-pub const GLASS_PILL_DISABLED: Color = rgba(255, 255, 255, 0.04);
-pub const GLASS_TRACK: Color = rgba(255, 255, 255, 0.12);
+// Tactile glass keys & segments
+pub const GLASS_KEY_TOP: Color = rgba(255, 255, 255, 0.11);
+pub const GLASS_KEY_BOT: Color = rgba(255, 255, 255, 0.045);
+pub const GLASS_KEY_HOVER_TOP: Color = rgba(255, 255, 255, 0.17);
+pub const GLASS_KEY_HOVER_BOT: Color = rgba(255, 255, 255, 0.08);
+pub const GLASS_LENS_TOP: Color = rgba(255, 255, 255, 0.21);
+pub const GLASS_LENS_BOT: Color = rgba(255, 255, 255, 0.11);
+pub const GLASS_LENS_HOVER_TOP: Color = rgba(255, 255, 255, 0.27);
+pub const GLASS_LENS_HOVER_BOT: Color = rgba(255, 255, 255, 0.15);
 
-// Rim & divider highlights (glass specular border)
-pub const RIM_SPECULAR_MID: Color = rgba(255, 255, 255, 0.22);
-pub const RIM_CARD: Color = rgba(255, 255, 255, 0.13);
+pub const GLASS_PILL: Color = rgba(255, 255, 255, 0.075);
+pub const GLASS_PILL_HOVER: Color = rgba(255, 255, 255, 0.14);
+pub const GLASS_PILL_PRESSED: Color = rgba(255, 255, 255, 0.04);
+pub const GLASS_PILL_DISABLED: Color = rgba(255, 255, 255, 0.03);
+pub const GLASS_TRACK: Color = rgba(255, 255, 255, 0.14);
+
+// Hairline borders & dividers (outer specular rim is drawn by `icons::glass_specular_rim`)
+pub const RIM_CARD: Color = rgba(255, 255, 255, 0.11);
+pub const RIM_CARD_FOCUS: Color = rgba(255, 255, 255, 0.44);
+pub const RIM_TRACK: Color = rgba(255, 255, 255, 0.085);
+pub const RIM_KEY: Color = rgba(255, 255, 255, 0.16);
+pub const RIM_LENS: Color = rgba(255, 255, 255, 0.42);
 pub const DIVIDER: Color = rgba(255, 255, 255, 0.09);
 
-// Text hierarchy
-pub const TEXT_PRIMARY: Color = rgba(246, 249, 255, 0.96);
-pub const TEXT_SECONDARY: Color = rgba(203, 214, 232, 0.88);
-pub const TEXT_MUTED: Color = rgba(173, 186, 208, 0.80);
+// Text hierarchy (high alpha preserved for crisp contrast over bright scenes)
+pub const TEXT_PRIMARY: Color = rgba(252, 253, 255, 0.98);
+pub const TEXT_SECONDARY: Color = rgba(220, 228, 240, 0.90);
+pub const TEXT_MUTED: Color = rgba(190, 202, 220, 0.82);
 
-// Semantic colors
-pub const OK: Color = rgba(91, 227, 151, 1.0); // #5be397
-pub const OK_SOFT: Color = rgba(91, 227, 151, 0.18);
-pub const OK_BORDER: Color = rgba(91, 227, 151, 0.36);
+// Semantic colors (restrained)
+pub const OK: Color = rgba(91, 227, 151, 1.0);
 
-pub const WARN: Color = rgba(255, 190, 92, 1.0); // #ffbe5c
-pub const WARN_SOFT: Color = rgba(255, 190, 92, 0.20);
-pub const WARN_BORDER: Color = rgba(255, 190, 92, 0.48);
+pub const WARN: Color = rgba(251, 191, 74, 1.0);
+pub const WARN_SOFT: Color = rgba(251, 191, 74, 0.16);
+pub const WARN_BORDER: Color = rgba(251, 191, 74, 0.42);
 
-pub const DANGER: Color = rgba(255, 107, 122, 1.0); // #ff6b7a
-pub const DANGER_SOFT: Color = rgba(255, 107, 122, 0.22);
-pub const DANGER_SOFT_HOVER: Color = rgba(255, 107, 122, 0.32);
-pub const DANGER_SOFT_ACTIVE: Color = rgba(255, 107, 122, 0.36);
-pub const DANGER_BORDER: Color = rgba(255, 107, 122, 0.46);
-pub const DANGER_BORDER_ACTIVE: Color = rgba(255, 152, 162, 0.96);
+pub const DANGER: Color = rgba(255, 114, 128, 1.0);
+pub const DANGER_SOFT: Color = rgba(255, 107, 122, 0.18);
+pub const DANGER_SOFT_HOVER: Color = rgba(255, 107, 122, 0.28);
+pub const DANGER_SOFT_ACTIVE: Color = rgba(255, 107, 122, 0.34);
+pub const DANGER_BORDER: Color = rgba(255, 114, 128, 0.42);
+pub const DANGER_BORDER_ACTIVE: Color = rgba(255, 158, 168, 0.92);
 
-pub const SCROLL_THUMB: Color = rgba(255, 255, 255, 0.22);
+pub const SCROLL_THUMB: Color = rgba(255, 255, 255, 0.20);
 pub const SCROLL_THUMB_HOVER: Color = rgba(255, 255, 255, 0.34);
 
 // Shadows are enabled on `wgpu` where alpha blending and clipping work properly;
 // `iced_tiny_skia` 0.14.1 ignores clip_mask on quad shadows and burns CPU.
 pub const PANEL_SHADOW_GPU: Shadow = Shadow {
-    color: rgba(0, 0, 0, 0.44),
-    offset: Vector::new(0.0, 10.0),
-    blur_radius: 26.0,
+    color: rgba(0, 0, 0, 0.46),
+    offset: Vector::new(0.0, 12.0),
+    blur_radius: 28.0,
 };
 
 pub const FOCUS_SHADOW_GPU: Shadow = Shadow {
-    color: rgba(78, 152, 247, 0.28),
-    offset: Vector::new(0.0, 6.0),
-    blur_radius: 16.0,
+    color: rgba(0, 0, 0, 0.26),
+    offset: Vector::new(0.0, 4.0),
+    blur_radius: 12.0,
 };
 
 pub const fn panel_shadow(is_gpu: bool) -> Shadow {
@@ -225,12 +236,6 @@ pub const fn focus_shadow(is_gpu: bool) -> Shadow {
     }
 }
 
-pub const FOCUS_SHADOW: Shadow = Shadow {
-    color: Color::TRANSPARENT,
-    offset: Vector::ZERO,
-    blur_radius: 0.0,
-};
-
 // ---------------------------------------------------------------------------
 // Gradients
 // ---------------------------------------------------------------------------
@@ -249,14 +254,14 @@ pub fn shell_bg(blur_active: bool) -> Background {
             155.0,
             &[
                 (0.0, SHELL_BLUR_TOP),
-                (0.52, SHELL_BLUR_MID),
+                (0.54, SHELL_BLUR_MID),
                 (1.0, SHELL_BLUR_BOT),
             ],
         )
     } else {
         linear(
             155.0,
-            &[(0.0, SHELL_TOP), (0.52, SHELL_MID), (1.0, SHELL_BOT)],
+            &[(0.0, SHELL_TOP), (0.54, SHELL_MID), (1.0, SHELL_BOT)],
         )
     }
 }
@@ -269,17 +274,38 @@ pub fn rail_bg(blur_active: bool) -> Background {
     }
 }
 
+pub fn glass_lens_bg(hovered: bool) -> Background {
+    if hovered {
+        linear(
+            180.0,
+            &[(0.0, GLASS_LENS_HOVER_TOP), (1.0, GLASS_LENS_HOVER_BOT)],
+        )
+    } else {
+        linear(180.0, &[(0.0, GLASS_LENS_TOP), (1.0, GLASS_LENS_BOT)])
+    }
+}
+
+pub fn glass_key_bg(hovered: bool) -> Background {
+    if hovered {
+        linear(
+            180.0,
+            &[(0.0, GLASS_KEY_HOVER_TOP), (1.0, GLASS_KEY_HOVER_BOT)],
+        )
+    } else {
+        linear(180.0, &[(0.0, GLASS_KEY_TOP), (1.0, GLASS_KEY_BOT)])
+    }
+}
+
 pub fn card_bg_t(focus_t: f32) -> Background {
     let t = focus_t.clamp(0.0, 1.0);
     let top = crate::anim::lerp_color(CARD_TOP, CARD_FOCUS_TOP, t);
     let bot = crate::anim::lerp_color(CARD_BOT, CARD_FOCUS_BOT, t);
-    linear(160.0, &[(0.0, top), (1.0, bot)])
+    linear(170.0, &[(0.0, top), (1.0, bot)])
 }
 
 pub fn edge_fade_style(top: bool, opacity: f32, blur_active: bool) -> impl Fn(&Theme) -> container::Style {
-    // Keep the overlay subtle so it does not double-darken the translucent glass sheet.
-    let a = opacity.clamp(0.0, 1.0) * if blur_active { 0.36 } else { 0.44 };
-    let base = if top { SHELL_TOP } else { SHELL_BOT };
+    let a = opacity.clamp(0.0, 1.0) * if blur_active { 0.34 } else { 0.48 };
+    let base = if top { SHELL_MID } else { SHELL_BOT };
     let solid = Color::from_rgba(base.r, base.g, base.b, a);
     let clear = Color::from_rgba(base.r, base.g, base.b, 0.0);
     let bg = if top {
@@ -300,7 +326,6 @@ pub fn edge_fade_style(top: bool, opacity: f32, blur_active: bool) -> impl Fn(&T
 pub fn rim_style(radius: f32, is_gpu: bool) -> impl Fn(&Theme) -> container::Style {
     // Transparent outer wrapper that casts the panel shadow without painting
     // an opaque/milky backing layer behind the translucent glass inner fill.
-    let _ = radius;
     move |_theme| container::Style {
         background: None,
         border: border::rounded(radius),
@@ -313,8 +338,8 @@ pub fn rail_inner_style(blur_active: bool) -> impl Fn(&Theme) -> container::Styl
     move |_theme| container::Style {
         background: Some(rail_bg(blur_active)),
         border: Border {
-            color: RIM_SPECULAR_MID,
-            width: 1.0,
+            color: Color::TRANSPARENT,
+            width: 0.0,
             radius: RADIUS_RAIL.into(),
         },
         text_color: Some(TEXT_PRIMARY),
@@ -326,8 +351,8 @@ pub fn sheet_inner_style(blur_active: bool) -> impl Fn(&Theme) -> container::Sty
     move |_theme| container::Style {
         background: Some(shell_bg(blur_active)),
         border: Border {
-            color: RIM_SPECULAR_MID,
-            width: 1.0,
+            color: Color::TRANSPARENT,
+            width: 0.0,
             radius: RADIUS_SHEET.into(),
         },
         text_color: Some(TEXT_PRIMARY),
@@ -337,7 +362,7 @@ pub fn sheet_inner_style(blur_active: bool) -> impl Fn(&Theme) -> container::Sty
 
 pub fn card_style_animated(focus_t: f32, is_gpu: bool) -> impl Fn(&Theme) -> container::Style {
     let t = focus_t.clamp(0.0, 1.0);
-    let border_color = crate::anim::lerp_color(RIM_CARD, ACCENT_BORDER, t);
+    let border_color = crate::anim::lerp_color(RIM_CARD, RIM_CARD_FOCUS, t);
     let shadow = if is_gpu && t > 0.02 {
         Shadow {
             color: Color::from_rgba(
@@ -356,7 +381,7 @@ pub fn card_style_animated(focus_t: f32, is_gpu: bool) -> impl Fn(&Theme) -> con
         background: Some(card_bg_t(t)),
         border: Border {
             color: border_color,
-            width: 1.5,
+            width: 1.0,
             radius: RADIUS_CARD.into(),
         },
         shadow,
@@ -373,18 +398,18 @@ pub fn card_button_style(
     move |_theme, status| {
         let (t, border_color, shadow_t) = match status {
             button::Status::Pressed => (
-                (base_t * 0.4).clamp(0.0, 1.0),
-                crate::anim::lerp_color(RIM_CARD, ACCENT_BORDER, base_t.max(0.55)),
+                (base_t * 0.35).clamp(0.0, 1.0),
+                crate::anim::lerp_color(RIM_CARD, RIM_CARD_FOCUS, base_t.max(0.5)),
                 base_t * 0.3,
             ),
             button::Status::Hovered => (
-                base_t.max(0.32),
-                crate::anim::lerp_color(RIM_CARD, ACCENT_BORDER, base_t.max(0.45)),
+                base_t.max(0.42),
+                crate::anim::lerp_color(RIM_CARD, RIM_CARD_FOCUS, base_t.max(0.5)),
                 base_t.max(0.25),
             ),
             button::Status::Active | button::Status::Disabled => (
                 base_t,
-                crate::anim::lerp_color(RIM_CARD, ACCENT_BORDER, base_t),
+                crate::anim::lerp_color(RIM_CARD, RIM_CARD_FOCUS, base_t),
                 base_t,
             ),
         };
@@ -407,7 +432,7 @@ pub fn card_button_style(
             text_color: TEXT_PRIMARY,
             border: Border {
                 color: border_color,
-                width: 1.5,
+                width: 1.0,
                 radius: RADIUS_CARD.into(),
             },
             shadow,
@@ -418,7 +443,7 @@ pub fn card_button_style(
 
 pub fn focus_bar_style_t(focus_t: f32) -> impl Fn(&Theme) -> container::Style {
     let t = focus_t.clamp(0.0, 1.0);
-    let color = Color::from_rgba(ACCENT_BRIGHT.r, ACCENT_BRIGHT.g, ACCENT_BRIGHT.b, t);
+    let color = Color::from_rgba(ACCENT_BRIGHT.r, ACCENT_BRIGHT.g, ACCENT_BRIGHT.b, t * 0.92);
     move |_theme| container::Style {
         background: Some(color.into()),
         border: border::rounded(RADIUS_FULL),
@@ -427,16 +452,24 @@ pub fn focus_bar_style_t(focus_t: f32) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+pub fn segmented_track_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(TRACK_BG.into()),
+        border: Border {
+            color: RIM_TRACK,
+            width: 1.0,
+            radius: RADIUS_TRACK.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
 pub fn sub_card_style(focused: bool) -> impl Fn(&Theme) -> container::Style {
     move |_theme| container::Style {
         background: Some(if focused { ACCENT_SOFT } else { SUB_CARD_BG }.into()),
         border: Border {
-            color: if focused {
-                ACCENT_BORDER
-            } else {
-                Color::TRANSPARENT
-            },
-            width: 1.5,
+            color: if focused { RIM_LENS } else { RIM_TRACK },
+            width: 1.0,
             radius: RADIUS_SUB_CARD.into(),
         },
         text_color: Some(TEXT_PRIMARY),
@@ -444,47 +477,15 @@ pub fn sub_card_style(focused: bool) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-pub fn icon_box_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(GLASS_PILL.into()),
-        border: border::rounded(RADIUS_ICON_BOX),
-        ..container::Style::default()
-    }
-}
-
 pub fn bumper_hint_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(GLASS_PILL.into()),
+        background: Some(rgba(255, 255, 255, 0.06).into()),
         border: Border {
-            color: RIM_CARD,
+            color: rgba(255, 255, 255, 0.08),
             width: 1.0,
-            radius: RADIUS_FULL.into(),
+            radius: RADIUS_BUMPER.into(),
         },
         text_color: Some(TEXT_MUTED),
-        ..container::Style::default()
-    }
-}
-
-pub fn rail_battery_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(card_bg_t(0.0)),
-        border: Border {
-            color: RIM_CARD,
-            width: 1.0,
-            radius: RADIUS_RAIL_BAT.into(),
-        },
-        ..container::Style::default()
-    }
-}
-
-pub fn daemon_pill_style(online: bool) -> impl Fn(&Theme) -> container::Style {
-    move |_theme| container::Style {
-        background: Some(if online { OK_SOFT } else { DANGER_SOFT }.into()),
-        border: Border {
-            color: if online { OK_BORDER } else { DANGER_BORDER },
-            width: 1.0,
-            radius: RADIUS_FULL.into(),
-        },
         ..container::Style::default()
     }
 }
@@ -503,20 +504,8 @@ pub fn swatch_style(color: Color) -> impl Fn(&Theme) -> container::Style {
         background: Some(color.into()),
         border: Border {
             color: rgba(255, 255, 255, 0.72),
-            width: 1.5,
+            width: 1.25,
             radius: RADIUS_FULL.into(),
-        },
-        ..container::Style::default()
-    }
-}
-
-pub fn tele_chip_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(card_bg_t(0.0)),
-        border: Border {
-            color: RIM_CARD,
-            width: 1.0,
-            radius: RADIUS_TELE_CHIP.into(),
         },
         ..container::Style::default()
     }
@@ -524,9 +513,9 @@ pub fn tele_chip_style(_theme: &Theme) -> container::Style {
 
 pub fn metric_tile_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(GLASS_PILL.into()),
+        background: Some(TRACK_BG.into()),
         border: Border {
-            color: RIM_CARD,
+            color: RIM_TRACK,
             width: 1.0,
             radius: RADIUS_METRIC_TILE.into(),
         },
@@ -572,10 +561,17 @@ pub fn banner_style(kind: BannerKind) -> impl Fn(&Theme) -> container::Style {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ButtonKind {
+    /// High-contrast primary confirmation CTA
     Primary,
+    /// Standalone tactile glass key (e.g. Quick actions, Add custom)
     Secondary,
+    /// Unselected option inside a recessed segmented track (clean, borderless)
+    Segment,
+    /// Active illuminated glass lens (inside segmented track or grid)
     Selected,
+    /// Destructive action (Power off, Delete preset)
     Danger,
+    /// Subtle glass utility button
     Ghost,
 }
 
@@ -585,53 +581,79 @@ pub fn pill_button_style(
     active_ring: bool,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
-        let (bg, border_color, text_color) = if !enabled {
-            (GLASS_PILL_DISABLED, rgba(255, 255, 255, 0.08), TEXT_MUTED)
+        let (bg, border_color, border_width, text_color) = if !enabled {
+            match kind {
+                ButtonKind::Segment => (
+                    Background::Color(Color::TRANSPARENT),
+                    Color::TRANSPARENT,
+                    0.0,
+                    TEXT_MUTED,
+                ),
+                _ => (
+                    Background::Color(GLASS_PILL_DISABLED),
+                    rgba(255, 255, 255, 0.06),
+                    1.0,
+                    TEXT_MUTED,
+                ),
+            }
         } else {
             let hovered = matches!(status, button::Status::Hovered);
             let pressed = matches!(status, button::Status::Pressed);
             match kind {
                 ButtonKind::Primary => {
-                    let bg = if pressed {
-                        rgba(56, 126, 224, 1.0)
+                    let c = if pressed {
+                        rgba(86, 162, 236, 1.0)
                     } else if hovered {
-                        rgba(98, 168, 255, 1.0)
+                        ACCENT_BRIGHT
                     } else {
                         ACCENT
                     };
-                    (bg, ACCENT_BRIGHT, ON_ACCENT)
+                    (Background::Color(c), rgba(255, 255, 255, 0.45), 1.0, ON_ACCENT)
                 }
                 ButtonKind::Secondary => {
                     let bg = if pressed {
-                        GLASS_PILL_PRESSED
-                    } else if hovered {
-                        GLASS_PILL_HOVER
+                        Background::Color(GLASS_PILL_PRESSED)
                     } else {
-                        GLASS_PILL
+                        glass_key_bg(hovered)
                     };
                     (
                         bg,
-                        if active_ring { OK } else { RIM_CARD },
+                        if active_ring { OK } else if hovered { rgba(255, 255, 255, 0.24) } else { RIM_KEY },
+                        if active_ring { 1.5 } else { 1.0 },
                         TEXT_PRIMARY,
+                    )
+                }
+                ButtonKind::Segment => {
+                    let (bg, border_c, bw) = if pressed {
+                        (Background::Color(GLASS_PILL_PRESSED), Color::TRANSPARENT, 0.0)
+                    } else if hovered {
+                        (Background::Color(rgba(255, 255, 255, 0.075)), rgba(255, 255, 255, 0.12), 1.0)
+                    } else {
+                        (Background::Color(Color::TRANSPARENT), Color::TRANSPARENT, 0.0)
+                    };
+                    (
+                        bg,
+                        if active_ring { OK } else { border_c },
+                        if active_ring { 1.5 } else { bw },
+                        if hovered { TEXT_PRIMARY } else { TEXT_SECONDARY },
                     )
                 }
                 ButtonKind::Selected => {
                     let bg = if pressed {
-                        ACCENT_SOFT
-                    } else if hovered {
-                        ACCENT_CONTAINER_HOVER
+                        Background::Color(rgba(255, 255, 255, 0.14))
                     } else {
-                        ACCENT_CONTAINER
+                        glass_lens_bg(hovered)
                     };
                     (
                         bg,
-                        if active_ring { OK } else { ACCENT_BORDER },
+                        if active_ring { OK } else { RIM_LENS },
+                        if active_ring { 1.5 } else { 1.0 },
                         TEXT_PRIMARY,
                     )
                 }
                 ButtonKind::Danger => {
-                    let bg = if pressed {
-                        rgba(255, 107, 122, 0.16)
+                    let c = if pressed {
+                        rgba(255, 107, 122, 0.14)
                     } else if active_ring {
                         DANGER_SOFT_ACTIVE
                     } else if hovered {
@@ -639,39 +661,39 @@ pub fn pill_button_style(
                     } else {
                         DANGER_SOFT
                     };
-                    let border_color = if active_ring {
+                    let bc = if active_ring {
                         DANGER_BORDER_ACTIVE
                     } else {
                         DANGER_BORDER
                     };
-                    (bg, border_color, DANGER)
+                    (
+                        Background::Color(c),
+                        bc,
+                        if active_ring { 2.0 } else { 1.0 },
+                        DANGER,
+                    )
                 }
                 ButtonKind::Ghost => {
                     let bg = if pressed {
-                        GLASS_PILL_PRESSED
+                        Background::Color(GLASS_PILL_PRESSED)
                     } else if hovered {
-                        GLASS_PILL_HOVER
+                        Background::Color(GLASS_PILL_HOVER)
                     } else {
-                        GLASS_PILL
+                        Background::Color(GLASS_PILL)
                     };
-                    (bg, RIM_CARD, TEXT_PRIMARY)
+                    (bg, RIM_CARD, 1.0, TEXT_PRIMARY)
                 }
             }
         };
-        let shadow = if enabled && matches!(kind, ButtonKind::Selected | ButtonKind::Primary) {
-            FOCUS_SHADOW
-        } else {
-            Shadow::default()
-        };
         button::Style {
-            background: Some(bg.into()),
+            background: Some(bg),
             text_color,
             border: Border {
                 color: border_color,
-                width: if active_ring { 2.0 } else { 1.5 },
+                width: border_width,
                 radius: RADIUS_PILL.into(),
             },
-            shadow,
+            shadow: Shadow::default(),
             snap: true,
         }
     }
@@ -684,39 +706,24 @@ pub fn fan_chip_style(
     move |_theme, status| {
         let hovered = matches!(status, button::Status::Hovered);
         let (bg, border_color) = if !enabled {
-            (GLASS_PILL_DISABLED, rgba(255, 255, 255, 0.08))
+            (Background::Color(GLASS_PILL_DISABLED), rgba(255, 255, 255, 0.06))
         } else if selected {
-            (
-                if hovered {
-                    ACCENT_CONTAINER_HOVER
-                } else {
-                    ACCENT_CONTAINER
-                },
-                ACCENT_BORDER,
-            )
+            (glass_lens_bg(hovered), RIM_LENS)
         } else {
             (
-                if hovered {
-                    GLASS_PILL_HOVER
-                } else {
-                    GLASS_PILL
-                },
-                RIM_CARD,
+                Background::Color(if hovered { GLASS_PILL_HOVER } else { TRACK_BG }),
+                if hovered { RIM_KEY } else { RIM_TRACK },
             )
         };
         button::Style {
-            background: Some(bg.into()),
+            background: Some(bg),
             text_color: if enabled { TEXT_PRIMARY } else { TEXT_MUTED },
             border: Border {
                 color: border_color,
-                width: 1.5,
+                width: 1.0,
                 radius: RADIUS_FAN_CHIP.into(),
             },
-            shadow: if selected && enabled {
-                FOCUS_SHADOW
-            } else {
-                Shadow::default()
-            },
+            shadow: Shadow::default(),
             snap: true,
         }
     }
@@ -726,24 +733,24 @@ pub fn rail_icon_btn_style(danger: bool) -> impl Fn(&Theme, button::Status) -> b
     move |_theme, status| {
         let hovered = matches!(status, button::Status::Hovered);
         let pressed = matches!(status, button::Status::Pressed);
-        let (bg, border_color, text_color) = if danger {
-            let bg = if pressed {
-                rgba(255, 107, 122, 0.16)
-            } else if hovered {
-                DANGER_SOFT_HOVER
+        // Keep close button quiet neutral glass at rest (no loud red circle blob);
+        // reveal subtle danger tint on hover/press.
+        let (bg, border_color, text_color) = if danger && (hovered || pressed) {
+            let c = if pressed {
+                rgba(255, 107, 122, 0.18)
             } else {
-                DANGER_SOFT
+                DANGER_SOFT_HOVER
             };
-            (bg, DANGER_BORDER, DANGER)
+            (c, DANGER_BORDER, DANGER)
         } else {
-            let bg = if pressed {
+            let c = if pressed {
                 GLASS_PILL_PRESSED
             } else if hovered {
                 GLASS_PILL_HOVER
             } else {
-                GLASS_PILL
+                rgba(255, 255, 255, 0.055)
             };
-            (bg, RIM_CARD, TEXT_PRIMARY)
+            (c, rgba(255, 255, 255, 0.095), if hovered { TEXT_PRIMARY } else { TEXT_SECONDARY })
         };
         button::Style {
             background: Some(bg.into()),
@@ -763,7 +770,7 @@ pub fn rail_icon_btn_style(danger: bool) -> impl Fn(&Theme, button::Status) -> b
 // Slider & scrollable styles
 // ---------------------------------------------------------------------------
 
-/// Completely invisible native slider layered over the liquid-fill canvas so
+/// Completely invisible native slider layered over the optical slider canvas so
 /// drag, touch, click-to-jump, and stepping remain 100% native.
 pub fn transparent_slider_style(_theme: &Theme, _status: slider::Status) -> slider::Style {
     slider::Style {
@@ -830,6 +837,8 @@ pub fn button_text_color(kind: ButtonKind, enabled: bool) -> Color {
         ON_ACCENT
     } else if matches!(kind, ButtonKind::Danger) {
         DANGER
+    } else if matches!(kind, ButtonKind::Segment) {
+        TEXT_SECONDARY
     } else {
         TEXT_PRIMARY
     }
