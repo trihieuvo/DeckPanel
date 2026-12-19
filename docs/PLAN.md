@@ -99,3 +99,23 @@ Dòng trong bảng, đặt trên cùng: `Brightness`, `Volume`, `Wifi`, `Bluetoo
 - Tay cầm: A đảo trạng thái, trái tắt, phải bật. Đang chuyển trạng thái thì bỏ lệnh trùng (tối đa 3s).
 - Không có adapter hoặc dịch vụ tắt: hiện "Không có", không gửi lệnh. Lỗi thì hiện thông báo và đọc lại trạng thái thật.
 - Ghi chú hiện thực: adapter Wi-Fi nhận qua `NetworkManager.GetDevices` + `DeviceType == 2`; `rfkill` đọc trong `deckpanel-core` (`Sysfs::rfkill`); gọi D-Bus có timeout 2s; UI dùng công tắc cảm ứng (`toggler`).
+
+## Nút nguồn: Ngủ, Khởi động lại, Tắt máy
+
+Một dòng `Row::Power` ở cuối bảng (sau Screen): `Ngủ | Khởi động lại | Tắt máy`, mặc định chọn Ngủ, trái/phải đổi nút.
+Đi qua `deckpaneld` (root): `login1.Manager.{Suspend,Reboot,PowerOff}WithFlags` với `SD_LOGIND_SKIP_INHIBITORS = 1 << 4`
+(từ systemd 257 inhibitor `block` chặn cả root). Polkit action riêng `io.github.deckpanel.power` (`allow_active=yes`).
+
+- D-Bus: `ListInhibitors() -> a(ssssuu)` hoặc DTO tương đương (chỉ đọc), `PowerAction(action)` với `suspend|reboot|power-off`.
+- Xác nhận: hai lần bấm. Lần 1 lấy danh sách đang chặn (bỏ `delay`, bỏ `handle-*`/`idle`; Ngủ xét `sleep`, hai nút kia xét
+  `shutdown`) và hiện tối đa 3 dòng `who: why`. Lần 2 mới thực thi. Bỏ qua lần bấm trong 400ms đầu; hết hạn sau 5s;
+  đổi nút, rời dòng, thao tác khác hoặc B/Esc thì huỷ (B/Esc khi đang xác nhận không đóng bảng).
+  Nút A của tay cầm (`ui_accept`) chỉ tính sườn lên, giữ nút không thành hai lần.
+- Đang cập nhật (`/var/lib/pacman/db.lck` tồn tại, hoặc inhibitor block của pacman/fwupd/packagekit): Ngủ chỉ cảnh báo đỏ;
+  Khởi động lại và Tắt máy bị daemon từ chối, giao diện báo lý do.
+- KDE chặn ngủ thủ công không phải logind inhibitor, gọi logind là vượt được.
+- Trước khi gọi: giao diện ghi nốt TDP/độ sáng/âm lượng đang chờ và nhả intercept; daemon cũng nhả intercept của người gọi.
+  Thành công thì đóng bảng; lỗi thì giữ bảng, lấy lại intercept, hiện lỗi.
+- Tắt/khởi động lại qua logind không qua hộp thoại của KDE: tài liệu chưa lưu sẽ mất.
+- **Không bao giờ gọi logind thật khi thử:** daemon dùng backend giả khi `--session-bus` hoặc `--sysfs-root != /sys`;
+  giao diện cũng không gửi lệnh nguồn tới daemon khi `--sysfs-root != /sys` mà không có `--session-bus`.
