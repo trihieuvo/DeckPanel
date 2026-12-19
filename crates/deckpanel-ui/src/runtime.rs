@@ -2,7 +2,7 @@
 
 use std::{
     os::unix::net::UnixListener,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
 
@@ -16,6 +16,12 @@ pub struct RunConfig {
     pub screen: ScreenPref,
     pub listener: Mutex<Option<UnixListener>>,
     pub quick: Mutex<Option<QuickHandle>>,
+}
+
+/// The UI never sends power actions to a daemon when a fake sysfs root is
+/// selected without `--session-bus`; that combination could reach real logind.
+pub fn power_actions_allowed(use_session_bus: bool, sysfs_root: &Path) -> bool {
+    use_session_bus || sysfs_root == Path::new("/sys")
 }
 
 pub fn try_get() -> Option<&'static RunConfig> {
@@ -32,4 +38,17 @@ pub fn get() -> &'static RunConfig {
     CONFIG
         .get()
         .expect("runtime config must be installed before the UI starts")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_actions_are_blocked_for_fake_sysfs_without_session_bus() {
+        assert!(power_actions_allowed(false, Path::new("/sys")));
+        assert!(power_actions_allowed(true, Path::new("/sys")));
+        assert!(power_actions_allowed(true, Path::new("/tmp/fake-sys")));
+        assert!(!power_actions_allowed(false, Path::new("/tmp/fake-sys")));
+    }
 }

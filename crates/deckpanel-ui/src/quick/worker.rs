@@ -397,26 +397,35 @@ impl Worker {
         .map(|deadline| deadline.saturating_duration_since(now))
     }
 
-    fn shutdown(&mut self) {
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
+    fn flush_writes(&mut self, deadline: Instant) {
         if let Some(percent) = self.brightness_write.take_now()
             && Instant::now() < deadline
             && let Err(error) = self.backend.set_brightness(percent)
         {
-            eprintln!("deckpanel-ui: không ghi được độ sáng lúc đóng: {error}");
+            self.emit(QuickEvent::Notice(format!(
+                "Độ sáng: không ghi được ({error})"
+            )));
         }
         if let Some(percent) = self.volume_write.take_now()
             && Instant::now() < deadline
             && let Err(error) = self.backend.set_volume(percent)
         {
-            eprintln!("deckpanel-ui: không ghi được âm lượng lúc đóng: {error}");
+            self.emit(QuickEvent::Notice(format!(
+                "Âm lượng: không ghi được ({error})"
+            )));
         }
         if let Some(muted) = self.mute_write.take_now()
             && Instant::now() < deadline
             && let Err(error) = self.backend.set_mute(muted)
         {
-            eprintln!("deckpanel-ui: không ghi được tắt tiếng lúc đóng: {error}");
+            self.emit(QuickEvent::Notice(format!(
+                "Tắt tiếng: không ghi được ({error})"
+            )));
         }
+    }
+
+    fn shutdown(&mut self) {
+        self.flush_writes(Instant::now() + COMMAND_TIMEOUT);
         self.backend.shutdown();
         self.emit(QuickEvent::ShutdownComplete);
     }
@@ -441,6 +450,11 @@ impl Worker {
             }
             WorkerInput::WirelessDone(kind, token, result) => {
                 self.handle_wireless_done(kind, token, result, now);
+                true
+            }
+            WorkerInput::Flush(ack) => {
+                self.flush_writes(Instant::now() + COMMAND_TIMEOUT);
+                let _ = ack.send(());
                 true
             }
         }

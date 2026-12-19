@@ -1,6 +1,7 @@
 mod authorizer;
 mod daemon;
 mod intercept;
+mod power;
 mod profile;
 mod service;
 mod signals;
@@ -14,9 +15,10 @@ use deckpanel_core::Sysfs;
 use deckpanel_ipc::{BUS_NAME, OBJECT_PATH};
 use futures_util::future::select_all;
 use intercept::InputPlumberIntercept;
+use power::{FakePowerBackend, LogindPowerBackend};
 use profile::SystemProfileBackend;
 use service::Service;
-use traits::{Authorizer, InterceptBackend, ProfileBackend};
+use traits::{Authorizer, InterceptBackend, PowerBackend, ProfileBackend};
 use zbus::Connection;
 
 const DEFAULT_SYSFS_ROOT: &str = "/sys";
@@ -114,6 +116,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         Connection::system().await?
     };
 
+    let use_fake_power = power::use_fake_backend(args.session_bus, &args.sysfs_root);
     let sysfs = Sysfs::new(args.sysfs_root);
     let authorizer: Box<dyn Authorizer> = if args.no_polkit {
         Box::new(AllowAllAuthorizer)
@@ -123,6 +126,11 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let profile: Box<dyn ProfileBackend> =
         Box::new(SystemProfileBackend::new(conn.clone(), sysfs.clone()));
     let intercept: Box<dyn InterceptBackend> = Box::new(InputPlumberIntercept::new(conn.clone()));
+    let power: Box<dyn PowerBackend> = if use_fake_power {
+        Box::new(FakePowerBackend::new())
+    } else {
+        Box::new(LogindPowerBackend::new(conn.clone()))
+    };
 
     let service = Arc::new(Service::load(
         sysfs,
@@ -130,6 +138,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         authorizer,
         profile,
         intercept,
+        power,
     )?);
 
     if let Err(err) = service.restore_active().await {
@@ -212,6 +221,16 @@ mod tests {
     fn no_polkit_requires_session_bus() {
         assert!(parse(&["--no-polkit"]).is_err());
         assert!(parse(&["--sysfs-root", "/tmp/x", "--no-polkit"]).is_err());
+    }
+
+    #[test]
+    fn fake_power_backend_is_selected_for_test_flags() {
+        let default = parse(&[]).unwrap();
+        assert!(!power::use_fake_backend(default.session_bus, &default.sysfs_root));
+        let session = parse(&["--session-bus"]).unwrap();
+        assert!(power::use_fake_backend(session.session_bus, &session.sysfs_root));
+        let sysfs = parse(&["--sysfs-root", "/tmp/fake-sys"]).unwrap();
+        assert!(power::use_fake_backend(sysfs.session_bus, &sysfs.sysfs_root));
     }
 
     #[test]

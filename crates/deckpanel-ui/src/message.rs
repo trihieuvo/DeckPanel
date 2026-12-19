@@ -1,7 +1,7 @@
 //! UI messages, including variants injected by `iced_layershell`.
 
 use deckpanel_core::Telemetry;
-use deckpanel_ipc::State as DaemonState;
+use deckpanel_ipc::{InhibitorDto, State as DaemonState};
 use iced_layershell::to_layer_message;
 
 use crate::{
@@ -26,6 +26,12 @@ pub enum Message {
     QuickNotice(String),
     QuickShutdownComplete,
     InputReady(Result<(), String>),
+    PowerInhibitors {
+        inhibitors: Vec<InhibitorDto>,
+        pacman_locked: bool,
+    },
+    PowerDone,
+    PowerError(String),
     RemoteClose,
     ShutdownComplete,
 }

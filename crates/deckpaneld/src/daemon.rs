@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use deckpanel_ipc::{PresetDto, State};
+use deckpanel_ipc::{InhibitorDto, PresetDto, State};
 use zbus::message::Header;
 
 use crate::service::Service;
@@ -107,5 +107,18 @@ impl DaemonInterface {
     ) -> zbus::fdo::Result<()> {
         let sender = sender_of(&header)?;
         Ok(self.service.set_input_intercept(&sender, enabled).await?)
+    }
+
+    async fn list_inhibitors(&self) -> zbus::fdo::Result<Vec<InhibitorDto>> {
+        Ok(self.service.list_inhibitors().await?)
+    }
+
+    async fn power_action(
+        &self,
+        action: &str,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let sender = sender_of(&header)?;
+        Ok(self.service.power_action(&sender, action).await?)
     }
 }

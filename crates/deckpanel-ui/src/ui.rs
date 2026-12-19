@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use deckpanel_core::Profile;
+use deckpanel_ipc::PowerAction;
 use iced::{
     Alignment, Border, Color, Element, Length, Shadow, Task, Theme,
     widget::{
@@ -52,6 +53,8 @@ impl Ui {
         if let Some(config) = runtime::try_get() {
             app.connectors = config.connectors.clone();
             app.screen = config.screen.clone();
+            app.power_allowed =
+                runtime::power_actions_allowed(config.use_session_bus, &config.sysfs_root);
         }
         Self {
             app,
@@ -163,6 +166,21 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
         Message::InputReady(result) => {
             let commands = ui.app.handle_input_ready(result);
             apply_commands(ui, commands)
+        }
+        Message::PowerInhibitors {
+            inhibitors,
+            pacman_locked,
+        } => {
+            ui.app.apply_power_inhibitors(inhibitors, pacman_locked);
+            Task::none()
+        }
+        Message::PowerDone => {
+            let commands = ui.app.request_close();
+            apply_commands(ui, commands)
+        }
+        Message::PowerError(error) => {
+            ui.app.set_power_error(error);
+            Task::none()
         }
         Message::RemoteClose => {
             let commands = ui.app.request_close();
@@ -1013,6 +1031,67 @@ fn screen_section(app: &App) -> El<'_> {
     card(content, highlighted)
 }
 
+fn power_label(action: PowerAction) -> &'static str {
+    match action {
+        PowerAction::Suspend => "Ngủ",
+        PowerAction::Reboot => "Khởi động lại",
+        PowerAction::PowerOff => "Tắt máy",
+    }
+}
+
+fn power_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::Power;
+    let enabled = app.daemon_online && app.power_allowed;
+    let buttons: Vec<El<'_>> = PowerAction::ALL
+        .into_iter()
+        .map(|action| {
+            let kind = if app.power_choice == action {
+                ButtonKind::Selected
+            } else {
+                ButtonKind::Secondary
+            };
+            action_button(
+                power_label(action),
+                Message::Ui(UiAction::PowerPress(action)),
+                kind,
+                enabled,
+                Length::Fill,
+            )
+            .into()
+        })
+        .collect();
+    let now = Instant::now();
+    let mut body: Vec<El<'_>> = vec![
+        section_title("Nguồn", power_label(app.power_choice).to_owned()),
+        row(buttons).spacing(8).width(Length::Fill).into(),
+    ];
+    if let Some(action) = app.power_confirmation(now) {
+        body.push(
+            text(format!("Bấm lần nữa để {}", power_label(action)))
+                .size(14)
+                .color(TEXT_COLOR)
+                .into(),
+        );
+        for line in app.power_inhibitor_lines(now) {
+            body.push(
+                text(format!("• {line}"))
+                    .size(13)
+                    .color(MUTED_COLOR)
+                    .into(),
+            );
+        }
+    }
+    if app.power_updating(now) {
+        let warning = match app.power_choice {
+            PowerAction::Suspend => "Đang cập nhật: ngủ vẫn được nhưng nên tránh",
+            PowerAction::Reboot => "Đang cập nhật: không thể khởi động lại",
+            PowerAction::PowerOff => "Đang cập nhật: không thể tắt máy",
+        };
+        body.push(status_banner(warning.to_owned(), Color::from_rgb8(66, 28, 28)));
+    }
+    card(column(body).spacing(8), highlighted)
+}
+
 fn telemetry_section(app: &App) -> El<'_> {
     let trailing = if app.telemetry_seen {
         "1 giây/lần".to_owned()
@@ -1084,6 +1163,12 @@ pub fn view(ui: &Ui) -> El<'_> {
     if let Some(notice) = &app.notice {
         items.push(status_banner(notice.clone(), WARN_BG));
     }
+    if let Some(error) = &app.power_error {
+        items.push(status_banner(
+            format!("Không thể thực hiện lệnh nguồn: {error}"),
+            Color::from_rgb8(66, 28, 28),
+        ));
+    }
 
     items.push(brightness_section(app));
     items.push(volume_section(app));
@@ -1095,6 +1180,7 @@ pub fn view(ui: &Ui) -> El<'_> {
     items.push(charge_section(app));
     items.push(actions_section(app));
     items.push(screen_section(app));
+    items.push(power_section(app));
     items.push(telemetry_section(app));
     items.push(footer(app));
 
@@ -1164,4 +1250,24 @@ pub fn run_layer_shell(target: Option<String>) -> Result<(), String> {
         })
         .run()
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_error_keeps_the_panel_open() {
+        let mut ui = Ui::new();
+        let _ = update(&mut ui, Message::PowerError("đang cập nhật".into()));
+        assert!(!ui.app.closing);
+        assert_eq!(ui.app.power_error.as_deref(), Some("đang cập nhật"));
+    }
+
+    #[test]
+    fn power_done_closes_the_panel() {
+        let mut ui = Ui::new();
+        let _ = update(&mut ui, Message::PowerDone);
+        assert!(ui.app.closing);
+    }
 }

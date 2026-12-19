@@ -11,4 +11,13 @@
       <allow_active>yes</allow_active>
     </defaults>
   </action>
+  <action id="io.github.deckpanel.power">
+    <description>Sleep, reboot or power off the device</description>
+    <message>Authentication is required to sleep, reboot or power off</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
 </policyconfig>

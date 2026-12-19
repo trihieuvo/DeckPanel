@@ -17,7 +17,7 @@ use std::{
 };
 
 use deckpanel_core::{Sysfs, Telemetry};
-use deckpanel_ipc::DaemonProxy;
+use deckpanel_ipc::{DaemonProxy, PowerAction};
 use futures_util::{
     StreamExt,
     future::{Either, select},
@@ -25,7 +25,7 @@ use futures_util::{
 use iced::futures::{Stream, channel::mpsc::UnboundedSender};
 
 use crate::{
-    input::map_inputplumber_event,
+    input::InputTracker,
     message::Message,
     quick::{self, QuickCommand, QuickEvent, QuickHandle},
     runtime, screen,
@@ -128,7 +128,13 @@ fn stream() -> impl Stream<Item = Message> {
         *slot = Some(quick.clone());
     }
 
-    spawn_daemon_worker(out.clone(), cmd_rx, shutdown.clone(), use_session);
+    spawn_daemon_worker(
+        out.clone(),
+        cmd_rx,
+        shutdown.clone(),
+        use_session,
+        quick.clone(),
+    );
     spawn_telemetry(out.clone(), shutdown.clone(), sysfs_root, quick.clone());
     spawn_ticker(out.clone(), tick_rx);
     spawn_input_listener(out.clone(), use_session);
@@ -241,11 +247,12 @@ async fn listen_input(out: &UnboundedSender<Message>, use_session: bool) -> zbus
     let mut events = proxy.receive_input_event().await?;
     // Match rule is registered: the UI may now enable interception.
     let _ = out.unbounded_send(Message::InputReady(Ok(())));
+    let mut tracker = InputTracker::default();
     loop {
         match select(events.next(), owner_changes.next()).await {
             Either::Left((Some(signal), _)) => {
                 if let Ok(args) = signal.args()
-                    && let Some(action) = map_inputplumber_event(args.event, args.value)
+                    && let Some(action) = tracker.map(args.event, args.value)
                     && out.unbounded_send(Message::Pad(action)).is_err()
                 {
                     return Ok(());
@@ -256,9 +263,12 @@ async fn listen_input(out: &UnboundedSender<Message>, use_session: bool) -> zbus
     }
 }
 
+const PACMAN_LOCK: &str = "/var/lib/pacman/db.lck";
+
 struct WorkerState {
     out: UnboundedSender<Message>,
     use_session: bool,
+    quick: QuickHandle,
     proxy: Option<DaemonProxy<'static>>,
     daemon_ok: bool,
     want_intercept: bool,
@@ -329,6 +339,46 @@ impl WorkerState {
         self.want_intercept = false;
     }
 
+    fn list_inhibitors(&mut self) {
+        let result = match self.proxy_or_connect() {
+            Ok(proxy) => zbus::block_on(proxy.list_inhibitors()).map_err(|e| e.to_string()),
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(inhibitors) => self.emit(Message::PowerInhibitors {
+                inhibitors,
+                pacman_locked: std::path::Path::new(PACMAN_LOCK).exists(),
+            }),
+            Err(error) => self.emit(Message::PowerError(error)),
+        }
+    }
+
+    fn perform_power(&mut self, action: PowerAction) {
+        // Write pending sliders, hand back the gamepad, then ask the daemon.
+        self.quick.flush();
+        let had_intercept = self.intercept_active || self.want_intercept;
+        self.release_intercept();
+        let result = match self.proxy_or_connect() {
+            Ok(proxy) => zbus::block_on(proxy.power_action(action.as_str())),
+            Err(error) => Err(zbus::Error::Failure(error)),
+        };
+        match result {
+            Ok(()) => {
+                self.intercept_active = false;
+                self.want_intercept = false;
+                self.emit(Message::PowerDone);
+            }
+            Err(error) => {
+                if had_intercept {
+                    self.want_intercept = true;
+                    self.intercept_active = false;
+                    self.maybe_enable_intercept();
+                }
+                self.emit(Message::PowerError(error.to_string()));
+            }
+        }
+    }
+
     fn call<F>(&mut self, action: F)
     where
         F: FnOnce(&DaemonProxy<'static>) -> Result<(), String>,
@@ -381,6 +431,8 @@ impl WorkerState {
                     eprintln!("deckpanel-ui: không lưu được lựa chọn màn hình: {error}");
                 }
             }
+            IoCommand::ListInhibitors => self.list_inhibitors(),
+            IoCommand::Power(action) => self.perform_power(action),
             IoCommand::Quick(_) => {}
             IoCommand::Shutdown => {}
         }
@@ -392,6 +444,7 @@ fn spawn_daemon_worker(
     rx: mpsc::Receiver<IoCommand>,
     shutdown: Arc<AtomicBool>,
     use_session: bool,
+    quick: QuickHandle,
 ) {
     let _ = thread::Builder::new()
         .name("deckpanel-daemon".into())
@@ -399,6 +452,7 @@ fn spawn_daemon_worker(
             let mut state = WorkerState {
                 out,
                 use_session,
+                quick,
                 proxy: None,
                 daemon_ok: false,
                 want_intercept: false,

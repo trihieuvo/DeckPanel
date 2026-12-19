@@ -3,17 +3,33 @@
 use std::{future::Future, io, pin::Pin};
 
 use deckpanel_core::Profile;
+use deckpanel_ipc::{InhibitorDto, PowerAction};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Checks whether a bus peer may call a method that changes state.
 pub trait Authorizer: Send + Sync {
     fn authorize<'a>(&'a self, sender: &'a str) -> BoxFuture<'a, bool>;
+
+    /// Checks one specific polkit action. Test authorizers may keep the default.
+    fn authorize_action<'a>(
+        &'a self,
+        sender: &'a str,
+        _action: &'a str,
+    ) -> BoxFuture<'a, bool> {
+        self.authorize(sender)
+    }
 }
 
 /// Switches the platform power profile (power-profiles-daemon or sysfs).
 pub trait ProfileBackend: Send + Sync {
     fn set_profile<'a>(&'a self, profile: Profile) -> BoxFuture<'a, io::Result<()>>;
+}
+
+/// Sleep/reboot/power-off and logind inhibitors, behind a fake in tests.
+pub trait PowerBackend: Send + Sync {
+    fn list_inhibitors(&self) -> BoxFuture<'_, io::Result<Vec<InhibitorDto>>>;
+    fn power<'a>(&'a self, action: PowerAction) -> BoxFuture<'a, io::Result<()>>;
 }
 
 /// Sets InputPlumber's gamepad intercept mode (0 off, 2 everything).

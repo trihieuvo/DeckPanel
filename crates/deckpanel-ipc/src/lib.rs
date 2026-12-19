@@ -6,8 +6,10 @@ use zbus::zvariant::Type;
 
 pub const BUS_NAME: &str = "io.github.deckpanel.Daemon1";
 pub const OBJECT_PATH: &str = "/io/github/deckpanel/Daemon1";
-/// The one polkit action guarding every method that changes something.
+/// The polkit action guarding hardware settings.
 pub const POLKIT_ACTION: &str = "io.github.deckpanel.control";
+/// The separate polkit action guarding sleep, reboot and power-off.
+pub const POLKIT_POWER_ACTION: &str = "io.github.deckpanel.power";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct LimitDto {
@@ -76,6 +78,61 @@ pub struct State {
     pub active_preset: String,
 }
 
+/// An inhibitor reported by systemd-logind (`ListInhibitors`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct InhibitorDto {
+    pub what: String,
+    pub who: String,
+    pub why: String,
+    pub mode: String,
+    pub uid: u32,
+    pub pid: u32,
+}
+
+/// A logind `block` inhibitor held by a package manager means an update is in progress.
+pub fn is_update_inhibitor(inhibitor: &InhibitorDto) -> bool {
+    if !inhibitor.mode.eq_ignore_ascii_case("block") {
+        return false;
+    }
+    let who = inhibitor.who.to_ascii_lowercase();
+    ["pacman", "fwupd", "packagekit"]
+        .iter()
+        .any(|name| who.contains(name))
+}
+
+/// The three power actions offered by the panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerAction {
+    Suspend,
+    Reboot,
+    PowerOff,
+}
+
+impl PowerAction {
+    pub const ALL: [Self; 3] = [Self::Suspend, Self::Reboot, Self::PowerOff];
+
+    /// Wire name used by `PowerAction(action)`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Suspend => "suspend",
+            Self::Reboot => "reboot",
+            Self::PowerOff => "power-off",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.as_str() == value)
+    }
+
+    /// The logind inhibitor `what` token that applies to this action.
+    pub fn inhibitor_what(self) -> &'static str {
+        match self {
+            Self::Suspend => "sleep",
+            Self::Reboot | Self::PowerOff => "shutdown",
+        }
+    }
+}
+
 #[zbus::proxy(
     interface = "io.github.deckpanel.Daemon1",
     default_service = "io.github.deckpanel.Daemon1",
@@ -95,4 +152,8 @@ pub trait Daemon {
     fn set_hotkey(&self, enabled: bool) -> zbus::Result<()>;
 
     fn set_input_intercept(&self, enabled: bool) -> zbus::Result<()>;
+    /// Current logind inhibitors (read-only).
+    fn list_inhibitors(&self) -> zbus::Result<Vec<InhibitorDto>>;
+    /// `action` is `suspend`, `reboot` or `power-off`.
+    fn power_action(&self, action: &str) -> zbus::Result<()>;
 }

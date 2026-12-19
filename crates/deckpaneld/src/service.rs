@@ -1,12 +1,15 @@
 use std::{collections::HashSet, io, path::PathBuf, time::Duration};
 
 use deckpanel_core::{CHARGE_LIMIT_RANGE, Config, Preset, Profile, Sysfs, Watts};
-use deckpanel_ipc::{LimitDto, PresetDto, State};
+use deckpanel_ipc::{
+    InhibitorDto, LimitDto, POLKIT_POWER_ACTION, PowerAction, PresetDto, State,
+    is_update_inhibitor,
+};
 use futures_util::lock::Mutex;
 
 use crate::{
     signals::sleep,
-    traits::{Authorizer, InterceptBackend, ProfileBackend},
+    traits::{Authorizer, InterceptBackend, PowerBackend, ProfileBackend},
 };
 
 /// How long to wait after changing the platform profile before writing power limits again.
@@ -68,6 +71,8 @@ pub struct Service {
     authorizer: Box<dyn Authorizer>,
     profile: Box<dyn ProfileBackend>,
     intercept: Box<dyn InterceptBackend>,
+    power: Box<dyn PowerBackend>,
+    update_lock: PathBuf,
     profile_settle: Duration,
     inner: Mutex<Inner>,
     /// Bus names using the gamepad; locked apart from hardware state.
@@ -81,6 +86,7 @@ impl Service {
         authorizer: Box<dyn Authorizer>,
         profile: Box<dyn ProfileBackend>,
         intercept: Box<dyn InterceptBackend>,
+        power: Box<dyn PowerBackend>,
     ) -> io::Result<Self> {
         let config = Config::load(&config_path)?;
         Ok(Self {
@@ -89,6 +95,8 @@ impl Service {
             authorizer,
             profile,
             intercept,
+            power,
+            update_lock: PathBuf::from("/var/lib/pacman/db.lck"),
             profile_settle: PROFILE_SETTLE,
             owners: Mutex::new(Owners::default()),
             inner: Mutex::new(Inner { config }),
@@ -101,8 +109,26 @@ impl Service {
         self
     }
 
+    #[cfg(test)]
+    pub fn with_update_lock(mut self, update_lock: PathBuf) -> Self {
+        self.update_lock = update_lock;
+        self
+    }
+
     async fn authorize(&self, sender: &str) -> Result<(), ServiceError> {
         if sender.is_empty() || !self.authorizer.authorize(sender).await {
+            return Err(ServiceError::Denied);
+        }
+        Ok(())
+    }
+
+    async fn authorize_power(&self, sender: &str) -> Result<(), ServiceError> {
+        if sender.is_empty()
+            || !self
+                .authorizer
+                .authorize_action(sender, POLKIT_POWER_ACTION)
+                .await
+        {
             return Err(ServiceError::Denied);
         }
         Ok(())
@@ -335,6 +361,46 @@ impl Service {
         self.intercept.set_intercept(false).await
     }
 
+    /// Reads logind's inhibitor list for the UI (no authorization needed).
+    pub async fn list_inhibitors(&self) -> Result<Vec<InhibitorDto>, ServiceError> {
+        self.power.list_inhibitors().await.map_err(io_error)
+    }
+
+    /// Sleeps, reboots or powers off through logind with `SD_LOGIND_SKIP_INHIBITORS`.
+    pub async fn power_action(
+        &self,
+        sender: &str,
+        action: &str,
+    ) -> Result<(), ServiceError> {
+        self.authorize_power(sender).await?;
+        let action = PowerAction::parse(action).ok_or_else(|| {
+            ServiceError::InvalidInput(format!("unknown power action: {action}"))
+        })?;
+
+        if action != PowerAction::Suspend {
+            let update_inhibitor = self
+                .power
+                .list_inhibitors()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(is_update_inhibitor);
+            if self.update_lock.exists() || update_inhibitor {
+                return Err(ServiceError::Failed(
+                    "Không thể khởi động lại hoặc tắt máy khi đang cập nhật".into(),
+                ));
+            }
+        }
+
+        // Hand the gamepad back before logind puts the machine to sleep.
+        let mut owners = self.owners.lock().await;
+        if let Err(err) = self.release(&mut owners, sender).await {
+            eprintln!("deckpaneld: releasing input intercept before power action failed: {err}");
+        }
+        drop(owners);
+        self.power.power(action).await.map_err(io_error)
+    }
+
     /// Re-applies the active preset after boot or resume, without asking polkit.
     pub async fn restore_active(&self) -> Result<(), ServiceError> {
         let inner = self.inner.lock().await;
@@ -429,6 +495,7 @@ mod tests {
     struct MockAuth {
         allow: bool,
         calls: Arc<StdMutex<Vec<String>>>,
+        power_calls: Arc<StdMutex<Vec<String>>>,
     }
 
     impl Authorizer for MockAuth {
@@ -438,6 +505,20 @@ mod tests {
             let allow = self.allow;
             Box::pin(async move {
                 calls.lock().unwrap().push(sender);
+                allow
+            })
+        }
+
+        fn authorize_action<'a>(
+            &'a self,
+            sender: &'a str,
+            action: &'a str,
+        ) -> BoxFuture<'a, bool> {
+            let entry = format!("{action}:{sender}");
+            let calls = self.power_calls.clone();
+            let allow = self.allow;
+            Box::pin(async move {
+                calls.lock().unwrap().push(entry);
                 allow
             })
         }
@@ -491,16 +572,39 @@ mod tests {
         }
     }
 
+    struct MockPower {
+        inhibitors: Arc<StdMutex<Vec<InhibitorDto>>>,
+        calls: Arc<StdMutex<Vec<PowerAction>>>,
+    }
+
+    impl PowerBackend for MockPower {
+        fn list_inhibitors(&self) -> BoxFuture<'_, io::Result<Vec<InhibitorDto>>> {
+            Box::pin(async { Ok(self.inhibitors.lock().unwrap().clone()) })
+        }
+
+        fn power<'a>(&'a self, action: PowerAction) -> BoxFuture<'a, io::Result<()>> {
+            let calls = self.calls.clone();
+            Box::pin(async move {
+                calls.lock().unwrap().push(action);
+                Ok(())
+            })
+        }
+    }
+
     struct Env {
         _dir: TempDir,
         sysfs: Sysfs,
         config_path: PathBuf,
+        update_lock: PathBuf,
         allow: bool,
         reset_to: Option<Watts>,
         intercept_fail: bool,
+        inhibitors: Arc<StdMutex<Vec<InhibitorDto>>>,
         auth_calls: Arc<StdMutex<Vec<String>>>,
+        power_auth_calls: Arc<StdMutex<Vec<String>>>,
         profile_calls: Arc<StdMutex<Vec<Profile>>>,
         intercept_calls: Arc<StdMutex<Vec<bool>>>,
+        power_calls: Arc<StdMutex<Vec<PowerAction>>>,
         armed: Arc<StdMutex<u32>>,
     }
 
@@ -511,13 +615,17 @@ mod tests {
             Self {
                 sysfs: Sysfs::new(dir.path()),
                 config_path: dir.path().join("var/lib/deckpanel/config.toml"),
+                update_lock: dir.path().join("var/lib/pacman/db.lck"),
                 _dir: dir,
                 allow: true,
                 reset_to: None,
                 intercept_fail: false,
+                inhibitors: Arc::new(StdMutex::new(Vec::new())),
                 auth_calls: Arc::new(StdMutex::new(Vec::new())),
+                power_auth_calls: Arc::new(StdMutex::new(Vec::new())),
                 profile_calls: Arc::new(StdMutex::new(Vec::new())),
                 intercept_calls: Arc::new(StdMutex::new(Vec::new())),
+                power_calls: Arc::new(StdMutex::new(Vec::new())),
                 armed: Arc::new(StdMutex::new(0)),
             }
         }
@@ -526,6 +634,7 @@ mod tests {
             let auth = MockAuth {
                 allow: self.allow,
                 calls: self.auth_calls.clone(),
+                power_calls: self.power_auth_calls.clone(),
             };
             let profile = MockProfile {
                 calls: self.profile_calls.clone(),
@@ -537,15 +646,21 @@ mod tests {
                 armed: self.armed.clone(),
                 fail: self.intercept_fail,
             };
+            let power = MockPower {
+                inhibitors: self.inhibitors.clone(),
+                calls: self.power_calls.clone(),
+            };
             Service::load(
                 self.sysfs.clone(),
                 self.config_path.clone(),
                 Box::new(auth),
                 Box::new(profile),
                 Box::new(intercept),
+                Box::new(power),
             )
             .unwrap()
             .with_profile_settle(Duration::ZERO)
+            .with_update_lock(self.update_lock.clone())
         }
     }
 
@@ -809,6 +924,91 @@ mod tests {
         assert_eq!(
             (limits[0].current, limits[1].current, limits[2].current),
             (11, 12, 13)
+        );
+    }
+
+    #[test]
+    fn power_denied_does_not_call_backend() {
+        let mut env = Env::new();
+        env.allow = false;
+        let service = env.service();
+        let err = zbus::block_on(service.power_action(":1.7", "suspend")).unwrap_err();
+        assert_eq!(err, ServiceError::Denied);
+        assert!(env.power_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            env.power_auth_calls.lock().unwrap().as_slice(),
+            ["io.github.deckpanel.power::1.7"]
+        );
+    }
+
+    #[test]
+    fn invalid_power_action_is_rejected_before_backend() {
+        let env = Env::new();
+        let service = env.service();
+        for bad in ["", "hibernate", "SUSPEND", " suspend", "suspend ", " rebot"] {
+            let err = zbus::block_on(service.power_action(":1.7", bad)).unwrap_err();
+            assert!(matches!(err, ServiceError::InvalidInput(_)), "{bad:?}: {err:?}");
+        }
+        assert!(env.power_calls.lock().unwrap().is_empty());
+        zbus::block_on(service.power_action(":1.7", "power-off")).unwrap();
+        assert_eq!(
+            env.power_calls.lock().unwrap().as_slice(),
+            [PowerAction::PowerOff]
+        );
+    }
+
+    #[test]
+    fn update_lock_blocks_reboot_and_power_off_but_not_suspend() {
+        let env = Env::new();
+        fs::create_dir_all(env.update_lock.parent().unwrap()).unwrap();
+        fs::write(&env.update_lock, "").unwrap();
+        let service = env.service();
+
+        for action in ["reboot", "power-off"] {
+            let err = zbus::block_on(service.power_action(":1.7", action)).unwrap_err();
+            assert!(matches!(err, ServiceError::Failed(_)), "{action}: {err:?}");
+        }
+        assert!(env.power_calls.lock().unwrap().is_empty());
+
+        zbus::block_on(service.power_action(":1.7", "suspend")).unwrap();
+        assert_eq!(
+            env.power_calls.lock().unwrap().as_slice(),
+            [PowerAction::Suspend]
+        );
+    }
+
+    #[test]
+    fn update_inhibitor_blocks_reboot_but_is_returned_by_list() {
+        let env = Env::new();
+        *env.inhibitors.lock().unwrap() = vec![InhibitorDto {
+            what: "shutdown".into(),
+            who: "PackageKit".into(),
+            why: "updating packages".into(),
+            mode: "block".into(),
+            uid: 0,
+            pid: 42,
+        }];
+        let service = env.service();
+        let list = zbus::block_on(service.list_inhibitors()).unwrap();
+        assert_eq!(list.len(), 1);
+        let err = zbus::block_on(service.power_action(":1.7", "reboot")).unwrap_err();
+        assert!(matches!(err, ServiceError::Failed(_)));
+        assert!(env.power_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn power_releases_the_callers_intercept_before_calling_logind() {
+        let env = Env::new();
+        let service = env.service();
+        zbus::block_on(service.set_input_intercept(":1.7", true)).unwrap();
+        zbus::block_on(service.power_action(":1.7", "suspend")).unwrap();
+        assert_eq!(
+            env.intercept_calls.lock().unwrap().as_slice(),
+            [true, false]
+        );
+        assert_eq!(
+            env.power_calls.lock().unwrap().as_slice(),
+            [PowerAction::Suspend]
         );
     }
 

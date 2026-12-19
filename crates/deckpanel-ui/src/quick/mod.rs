@@ -157,6 +157,7 @@ pub(super) enum WorkerInput {
     VolumeNotify,
     WirelessNotify,
     WirelessDone(RadioKind, u64, Result<(), String>),
+    Flush(mpsc::Sender<()>),
 }
 
 #[derive(Default)]
@@ -220,6 +221,15 @@ impl QuickHandle {
 
     pub fn poll_brightness(&self) {
         self.send(QuickCommand::PollBrightness);
+    }
+
+    /// Writes any pending brightness/volume/mute value now and waits a bounded
+    /// time for the worker to acknowledge it (used before a power action).
+    pub fn flush(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.shared.tx.send(WorkerInput::Flush(tx)).is_ok() {
+            let _ = rx.recv_timeout(COMMAND_TIMEOUT);
+        }
     }
 
     /// Requests a clean shutdown (flushing the last slider values and stopping

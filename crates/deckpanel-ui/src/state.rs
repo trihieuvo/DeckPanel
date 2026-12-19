@@ -4,7 +4,9 @@
 use std::time::{Duration, Instant};
 
 use deckpanel_core::{PowerLimit, Profile, Telemetry, Watts};
-use deckpanel_ipc::{PresetDto, State as DaemonState};
+use deckpanel_ipc::{
+    InhibitorDto, PowerAction, PresetDto, State as DaemonState, is_update_inhibitor,
+};
 
 use crate::{
     quick::{ADJUST_SUPPRESS, QuickCommand, QuickSnapshot, RadioState},
@@ -15,6 +17,11 @@ pub const DEBOUNCE: Duration = Duration::from_millis(500);
 pub const PANEL_WIDTH: f32 = 420.0;
 pub const MAX_PRESETS: usize = 8;
 pub const CHARGE_OPTIONS: [u8; 2] = [80, 100];
+/// Taps within this window after the first power tap are ignored.
+pub const POWER_FIRST_PRESS_IGNORE: Duration = Duration::from_millis(400);
+/// A power confirmation expires after this long.
+pub const POWER_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+pub const POWER_INHIBITOR_LINES: usize = 3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum IoCommand {
@@ -29,6 +36,8 @@ pub enum IoCommand {
     SaveScreen(ScreenPref),
     Quick(QuickCommand),
     EnableIntercept,
+    ListInhibitors,
+    Power(PowerAction),
     Shutdown,
 }
 
@@ -61,6 +70,7 @@ pub enum UiAction {
     ToggleMute,
     SetWifi(bool),
     SetBluetooth(bool),
+    PowerPress(PowerAction),
     Refresh,
 }
 
@@ -81,6 +91,7 @@ pub enum Row {
     AddPreset,
     DeletePreset,
     Screen,
+    Power,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +111,14 @@ enum PendingApply {
 struct PendingState {
     apply: PendingApply,
     deadline: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct PowerConfirmation {
+    action: PowerAction,
+    started: Instant,
+    inhibitors: Vec<InhibitorDto>,
+    pacman_locked: bool,
 }
 
 pub struct App {
@@ -133,6 +152,11 @@ pub struct App {
     pub volume_muted: bool,
     pub wifi: RadioState,
     pub bluetooth: RadioState,
+    pub power_choice: PowerAction,
+    power_confirm: Option<PowerConfirmation>,
+    pub power_error: Option<String>,
+    /// False when running with a fake sysfs root without `--session-bus`.
+    pub power_allowed: bool,
     last_brightness_adjust: Option<Instant>,
     last_volume_adjust: Option<Instant>,
     pub notice: Option<String>,
@@ -178,6 +202,10 @@ impl App {
             volume_muted: false,
             wifi: RadioState::default(),
             bluetooth: RadioState::default(),
+            power_choice: PowerAction::Suspend,
+            power_confirm: None,
+            power_error: None,
+            power_allowed: true,
             last_brightness_adjust: None,
             last_volume_adjust: None,
             notice: None,
@@ -204,6 +232,7 @@ impl App {
             Row::AddPreset,
             Row::DeletePreset,
             Row::Screen,
+            Row::Power,
         ]);
         rows
     }
@@ -220,7 +249,7 @@ impl App {
             Row::Preset => 44.0 + 56.0 * preset_lines,
             Row::Tdp => 170.0,
             Row::Spl | Row::Sppt | Row::Fppt => 100.0,
-            Row::Profile | Row::Charge | Row::Screen => 100.0,
+            Row::Profile | Row::Charge | Row::Screen | Row::Power => 100.0,
             Row::SavePreset => 100.0,
             // Add and delete share one line.
             Row::AddPreset => 0.0,
@@ -302,6 +331,7 @@ impl App {
         self.daemon_online = true;
         self.daemon_error = None;
         self.notice = None;
+        self.power_error = None;
 
         for (index, dto) in state.limits.iter().take(3).enumerate() {
             self.limits[index] = PowerLimit {
@@ -392,6 +422,108 @@ impl App {
         // through instead of keeping the optimistic drag value.
         self.last_brightness_adjust = None;
         self.last_volume_adjust = None;
+    }
+
+    pub fn apply_power_inhibitors(
+        &mut self,
+        inhibitors: Vec<InhibitorDto>,
+        pacman_locked: bool,
+    ) {
+        if let Some(confirm) = &mut self.power_confirm {
+            confirm.inhibitors = inhibitors;
+            confirm.pacman_locked = pacman_locked;
+        }
+    }
+
+    pub fn power_confirmation(&self, now: Instant) -> Option<PowerAction> {
+        self.power_confirm
+            .as_ref()
+            .filter(|confirm| now < confirm.started + POWER_CONFIRM_TIMEOUT)
+            .map(|confirm| confirm.action)
+    }
+
+    pub fn power_inhibitor_lines(&self, now: Instant) -> Vec<String> {
+        let Some(confirm) = &self.power_confirm else {
+            return Vec::new();
+        };
+        if now >= confirm.started + POWER_CONFIRM_TIMEOUT {
+            return Vec::new();
+        }
+        inhibitor_lines(&confirm.inhibitors, confirm.action)
+    }
+
+    pub fn power_updating(&self, now: Instant) -> bool {
+        self.power_confirm
+            .as_ref()
+            .filter(|confirm| now < confirm.started + POWER_CONFIRM_TIMEOUT)
+            .is_some_and(|confirm| {
+                confirm.pacman_locked || confirm.inhibitors.iter().any(is_update_inhibitor)
+            })
+    }
+
+    pub fn set_power_error(&mut self, error: String) {
+        self.power_error = Some(error);
+        self.power_confirm = None;
+    }
+
+    fn expire_power_confirm(&mut self, now: Instant) {
+        if self
+            .power_confirm
+            .as_ref()
+            .is_some_and(|confirm| now >= confirm.started + POWER_CONFIRM_TIMEOUT)
+        {
+            self.power_confirm = None;
+        }
+    }
+
+    fn cycle_power_choice(&mut self, delta: i32) {
+        let len = PowerAction::ALL.len() as i32;
+        let current = PowerAction::ALL
+            .iter()
+            .position(|action| *action == self.power_choice)
+            .unwrap_or(0) as i32;
+        let next = (current + delta).rem_euclid(len) as usize;
+        self.power_choice = PowerAction::ALL[next];
+        self.power_confirm = None;
+    }
+
+    fn press_power(&mut self, action: PowerAction, now: Instant) -> Vec<IoCommand> {
+        if action != self.power_choice {
+            self.power_choice = action;
+            self.power_confirm = None;
+            return Vec::new();
+        }
+        if !self.power_allowed {
+            self.warn("Không gửi lệnh nguồn khi dùng sysfs thử");
+            return Vec::new();
+        }
+        if !self.daemon_online {
+            self.warn("Daemon chưa chạy");
+            return Vec::new();
+        }
+        if let Some(confirm) = self.power_confirm.take()
+            && confirm.action == action
+            && now < confirm.started + POWER_CONFIRM_TIMEOUT
+        {
+            if now < confirm.started + POWER_FIRST_PRESS_IGNORE {
+                self.power_confirm = Some(confirm);
+                return Vec::new();
+            }
+            return self.execute_power(action);
+        }
+        self.power_confirm = Some(PowerConfirmation {
+            action,
+            started: now,
+            inhibitors: Vec::new(),
+            pacman_locked: false,
+        });
+        vec![IoCommand::ListInhibitors]
+    }
+
+    fn execute_power(&mut self, action: PowerAction) -> Vec<IoCommand> {
+        let mut commands = self.flush_pending();
+        commands.push(IoCommand::Power(action));
+        commands
     }
 
     fn set_brightness(&mut self, percent: u8, now: Instant) -> Vec<IoCommand> {
@@ -507,8 +639,13 @@ impl App {
     }
 
     pub fn handle_ui(&mut self, action: UiAction, now: Instant) -> Vec<IoCommand> {
+        self.expire_power_confirm(now);
+        self.power_error = None;
         if action != UiAction::DeletePreset {
             self.confirm_delete = None;
+        }
+        if !matches!(action, UiAction::PowerPress(_)) {
+            self.power_confirm = None;
         }
         match action {
             UiAction::ApplyPreset(index) => {
@@ -568,6 +705,7 @@ impl App {
             UiAction::ToggleMute => self.toggle_mute(now),
             UiAction::SetWifi(enabled) => self.set_wifi(enabled),
             UiAction::SetBluetooth(enabled) => self.set_bluetooth(enabled),
+            UiAction::PowerPress(action) => self.press_power(action, now),
             UiAction::Refresh => vec![IoCommand::RefreshState],
         }
     }
@@ -659,6 +797,7 @@ impl App {
     /// Called on every UI timer tick; emits the pending TDP write once it has
     /// been stable for [`DEBOUNCE`].
     pub fn tick(&mut self, now: Instant) -> Vec<IoCommand> {
+        self.expire_power_confirm(now);
         if self.pending.as_ref().is_none_or(|p| now < p.deadline) {
             return Vec::new();
         }
@@ -808,8 +947,19 @@ impl App {
     }
 
     pub fn handle_nav(&mut self, action: NavAction, repeat: bool, now: Instant) -> Vec<IoCommand> {
+        self.expire_power_confirm(now);
+        self.power_error = None;
+        if action == NavAction::Close && self.power_confirm.is_some() {
+            if !repeat {
+                self.power_confirm = None;
+            }
+            return Vec::new();
+        }
         if action != NavAction::Enter {
             self.confirm_delete = None;
+        }
+        if !matches!(action, NavAction::Enter | NavAction::Close) {
+            self.power_confirm = None;
         }
         match action {
             NavAction::Up => {
@@ -864,6 +1014,10 @@ impl App {
             }
             Row::SavePreset | Row::AddPreset | Row::DeletePreset => Vec::new(),
             Row::Screen => self.cycle_screen(delta),
+            Row::Power => {
+                self.cycle_power_choice(delta);
+                Vec::new()
+            }
         }
     }
 
@@ -896,8 +1050,49 @@ impl App {
             Row::AddPreset => self.add_preset(),
             Row::DeletePreset => self.delete_selected_preset(),
             Row::Screen => self.cycle_screen(1),
+            Row::Power => self.press_power(self.power_choice, now),
         }
     }
+}
+
+/// Blocking inhibitors that apply to `action`, without delay or login-manager
+/// internal `handle-*`/`idle` entries. Keeps at most [`POWER_INHIBITOR_LINES`].
+pub fn relevant_inhibitors(
+    inhibitors: &[InhibitorDto],
+    action: PowerAction,
+) -> Vec<&InhibitorDto> {
+    let target = action.inhibitor_what();
+    inhibitors
+        .iter()
+        .filter(|inhibitor| {
+            if inhibitor.mode.eq_ignore_ascii_case("delay") {
+                return false;
+            }
+            let who = inhibitor.who.to_ascii_lowercase();
+            if who == "idle" || who.starts_with("handle-") {
+                return false;
+            }
+            let mut applies = false;
+            for token in inhibitor.what.split(':').map(str::trim) {
+                let token = token.to_ascii_lowercase();
+                if token.is_empty() || token == "idle" || token.starts_with("handle-") {
+                    return false;
+                }
+                if token == target {
+                    applies = true;
+                }
+            }
+            applies
+        })
+        .take(POWER_INHIBITOR_LINES)
+        .collect()
+}
+
+pub fn inhibitor_lines(inhibitors: &[InhibitorDto], action: PowerAction) -> Vec<String> {
+    relevant_inhibitors(inhibitors, action)
+        .into_iter()
+        .map(|inhibitor| format!("{}: {}", inhibitor.who, inhibitor.why))
+        .collect()
 }
 
 fn clamp_delta(current: u32, delta: i32, lo: u32, hi: u32) -> u32 {
@@ -1323,6 +1518,7 @@ mod tests {
                 Row::AddPreset,
                 Row::DeletePreset,
                 Row::Screen,
+                Row::Power,
             ]
         );
         // Navigate to Profile row: Brightness(0) Volume(1) Wifi(2) Bluetooth(3)
@@ -1359,7 +1555,11 @@ mod tests {
         let mut app = online();
         app.connectors = vec!["DP-2".into(), "eDP-1".into()];
         let now = Instant::now();
-        app.selected_row = app.row_list().len() - 1;
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::Screen)
+            .unwrap();
         assert_eq!(app.current_row(), Row::Screen);
         let cmds = app.handle_nav(NavAction::Left, false, now);
         let external = ScreenPref::Named("DP-2".into());
@@ -1741,5 +1941,215 @@ mod tests {
             assert!(app.handle_nav(action, false, now).is_empty());
         }
         assert!(app.notice.is_none());
+    }
+
+    fn inhibitor(what: &str, who: &str, why: &str, mode: &str) -> InhibitorDto {
+        InhibitorDto {
+            what: what.into(),
+            who: who.into(),
+            why: why.into(),
+            mode: mode.into(),
+            uid: 0,
+            pid: 1,
+        }
+    }
+
+    fn select_power_row(app: &mut App) {
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::Power)
+            .unwrap();
+    }
+
+    #[test]
+    fn power_inhibitor_filter_skips_delay_handles_idle_and_wrong_action() {
+        let inhibitors = vec![
+            inhibitor("sleep", "ModemManager", "modem đang bận", "block"),
+            inhibitor("sleep", "plasmashell", "chờ chút", "delay"),
+            inhibitor("sleep:handle-lid-switch", "systemd-logind", "nắp", "block"),
+            inhibitor("idle", "idle", "không dùng", "block"),
+            inhibitor("shutdown", "PackageKit", "cập nhật", "block"),
+            inhibitor("sleep", "Game", "đang lưu", "block"),
+            inhibitor("sleep", "Video", "đang phát", "block"),
+            inhibitor("sleep", "Fourth", "bị cắt", "block"),
+        ];
+        let sleep = relevant_inhibitors(&inhibitors, PowerAction::Suspend);
+        assert_eq!(sleep.len(), POWER_INHIBITOR_LINES);
+        let lines = inhibitor_lines(&inhibitors, PowerAction::Suspend);
+        assert_eq!(
+            lines,
+            vec![
+                "ModemManager: modem đang bận",
+                "Game: đang lưu",
+                "Video: đang phát"
+            ]
+        );
+        let shutdown = inhibitor_lines(&inhibitors, PowerAction::Reboot);
+        assert_eq!(shutdown, vec!["PackageKit: cập nhật"]);
+        assert_eq!(
+            inhibitor_lines(&inhibitors, PowerAction::PowerOff),
+            shutdown
+        );
+    }
+
+    #[test]
+    fn power_needs_two_presses_with_grace_and_timeout() {
+        let mut app = online();
+        select_power_row(&mut app);
+        let t0 = Instant::now();
+        assert_eq!(app.power_choice, PowerAction::Suspend);
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, t0),
+            vec![IoCommand::ListInhibitors]
+        );
+        assert_eq!(app.power_confirmation(t0), Some(PowerAction::Suspend));
+
+        // A second press inside the first 400 ms is ignored.
+        assert!(
+            app.handle_nav(
+                NavAction::Enter,
+                false,
+                t0 + POWER_FIRST_PRESS_IGNORE - Duration::from_millis(1)
+            )
+            .is_empty()
+        );
+        assert!(
+            app.power_confirmation(t0 + POWER_FIRST_PRESS_IGNORE)
+                .is_some()
+        );
+
+        let cmds = app.handle_nav(
+            NavAction::Enter,
+            false,
+            t0 + POWER_FIRST_PRESS_IGNORE,
+        );
+        assert_eq!(cmds, vec![IoCommand::Power(PowerAction::Suspend)]);
+        assert_eq!(app.power_confirmation(t0), None);
+
+        // After 5 s the old confirmation has expired: pressing starts over.
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, t1),
+            vec![IoCommand::ListInhibitors]
+        );
+        let expired = t1 + POWER_CONFIRM_TIMEOUT;
+        assert_eq!(app.power_confirmation(expired), None);
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, expired),
+            vec![IoCommand::ListInhibitors]
+        );
+        assert_eq!(app.power_confirmation(expired), Some(PowerAction::Suspend));
+        app.tick(expired + POWER_CONFIRM_TIMEOUT);
+        assert_eq!(app.power_confirmation(expired), None);
+    }
+
+    #[test]
+    fn power_confirmation_cancels_on_choice_move_row_b_and_other_action() {
+        let mut app = online();
+        let t0 = Instant::now();
+        select_power_row(&mut app);
+        app.handle_nav(NavAction::Enter, false, t0);
+        assert!(app.power_confirmation(t0).is_some());
+
+        // Changing the button with left/right cancels; the new choice needs two taps.
+        assert!(app.handle_nav(NavAction::Right, false, t0).is_empty());
+        assert_eq!(app.power_choice, PowerAction::Reboot);
+        assert_eq!(app.power_confirmation(t0), None);
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, t0),
+            vec![IoCommand::ListInhibitors]
+        );
+
+        // Leaving the row cancels.
+        assert!(app.handle_nav(NavAction::Up, false, t0).is_empty());
+        assert_eq!(app.power_confirmation(t0), None);
+
+        // B/Esc while confirming cancels only, it does not close the panel.
+        select_power_row(&mut app);
+        app.handle_nav(NavAction::Enter, false, t0);
+        assert!(app.power_confirmation(t0).is_some());
+        assert!(app.handle_nav(NavAction::Close, false, t0).is_empty());
+        assert_eq!(app.power_confirmation(t0), None);
+        assert!(!app.closing);
+        assert!(!app.handle_nav(NavAction::Close, false, t0).is_empty());
+        assert!(app.closing);
+
+        // Another action also cancels.
+        let mut app = online();
+        select_power_row(&mut app);
+        app.handle_nav(NavAction::Enter, false, t0);
+        app.handle_ui(UiAction::ToggleExpand, t0);
+        assert_eq!(app.power_confirmation(t0), None);
+        // Tapping a different button selects it and cancels too.
+        app.handle_nav(NavAction::Enter, false, t0);
+        app.handle_ui(UiAction::PowerPress(PowerAction::PowerOff), t0);
+        assert_eq!(app.power_choice, PowerAction::PowerOff);
+        assert_eq!(app.power_confirmation(t0), None);
+    }
+
+    #[test]
+    fn power_flushes_pending_tdp_before_calling_daemon() {
+        let mut app = online();
+        let t0 = Instant::now();
+        app.handle_ui(UiAction::SetFlat(20), t0);
+        select_power_row(&mut app);
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, t0 + Duration::from_millis(10)),
+            vec![IoCommand::ListInhibitors]
+        );
+        let cmds = app.handle_nav(
+            NavAction::Enter,
+            false,
+            t0 + Duration::from_millis(410),
+        );
+        assert_eq!(
+            cmds,
+            vec![
+                IoCommand::SetTdp(20),
+                IoCommand::Power(PowerAction::Suspend)
+            ]
+        );
+        assert!(!app.pending_debounce());
+    }
+
+    #[test]
+    fn power_update_warning_and_daemon_error_keep_panel_open() {
+        let mut app = online();
+        let t0 = Instant::now();
+        select_power_row(&mut app);
+        app.handle_nav(NavAction::Enter, false, t0);
+        app.apply_power_inhibitors(
+            vec![inhibitor("sleep", "fwupd", "đang cập nhật", "block")],
+            false,
+        );
+        assert!(app.power_updating(t0));
+        assert_eq!(
+            app.power_inhibitor_lines(t0),
+            vec!["fwupd: đang cập nhật"]
+        );
+        app.apply_power_inhibitors(Vec::new(), true);
+        assert!(app.power_updating(t0));
+
+        app.set_power_error("Không thể khởi động lại hoặc tắt máy khi đang cập nhật".into());
+        assert!(!app.closing);
+        assert_eq!(app.power_confirmation(t0), None);
+        assert!(
+            app.power_error
+                .as_deref()
+                .is_some_and(|error| error.contains("cập nhật"))
+        );
+    }
+
+    #[test]
+    fn power_is_not_sent_when_test_sysfs_disables_it() {
+        let mut app = online();
+        app.power_allowed = false;
+        select_power_row(&mut app);
+        let cmds = app.handle_nav(NavAction::Enter, false, Instant::now());
+        assert!(cmds.is_empty());
+        assert!(app.power_confirmation(Instant::now()).is_none());
+        assert!(app.notice.is_some());
+        assert!(app.handle_ui(UiAction::PowerPress(PowerAction::Suspend), Instant::now()).is_empty());
     }
 }

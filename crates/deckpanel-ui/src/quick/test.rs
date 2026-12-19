@@ -196,6 +196,24 @@ fn fake_backend_handles_missing_controls_and_records_writes() {
 }
 
 #[test]
+fn flush_writes_pending_slider_values_immediately() {
+    let fake = FakeBackend::new();
+    let probe = fake.clone();
+    let (events_tx, events_rx) = mpsc::channel();
+    let handle = spawn_with_backend(Box::new(fake), move |event| {
+        let _ = events_tx.send(event);
+    });
+    let _ = events_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    handle.send(QuickCommand::SetVolume(60));
+    handle.send(QuickCommand::SetVolume(75));
+    handle.send(QuickCommand::SetBrightness(80));
+    handle.flush();
+    assert_eq!(probe.writes().last().map(String::as_str), Some("volume:75"));
+    assert!(probe.writes().contains(&"brightness:80".to_owned()));
+    handle.shutdown();
+}
+
+#[test]
 fn worker_writes_latest_value_on_shutdown_and_acks() {
     let fake = FakeBackend::new();
     let probe = fake.clone();

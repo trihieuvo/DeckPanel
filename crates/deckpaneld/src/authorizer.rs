@@ -30,9 +30,22 @@ impl PolkitAuthorizer {
 
 impl Authorizer for PolkitAuthorizer {
     fn authorize<'a>(&'a self, sender: &'a str) -> BoxFuture<'a, bool> {
+        self.authorize_action(sender, POLKIT_ACTION)
+    }
+
+    fn authorize_action<'a>(
+        &'a self,
+        sender: &'a str,
+        action: &'a str,
+    ) -> BoxFuture<'a, bool> {
         let conn = self.conn.clone();
         let sender = sender.to_owned();
-        Box::pin(async move { check_authorization(&conn, &sender).await.unwrap_or(false) })
+        let action = action.to_owned();
+        Box::pin(async move {
+            check_authorization(&conn, &sender, &action)
+                .await
+                .unwrap_or(false)
+        })
     }
 }
 
@@ -52,7 +65,11 @@ trait Authority {
     ) -> zbus::Result<(bool, bool, HashMap<String, String>)>;
 }
 
-async fn check_authorization(conn: &Connection, sender: &str) -> zbus::Result<bool> {
+async fn check_authorization(
+    conn: &Connection,
+    sender: &str,
+    action: &str,
+) -> zbus::Result<bool> {
     let sender_value = OwnedVariant::try_from(Variant::from(sender.to_owned()))?;
     let subject = (
         "system-bus-name".to_owned(),
@@ -66,7 +83,7 @@ async fn check_authorization(conn: &Connection, sender: &str) -> zbus::Result<bo
         .build()
         .await?;
     let (authorized, _challenge, _details) = proxy
-        .check_authorization(&subject, POLKIT_ACTION, &details, 0, "")
+        .check_authorization(&subject, action, &details, 0, "")
         .await?;
     Ok(authorized)
 }
