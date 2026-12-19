@@ -113,7 +113,7 @@ Build và cài:
 ```bash
 cd packaging/arch
 makepkg -f
-sudo pacman -U deckpanel-0.1.0-5-x86_64.pkg.tar.zst
+sudo pacman -U deckpanel-0.1.0-6-x86_64.pkg.tar.zst
 ```
 
 Nếu vừa cài bằng `install.sh`, gỡ bản đó trước để tránh hai bản cùng chạy:
