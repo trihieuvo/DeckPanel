@@ -38,6 +38,54 @@ impl VrrPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rotation {
+    Normal,
+    Left,
+    Inverted,
+    Right,
+}
+
+impl Rotation {
+    pub const ALL: [Self; 4] = [Self::Normal, Self::Left, Self::Inverted, Self::Right];
+
+    /// Value accepted by `kscreen-doctor output.<name>.rotation.<value>`.
+    pub fn as_kde(self) -> &'static str {
+        match self {
+            Self::Normal => "none",
+            Self::Left => "left",
+            Self::Inverted => "inverted",
+            Self::Right => "right",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Ngang",
+            Self::Left => "Trái",
+            Self::Inverted => "Ngược",
+            Self::Right => "Phải",
+        }
+    }
+
+    /// Parses the `Rotation: <bitmask>` line from `kscreen-doctor -o`.
+    pub fn from_kde_bits(bits: u32) -> Option<Self> {
+        match bits {
+            1 => Some(Self::Normal),
+            2 => Some(Self::Left),
+            4 => Some(Self::Inverted),
+            8 => Some(Self::Right),
+            _ => None,
+        }
+    }
+
+    pub fn cycle(self, delta: i32) -> Self {
+        let index = Self::ALL.iter().position(|value| *value == self).unwrap_or(0) as i32;
+        let len = Self::ALL.len() as i32;
+        Self::ALL[((index + delta).rem_euclid(len)) as usize]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DisplayState {
     /// False when `kscreen-doctor` is missing/failed or no output was found.
@@ -50,6 +98,11 @@ pub struct DisplayState {
     pub vrr_supported: bool,
     /// Current VRR policy; `None` when unsupported or unknown.
     pub vrr: Option<VrrPolicy>,
+    /// Current rotation of the built-in panel; `None` for external outputs or
+    /// when unknown. Rotation is only offered for the built-in panel.
+    pub rotation: Option<Rotation>,
+    /// True while the user still has to confirm the latest rotation.
+    pub rotation_pending: bool,
 }
 
 impl DisplayState {
@@ -78,6 +131,7 @@ pub trait DisplayBackend: Send {
     fn state(&mut self) -> DisplayState;
     fn set_refresh_rate(&mut self, hz: u32) -> Result<(), String>;
     fn set_vrr(&mut self, policy: VrrPolicy) -> Result<(), String>;
+    fn set_rotation(&mut self, rotation: Rotation) -> Result<(), String>;
 }
 
 #[derive(Debug, Clone, Default)]
@@ -96,6 +150,7 @@ struct Output {
     connected: bool,
     modes: Vec<Mode>,
     vrr: Option<VrrPolicy>,
+    rotation: Option<Rotation>,
 }
 
 impl Output {
@@ -195,6 +250,8 @@ fn parse_outputs(output: &str) -> Vec<Output> {
                 "always" => Some(VrrPolicy::Always),
                 _ => None,
             };
+        } else if let Some(rest) = line.strip_prefix("Rotation:") {
+            current.rotation = rest.trim().parse::<u32>().ok().and_then(Rotation::from_kde_bits);
         }
     }
     outputs
@@ -258,7 +315,19 @@ fn state_for_output(selected: &Output) -> DisplayState {
         can_120: mode_for_hz(selected, 120).is_some(),
         vrr_supported: selected.vrr.is_some(),
         vrr: selected.vrr,
+        rotation: if is_builtin(&selected.name) {
+            selected.rotation
+        } else {
+            None
+        },
+        rotation_pending: false,
     }
+}
+
+fn builtin_output(outputs: &[Output]) -> Option<&Output> {
+    outputs
+        .iter()
+        .find(|output| is_builtin(&output.name) && output.enabled && output.current_mode().is_some())
 }
 
 #[cfg(test)]
@@ -313,6 +382,19 @@ impl KScreenBackend {
     }
 }
 
+impl KScreenBackend {
+    fn run_rotation(&self, rotation: Rotation) -> Result<(), String> {
+        let outputs = self.read_outputs()?;
+        let output =
+            builtin_output(&outputs).ok_or_else(|| "không tìm thấy màn hình máy".to_owned())?;
+        self.run_kscreen(format!(
+            "output.{}.rotation.{}",
+            output.name,
+            rotation.as_kde()
+        ))
+    }
+}
+
 impl DisplayBackend for KScreenBackend {
     fn state(&mut self) -> DisplayState {
         match self.read_outputs() {
@@ -350,6 +432,10 @@ impl DisplayBackend for KScreenBackend {
             policy.as_kde()
         ))
     }
+
+    fn set_rotation(&mut self, rotation: Rotation) -> Result<(), String> {
+        self.run_rotation(rotation)
+    }
 }
 
 #[derive(Clone)]
@@ -358,6 +444,7 @@ pub struct FakeDisplayBackend {
     writes: Arc<Mutex<Vec<String>>>,
     fail_refresh: Arc<Mutex<Option<String>>>,
     fail_vrr: Arc<Mutex<Option<String>>>,
+    fail_rotation: Arc<Mutex<Option<String>>>,
 }
 
 impl Default for FakeDisplayBackend {
@@ -378,10 +465,13 @@ impl FakeDisplayBackend {
                 can_120: true,
                 vrr_supported: true,
                 vrr: Some(VrrPolicy::Automatic),
+                rotation: Some(Rotation::Normal),
+                rotation_pending: false,
             })),
             writes: Arc::new(Mutex::new(Vec::new())),
             fail_refresh: Arc::new(Mutex::new(None)),
             fail_vrr: Arc::new(Mutex::new(None)),
+            fail_rotation: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -407,6 +497,11 @@ impl FakeDisplayBackend {
     #[cfg(test)]
     pub fn fail_vrr(&self, error: &str) {
         *self.fail_vrr.lock().expect("display fail poisoned") = Some(error.to_owned());
+    }
+
+    #[cfg(test)]
+    pub fn fail_rotation(&self, error: &str) {
+        *self.fail_rotation.lock().expect("display fail poisoned") = Some(error.to_owned());
     }
 
     fn record(&self, write: String) {
@@ -449,6 +544,25 @@ impl DisplayBackend for FakeDisplayBackend {
         self.record(format!("vrr:{}", policy.as_kde()));
         Ok(())
     }
+
+    fn set_rotation(&mut self, rotation: Rotation) -> Result<(), String> {
+        if let Some(error) = self
+            .fail_rotation
+            .lock()
+            .expect("display fail poisoned")
+            .clone()
+        {
+            return Err(error);
+        }
+        let mut state = self.state.lock().expect("display state poisoned");
+        if !state.available || state.rotation.is_none() {
+            return Err("màn hình không hỗ trợ xoay".into());
+        }
+        state.rotation = Some(rotation);
+        drop(state);
+        self.record(format!("rotation:{}", rotation.as_kde()));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -463,6 +577,7 @@ mod tests {
 \t\x1b[01;34mModes: \x1b[0;0m 1:\x1b[01;32m2160x1440@60.00*\x1b[0;0m!  10:1680x1050@59.95  11:1600x900@60.00  2:1920x1080@60.00
 \t\x1b[01;33mCustom modes:\x1b[0;0m None
 \t\x1b[01;33mVrr: \x1b[0;0mincapable
+\t\x1b[01;33mRotation: \x1b[0;0m1
 \x1b[01;32mOutput: \x1b[0;0m2 eDP-1 11fe0479-c04f-457c-8c39-ffe30db47baf
 \t\x1b[01;32menabled\x1b[0;0m
 \t\x1b[01;32mconnected\x1b[0;0m
@@ -471,6 +586,7 @@ mod tests {
 \t\x1b[01;34mModes: \x1b[0;0m 27:1920x1080@120.00!  28:1920x1080@60.00  35:1600x900@59.95  36:\x1b[01;32m1600x900@119.95*\x1b[0;0m  37:1368x768@59.88  38:1368x768@119.83  40:1280x720@119.86
 \t\x1b[01;33mCustom modes:\x1b[0;0m None
 \t\x1b[01;33mVrr: \x1b[0;0mAutomatic
+\t\x1b[01;33mRotation: \x1b[0;0m1
 ";
 
     #[test]
@@ -484,6 +600,7 @@ mod tests {
         assert!(state.can_120);
         assert!(state.vrr_supported);
         assert_eq!(state.vrr, Some(VrrPolicy::Automatic));
+        assert_eq!(state.rotation, Some(Rotation::Normal));
         assert!(state.is_current_hz(120));
         assert!(!state.is_current_hz(60));
     }
@@ -497,6 +614,7 @@ mod tests {
         assert!(!state.can_120);
         assert!(!state.vrr_supported);
         assert_eq!(state.vrr, None);
+        assert_eq!(state.rotation, None);
     }
 
     #[test]
@@ -534,6 +652,8 @@ mod tests {
             can_120: false,
             vrr_supported: false,
             vrr: None,
+            rotation: None,
+            rotation_pending: false,
         });
         assert!(fake.set_refresh_rate(120).is_err());
         assert!(fake.set_vrr(VrrPolicy::Automatic).is_err());
@@ -583,5 +703,46 @@ Output: 2 eDP-1 panel
         assert!(!state.available);
         assert!(!state.can_60);
         assert!(!state.can_120);
+    }
+
+    #[test]
+    fn parses_rotation_and_only_allows_builtin_panel_rotation() {
+        let state = parse_display_state(SAMPLE, None);
+        assert_eq!(state.rotation, Some(Rotation::Normal));
+        let outputs = parse_outputs(SAMPLE);
+        let edp = choose_output(&outputs, None).unwrap();
+        assert_eq!(edp.rotation, Some(Rotation::Normal));
+        assert_eq!(Rotation::from_kde_bits(1), Some(Rotation::Normal));
+        assert_eq!(Rotation::from_kde_bits(2), Some(Rotation::Left));
+        assert_eq!(Rotation::from_kde_bits(4), Some(Rotation::Inverted));
+        assert_eq!(Rotation::from_kde_bits(8), Some(Rotation::Right));
+        assert_eq!(Rotation::from_kde_bits(16), None);
+        assert_eq!(Rotation::Normal.cycle(1), Rotation::Left);
+        assert_eq!(Rotation::Normal.cycle(-1), Rotation::Right);
+        assert_eq!(
+            Rotation::Left.as_kde(),
+            "left"
+        );
+        // External output never exposes rotation controls.
+        let external = parse_display_state(SAMPLE, Some("DP-2"));
+        assert_eq!(external.rotation, None);
+    }
+
+    #[test]
+    fn fake_display_backend_rotates_and_reports_errors() {
+        let mut fake = FakeDisplayBackend::new();
+        fake.set_rotation(Rotation::Left).unwrap();
+        assert_eq!(fake.snapshot().rotation, Some(Rotation::Left));
+        assert_eq!(fake.writes(), vec!["rotation:left"]);
+        fake.fail_rotation("xoay bận");
+        assert_eq!(fake.set_rotation(Rotation::Normal).unwrap_err(), "xoay bận");
+        let mut fake = FakeDisplayBackend::new();
+        fake.set_state(DisplayState {
+            available: true,
+            output: "DP-2".into(),
+            rotation: None,
+            ..DisplayState::default()
+        });
+        assert!(fake.set_rotation(Rotation::Left).is_err());
     }
 }

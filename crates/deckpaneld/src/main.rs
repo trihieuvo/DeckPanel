@@ -1,5 +1,6 @@
 mod authorizer;
 mod daemon;
+mod input_mode;
 mod intercept;
 mod power;
 mod profile;
@@ -14,11 +15,12 @@ use daemon::DaemonInterface;
 use deckpanel_core::Sysfs;
 use deckpanel_ipc::{BUS_NAME, OBJECT_PATH};
 use futures_util::future::select_all;
+use input_mode::InputPlumberModeBackend;
 use intercept::InputPlumberIntercept;
 use power::{FakePowerBackend, LogindPowerBackend};
 use profile::SystemProfileBackend;
 use service::Service;
-use traits::{Authorizer, InterceptBackend, PowerBackend, ProfileBackend};
+use traits::{Authorizer, InputModeBackend, InterceptBackend, PowerBackend, ProfileBackend};
 use zbus::Connection;
 
 use power::DEFAULT_SYSFS_ROOT;
@@ -127,6 +129,8 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let profile: Box<dyn ProfileBackend> =
         Box::new(SystemProfileBackend::new(conn.clone(), sysfs.clone()));
     let intercept: Box<dyn InterceptBackend> = Box::new(InputPlumberIntercept::new(conn.clone()));
+    let input_mode: Box<dyn InputModeBackend> =
+        Box::new(InputPlumberModeBackend::new(conn.clone()));
     let power: Box<dyn PowerBackend> = if use_fake_power {
         Box::new(FakePowerBackend::new())
     } else {
@@ -139,6 +143,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         authorizer,
         profile,
         intercept,
+        input_mode,
         power,
     )?);
 
@@ -158,7 +163,11 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     if existing.is_some() {
         return Err(format!("object already registered at {OBJECT_PATH}").into());
     }
-    // Best effort: InputPlumber may be absent.
+    // Best effort: InputPlumber may be absent. Clear a leftover mouse mode
+    // from a previous daemon run and put the gamepad profile back.
+    if let Err(err) = service.reset_input_mode_on_startup().await {
+        eprintln!("deckpaneld: resetting InputPlumber mode on startup failed: {err}");
+    }
     let _ = service.reset_intercept().await;
     conn.request_name(BUS_NAME).await?;
 

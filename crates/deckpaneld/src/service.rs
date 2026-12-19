@@ -10,18 +10,23 @@ use std::{
 };
 
 use deckpanel_core::{
-    AcPolicyConfig, CHARGE_LIMIT_RANGE, Config, FanConfig, FanMode, Preset, Profile, Sysfs, Watts,
-    enforce_fan_safety,
+    AcPolicyConfig, CHARGE_LIMIT_RANGE, Config, FanConfig, FanMode, FirmwareOption, Preset, Profile,
+    RGB_DEFAULT_BRIGHTNESS, RgbConfig, Sysfs, Watts, enforce_fan_safety,
 };
 use deckpanel_ipc::{
-    AcPolicyDto, FanStateDto, InhibitorDto, LimitDto, POLKIT_POWER_ACTION, PowerAction, PresetDto,
-    State, TuningStateDto, is_update_inhibitor,
+    AcPolicyDto, FanStateDto, FirmwareStateDto, InhibitorDto, InputModeDto, LimitDto,
+    POLKIT_POWER_ACTION, PowerAction, PresetDto, RgbStateDto, State, TuningStateDto,
+    is_update_inhibitor,
 };
 use futures_util::lock::Mutex;
 
 use crate::{
+    input_mode::{
+        CUSTOM_PROFILE_FILENAME, DEFAULT_PROFILE, DEFAULT_TARGETS, MOUSE_TARGETS,
+        ensure_custom_profile, target_ids_from_paths,
+    },
     signals::sleep,
-    traits::{Authorizer, InterceptBackend, PowerBackend, ProfileBackend},
+    traits::{Authorizer, InputModeBackend, InterceptBackend, PowerBackend, ProfileBackend},
 };
 
 /// How long to wait after changing the platform profile before writing power limits again.
@@ -75,10 +80,20 @@ struct Owners {
     hotkey: HashSet<String>,
 }
 
+#[derive(Debug, Clone)]
+struct SavedInputMode {
+    /// Target device ids (`gamepad`, ...) of the previous state.
+    target_ids: Vec<String>,
+    /// Exact profile path before entering mouse mode.
+    profile_path: String,
+}
+
 struct Inner {
     config: Config,
     /// Last power source handled by the AC policy.
     last_on_ac: Option<bool>,
+    /// Saved previous InputPlumber state while mouse mode is active.
+    input_mode: Option<SavedInputMode>,
 }
 
 pub struct Service {
@@ -87,7 +102,9 @@ pub struct Service {
     authorizer: Box<dyn Authorizer>,
     profile: Box<dyn ProfileBackend>,
     intercept: Box<dyn InterceptBackend>,
+    input_mode: Box<dyn InputModeBackend>,
     power: Box<dyn PowerBackend>,
+    custom_profile_path: PathBuf,
     update_lock: PathBuf,
     profile_settle: Duration,
     /// Serializes every hardware-writing path (always acquired before `inner`).
@@ -109,16 +126,24 @@ impl Service {
         authorizer: Box<dyn Authorizer>,
         profile: Box<dyn ProfileBackend>,
         intercept: Box<dyn InterceptBackend>,
+        input_mode: Box<dyn InputModeBackend>,
         power: Box<dyn PowerBackend>,
     ) -> io::Result<Self> {
         let config = Config::load(&config_path)?;
+        let custom_profile_path = config_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(CUSTOM_PROFILE_FILENAME);
         Ok(Self {
             sysfs,
             config_path,
             authorizer,
             profile,
             intercept,
+            input_mode,
             power,
+            custom_profile_path,
             update_lock: PathBuf::from("/var/lib/pacman/db.lck"),
             profile_settle: PROFILE_SETTLE,
             hardware: Mutex::new(()),
@@ -126,6 +151,7 @@ impl Service {
             inner: Mutex::new(Inner {
                 config,
                 last_on_ac: None,
+                input_mode: None,
             }),
             last_self_profile: StdMutex::new(None),
             profile_signal_window: PROFILE_SIGNAL_WINDOW,
@@ -482,6 +508,133 @@ impl Service {
         Ok(applied)
     }
 
+    pub async fn get_rgb_state(&self) -> Result<RgbStateDto, ServiceError> {
+        let _hardware = self.hardware.lock().await;
+        let inner = self.inner.lock().await;
+        let configured = inner.config.rgb.clone().map(|rgb| rgb.sanitize());
+        if !self.sysfs.rgb_supported() {
+            return Ok(RgbStateDto {
+                available: false,
+                enabled: false,
+                brightness: configured
+                    .as_ref()
+                    .map_or(RGB_DEFAULT_BRIGHTNESS, |rgb| rgb.brightness),
+                color: configured.as_ref().map_or(0xFF_FF_FF, |rgb| rgb.color),
+            });
+        }
+        match self.sysfs.rgb_reading() {
+            Ok(reading) => {
+                let enabled = reading.enabled();
+                let brightness = if enabled {
+                    reading.percent().clamp(1, 100)
+                } else {
+                    configured
+                        .as_ref()
+                        .map(|rgb| rgb.brightness)
+                        .unwrap_or_else(|| {
+                            let percent = reading.percent();
+                            if percent > 0 {
+                                percent
+                            } else {
+                                RGB_DEFAULT_BRIGHTNESS
+                            }
+                        })
+                };
+                let color = if enabled {
+                    reading.color()
+                } else {
+                    configured
+                        .as_ref()
+                        .map_or_else(|| reading.color(), |rgb| rgb.color)
+                };
+                Ok(RgbStateDto {
+                    available: true,
+                    enabled,
+                    brightness,
+                    color,
+                })
+            }
+            Err(_) => Ok(RgbStateDto {
+                available: false,
+                enabled: false,
+                brightness: configured
+                    .as_ref()
+                    .map_or(RGB_DEFAULT_BRIGHTNESS, |rgb| rgb.brightness),
+                color: configured.as_ref().map_or(0xFF_FF_FF, |rgb| rgb.color),
+            }),
+        }
+    }
+
+    pub async fn set_rgb(
+        &self,
+        sender: &str,
+        enabled: bool,
+        color: u32,
+        brightness: u8,
+    ) -> Result<(), ServiceError> {
+        self.authorize(sender).await?;
+        if !(1..=100).contains(&brightness) {
+            return Err(ServiceError::InvalidInput(
+                "độ sáng RGB phải trong khoảng 1..=100".into(),
+            ));
+        }
+        let _hardware = self.hardware.lock().await;
+        if !self.sysfs.rgb_supported() {
+            return Err(ServiceError::InvalidInput("Không hỗ trợ đèn RGB".into()));
+        }
+        let mut inner = self.inner.lock().await;
+        let rgb = RgbConfig {
+            enabled,
+            color: color & 0x00FF_FFFF,
+            brightness,
+        }
+        .sanitize();
+        self.sysfs.set_rgb(&rgb).map_err(io_error)?;
+        let mut config = inner.config.clone();
+        config.rgb = Some(rgb);
+        config.save(&self.config_path).map_err(io_error)?;
+        inner.config = config;
+        Ok(())
+    }
+
+    pub async fn get_firmware_state(&self) -> Result<FirmwareStateDto, ServiceError> {
+        let read = |option: FirmwareOption| -> (bool, bool) {
+            let supported = self.sysfs.firmware_supported(option);
+            let enabled = supported && self.sysfs.firmware_value(option).unwrap_or(false);
+            (supported, enabled)
+        };
+        let (boot_sound_supported, boot_sound) = read(FirmwareOption::BootSound);
+        let (mcu_powersave_supported, mcu_powersave) = read(FirmwareOption::McuPowersave);
+        Ok(FirmwareStateDto {
+            boot_sound_supported,
+            boot_sound,
+            mcu_powersave_supported,
+            mcu_powersave,
+        })
+    }
+
+    /// Writes one firmware switch. Deliberately not saved in config.toml: the
+    /// firmware itself remembers the choice.
+    pub async fn set_firmware_option(
+        &self,
+        sender: &str,
+        option: &str,
+        enabled: bool,
+    ) -> Result<(), ServiceError> {
+        self.authorize(sender).await?;
+        let option: FirmwareOption = option.parse().map_err(io_error)?;
+        let _hardware = self.hardware.lock().await;
+        if !self.sysfs.firmware_supported(option) {
+            return Err(ServiceError::InvalidInput(format!(
+                "Không hỗ trợ tuỳ chọn firmware {}",
+                option.as_str()
+            )));
+        }
+        self.sysfs
+            .set_firmware_value(option, enabled)
+            .map_err(io_error)
+    }
+
     /// Applies the AC or battery preset when the confirmed power source flips.
     pub async fn on_power_source_changed(&self, on_ac: bool) -> Result<(), ServiceError> {
         if self.is_resuming() {
@@ -657,6 +810,224 @@ impl Service {
         Ok(())
     }
 
+    pub async fn get_input_mode(&self) -> Result<InputModeDto, ServiceError> {
+        let _hardware = self.hardware.lock().await;
+        let live = self.input_mode.read_state().await;
+        let active = self.inner.lock().await.input_mode.is_some();
+        let available = live.is_ok();
+        Ok(InputModeDto {
+            available,
+            mode: if available && active {
+                "mouse".to_owned()
+            } else {
+                "gamepad".to_owned()
+            },
+        })
+    }
+
+    fn custom_profile_string(&self) -> String {
+        self.custom_profile_path.to_string_lossy().into_owned()
+    }
+
+    fn mouse_targets() -> Vec<String> {
+        MOUSE_TARGETS.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    /// Applies the custom mouse profile and mouse+keyboard targets. On any
+    /// failure the previous profile and targets are restored (best effort).
+    async fn enter_mouse_mode_locked(&self) -> Result<SavedInputMode, String> {
+        ensure_custom_profile(&self.custom_profile_path).map_err(|e| e.to_string())?;
+        let original = self
+            .input_mode
+            .read_state()
+            .await
+            .map_err(|e| format!("không đọc được InputPlumber: {e}"))?;
+        let saved = SavedInputMode {
+            target_ids: {
+                let ids = target_ids_from_paths(&original.target_paths);
+                if ids.is_empty() {
+                    DEFAULT_TARGETS.iter().map(|id| (*id).to_owned()).collect()
+                } else {
+                    ids
+                }
+            },
+            profile_path: if original.profile_path.trim().is_empty() {
+                DEFAULT_PROFILE.to_owned()
+            } else {
+                original.profile_path.clone()
+            },
+        };
+        let custom_path = self.custom_profile_string();
+        let mouse_targets = Self::mouse_targets();
+
+        let mut failure: Option<String> = None;
+        if let Err(err) = self.input_mode.load_profile_path(&custom_path).await {
+            failure = Some(format!("không nạp hồ sơ chuột + phím: {err}"));
+        } else if let Err(err) = self.input_mode.set_target_devices(&mouse_targets).await {
+            failure = Some(format!("không đặt target chuột + bàn phím: {err}"));
+        }
+        if let Some(error) = failure {
+            // Roll back anything that may have changed.
+            let mut rollback_errors = Vec::new();
+            if let Err(err) = self
+                .input_mode
+                .load_profile_path(&saved.profile_path)
+                .await
+            {
+                rollback_errors.push(format!("hồ sơ cũ: {err}"));
+            }
+            if let Err(err) = self
+                .input_mode
+                .set_target_devices(&saved.target_ids)
+                .await
+            {
+                rollback_errors.push(format!("target cũ: {err}"));
+            }
+            return Err(if rollback_errors.is_empty() {
+                error
+            } else {
+                format!(
+                    "{error}; rollback thất bại: {}",
+                    rollback_errors.join(", ")
+                )
+            });
+        }
+        Ok(saved)
+    }
+
+    /// Restores the remembered previous InputPlumber target/profile. If the
+    /// restore fails halfway, mouse mode is reapplied and the error returned.
+    async fn restore_saved_input_mode_locked(
+        &self,
+        inner: &mut Inner,
+    ) -> Result<(), String> {
+        let Some(saved) = inner.input_mode.clone() else {
+            return Ok(());
+        };
+        let mut errors = Vec::new();
+        if let Err(err) = self
+            .input_mode
+            .load_profile_path(&saved.profile_path)
+            .await
+        {
+            errors.push(format!("hồ sơ cũ: {err}"));
+        }
+        if let Err(err) = self
+            .input_mode
+            .set_target_devices(&saved.target_ids)
+            .await
+        {
+            errors.push(format!("target cũ: {err}"));
+        }
+        if errors.is_empty() {
+            inner.input_mode = None;
+            Ok(())
+        } else {
+            let custom_path = self.custom_profile_string();
+            let _ = ensure_custom_profile(&self.custom_profile_path);
+            let _ = self.input_mode.load_profile_path(&custom_path).await;
+            let _ = self
+                .input_mode
+                .set_target_devices(&Self::mouse_targets())
+                .await;
+            Err(errors.join("; "))
+        }
+    }
+
+    async fn restore_defaults_if_custom_locked(&self, inner: &mut Inner) -> Result<(), String> {
+        if inner.input_mode.is_some() {
+            return self.restore_saved_input_mode_locked(inner).await;
+        }
+        let custom_path = self.custom_profile_string();
+        let Ok(live) = self.input_mode.read_state().await else {
+            // InputPlumber may be absent; nothing useful to reset.
+            return Ok(());
+        };
+        if live.profile_path != custom_path {
+            return Ok(());
+        }
+        let mut errors = Vec::new();
+        if let Err(err) = self
+            .input_mode
+            .load_profile_path(DEFAULT_PROFILE)
+            .await
+        {
+            errors.push(format!("hồ sơ mặc định: {err}"));
+        }
+        let targets: Vec<String> = DEFAULT_TARGETS.iter().map(|id| (*id).to_owned()).collect();
+        if let Err(err) = self.input_mode.set_target_devices(&targets).await {
+            errors.push(format!("target mặc định: {err}"));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    pub async fn set_input_mode(&self, sender: &str, mode: &str) -> Result<(), ServiceError> {
+        self.authorize(sender).await?;
+        let mouse = match mode {
+            "gamepad" => false,
+            "mouse" => true,
+            other => {
+                return Err(ServiceError::InvalidInput(format!(
+                    "chế độ nhập không hợp lệ: {other}"
+                )));
+            }
+        };
+        if mouse {
+            let has_agent = !self.owners.lock().await.hotkey.is_empty();
+            if !has_agent {
+                return Err(ServiceError::Failed(
+                    "deckpanel-agent chưa kết nối; chưa thể chuyển sang chuột + phím".into(),
+                ));
+            }
+        }
+        let result = {
+            let _hardware = self.hardware.lock().await;
+            let mut inner = self.inner.lock().await;
+            if mouse {
+                if inner.input_mode.is_some() {
+                    Ok(())
+                } else {
+                    match self.enter_mouse_mode_locked().await {
+                        Ok(saved) => {
+                            inner.input_mode = Some(saved);
+                            Ok(())
+                        }
+                        Err(err) => Err(ServiceError::Failed(err)),
+                    }
+                }
+            } else if inner.input_mode.is_none() {
+                Ok(())
+            } else {
+                self.restore_saved_input_mode_locked(&mut inner)
+                    .await
+                    .map_err(ServiceError::Failed)
+            }
+        };
+        if result.is_ok() {
+            let _ = self.rearm_intercept().await;
+        }
+        result
+    }
+
+    /// Returns to the gamepad mode (restoring the remembered target/profile,
+    /// or clearing a leftover mouse profile to defaults). Used on startup,
+    /// shutdown, resume and when the user agent disconnects.
+    pub async fn reset_input_mode(&self) -> io::Result<()> {
+        let _hardware = self.hardware.lock().await;
+        let mut inner = self.inner.lock().await;
+        self.restore_defaults_if_custom_locked(&mut inner)
+            .await
+            .map_err(io::Error::other)
+    }
+
+    pub async fn reset_input_mode_on_startup(&self) -> io::Result<()> {
+        self.reset_input_mode().await
+    }
+
     pub async fn set_input_intercept(
         &self,
         sender: &str,
@@ -692,7 +1063,13 @@ impl Service {
         } else if !owners.hotkey.remove(sender) {
             return Ok(());
         }
-        self.settle(&owners).await.map_err(io_error)
+        let reset_mode = owners.hotkey.is_empty();
+        let settle_result = self.settle(&owners).await.map_err(io_error);
+        drop(owners);
+        if reset_mode && let Err(err) = self.reset_input_mode().await {
+            eprintln!("deckpaneld: resetting input mode after agent disconnect failed: {err}");
+        }
+        settle_result
     }
 
     /// Puts InputPlumber in the mode the remaining owners need.
@@ -706,14 +1083,14 @@ impl Service {
         }
     }
 
-    async fn release(&self, owners: &mut Owners, name: &str) -> io::Result<()> {
+    /// Returns true when the last hotkey agent left and mouse mode must reset.
+    async fn release(&self, owners: &mut Owners, name: &str) -> io::Result<bool> {
         let panel = owners.panel.remove(name);
         let hotkey = owners.hotkey.remove(name);
         if (panel || hotkey) && owners.panel.is_empty() {
-            self.settle(owners).await
-        } else {
-            Ok(())
+            self.settle(owners).await?;
         }
+        Ok(hotkey && owners.hotkey.is_empty())
     }
 
     /// Applies the state again after InputPlumber restarted or the system resumed.
@@ -730,18 +1107,31 @@ impl Service {
         if !new_owner.is_empty() {
             return Ok(());
         }
-        let mut owners = self.owners.lock().await;
-        self.release(&mut owners, name).await
+        let reset_mode = {
+            let mut owners = self.owners.lock().await;
+            self.release(&mut owners, name).await?
+        };
+        if reset_mode {
+            self.reset_input_mode().await?;
+        }
+        Ok(())
     }
 
     /// Releases owners that left while nobody was watching the bus.
     pub async fn sweep_intercept_owners(&self) -> io::Result<()> {
-        let mut owners = self.owners.lock().await;
-        let names: Vec<String> = owners.panel.union(&owners.hotkey).cloned().collect();
-        for name in names {
-            if !self.intercept.client_alive(&name).await {
-                self.release(&mut owners, &name).await?;
+        let reset_mode = {
+            let mut owners = self.owners.lock().await;
+            let names: Vec<String> = owners.panel.union(&owners.hotkey).cloned().collect();
+            let mut reset = false;
+            for name in names {
+                if !self.intercept.client_alive(&name).await {
+                    reset |= self.release(&mut owners, &name).await?;
+                }
             }
+            reset
+        };
+        if reset_mode {
+            self.reset_input_mode().await?;
         }
         Ok(())
     }
@@ -778,11 +1168,17 @@ impl Service {
         }
 
         // Hand the gamepad back before logind puts the machine to sleep.
-        let mut owners = self.owners.lock().await;
-        if let Err(err) = self.release(&mut owners, sender).await {
-            eprintln!("deckpaneld: releasing input intercept before power action failed: {err}");
+        {
+            let mut owners = self.owners.lock().await;
+            if let Err(err) = self.release(&mut owners, sender).await {
+                eprintln!(
+                    "deckpaneld: releasing input intercept before power action failed: {err}"
+                );
+            }
         }
-        drop(owners);
+        if let Err(err) = self.reset_input_mode().await {
+            eprintln!("deckpaneld: resetting input mode before power action failed: {err}");
+        }
         self.power.power(action).await.map_err(io_error)
     }
 
@@ -800,6 +1196,7 @@ impl Service {
             fan,
             cpu_boost,
             gpu_clock_mhz,
+            rgb,
             on_ac,
             ac_enabled,
         ) = {
@@ -830,6 +1227,7 @@ impl Service {
                 inner.config.fan.clone(),
                 inner.config.cpu_boost,
                 inner.config.gpu_clock_mhz,
+                inner.config.rgb.clone(),
                 on_ac,
                 ac_enabled,
             )
@@ -889,6 +1287,15 @@ impl Service {
         {
             eprintln!("deckpaneld: restoring GPU clock after startup/resume failed: {err}");
         }
+        // 9. RGB joystick rings, but only if the user ever configured them.
+        if let Some(rgb) = rgb {
+            let rgb = rgb.sanitize();
+            if self.sysfs.rgb_supported()
+                && let Err(err) = self.sysfs.set_rgb(&rgb)
+            {
+                eprintln!("deckpaneld: restoring RGB LED after startup/resume failed: {err}");
+            }
+        }
 
         if ac_enabled && let Some(on_ac) = on_ac {
             let mut inner = self.inner.lock().await;
@@ -918,15 +1325,21 @@ impl Service {
             }
         };
         let _hardware = self.hardware.lock().await;
-        let fan_mode = {
-            let inner = self.inner.lock().await;
-            inner.config.fan.mode
+        let input_result = {
+            let mut inner = self.inner.lock().await;
+            let fan_mode = inner.config.fan.mode;
+            let fan_result = if fan_mode != FanMode::Auto {
+                self.sysfs.disable_fan_curve()
+            } else {
+                Ok(())
+            };
+            let input_result = self
+                .restore_defaults_if_custom_locked(&mut inner)
+                .await
+                .map_err(io::Error::other);
+            (fan_result, input_result)
         };
-        let fan_result = if fan_mode != FanMode::Auto {
-            self.sysfs.disable_fan_curve()
-        } else {
-            Ok(())
-        };
+        let (fan_result, input_result) = input_result;
         // Only reset the OD table when the GPU is actually in manual mode;
         // writing r/c while "auto" returns EINVAL on real amdgpu.
         let gpu_result = if self.sysfs.gpu_supported()
@@ -936,7 +1349,10 @@ impl Service {
         } else {
             Ok(())
         };
-        intercept_result.and(fan_result).and(gpu_result)
+        intercept_result
+            .and(fan_result)
+            .and(gpu_result)
+            .and(input_result)
     }
 }
 
@@ -954,7 +1370,7 @@ mod tests {
     use deckpanel_core::{LIMITS, PowerLimit};
 
     use super::*;
-    use crate::traits::BoxFuture;
+    use crate::traits::{BoxFuture, InputModeSnapshot};
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -1028,6 +1444,15 @@ mod tests {
             &format!("{gpu}/pp_od_clk_voltage"),
             "OD_SCLK:\n0: 800Mhz\n1: 2700Mhz\nOD_RANGE:\nSCLK: 800Mhz 2700Mhz\n",
         );
+        for name in ["boot_sound", "mcu_powersave"] {
+            let dir = format!("{base}/{name}");
+            write_file(root, &format!("{dir}/current_value"), "1\n");
+        }
+        let led = "class/leds/ally:rgb:joystick_rings";
+        write_file(root, &format!("{led}/brightness"), "128\n");
+        write_file(root, &format!("{led}/max_brightness"), "255\n");
+        write_file(root, &format!("{led}/multi_index"), "rgb rgb rgb rgb\n");
+        write_file(root, &format!("{led}/multi_intensity"), "0 0 0 0\n");
     }
 
     fn gpu_level(root: &Path) -> String {
@@ -1130,6 +1555,60 @@ mod tests {
         }
     }
 
+    struct MockInputMode {
+        state: Arc<StdMutex<InputModeSnapshot>>,
+        calls: Arc<StdMutex<Vec<String>>>,
+        fail_load: Arc<StdMutex<Option<String>>>,
+        fail_target: Arc<StdMutex<Option<String>>>,
+    }
+
+    impl InputModeBackend for MockInputMode {
+        fn read_state<'a>(&'a self) -> BoxFuture<'a, io::Result<InputModeSnapshot>> {
+            let state = self.state.clone();
+            Box::pin(async move { Ok(state.lock().unwrap().clone()) })
+        }
+
+        fn load_profile_path<'a>(&'a self, path: &'a str) -> BoxFuture<'a, io::Result<()>> {
+            let calls = self.calls.clone();
+            let state = self.state.clone();
+            let fail_load = self.fail_load.clone();
+            let path = path.to_owned();
+            Box::pin(async move {
+                calls.lock().unwrap().push(format!("load:{path}"));
+                if fail_load.lock().unwrap().as_deref() == Some(path.as_str()) {
+                    return Err(io::Error::other("load profile failed"));
+                }
+                state.lock().unwrap().profile_path = path;
+                Ok(())
+            })
+        }
+
+        fn set_target_devices<'a>(&'a self, devices: &'a [String]) -> BoxFuture<'a, io::Result<()>> {
+            let calls = self.calls.clone();
+            let state = self.state.clone();
+            let fail_target = self.fail_target.clone();
+            let devices = devices.to_vec();
+            Box::pin(async move {
+                let joined = devices.join(",");
+                calls.lock().unwrap().push(format!("target:{joined}"));
+                if fail_target.lock().unwrap().as_deref() == Some(joined.as_str()) {
+                    return Err(io::Error::other("set targets failed"));
+                }
+                state.lock().unwrap().target_paths = devices
+                    .iter()
+                    .enumerate()
+                    .map(|(index, device)| {
+                        format!(
+                            "/org/shadowblip/InputPlumber/devices/target/{device}{}",
+                            index + 1
+                        )
+                    })
+                    .collect();
+                Ok(())
+            })
+        }
+    }
+
     struct MockPower {
         inhibitors: Arc<StdMutex<Vec<InhibitorDto>>>,
         calls: Arc<StdMutex<Vec<PowerAction>>>,
@@ -1164,6 +1643,10 @@ mod tests {
         intercept_calls: Arc<StdMutex<Vec<bool>>>,
         power_calls: Arc<StdMutex<Vec<PowerAction>>>,
         armed: Arc<StdMutex<u32>>,
+        input_mode_state: Arc<StdMutex<InputModeSnapshot>>,
+        input_mode_calls: Arc<StdMutex<Vec<String>>>,
+        input_mode_fail_load: Arc<StdMutex<Option<String>>>,
+        input_mode_fail_target: Arc<StdMutex<Option<String>>>,
     }
 
     impl Env {
@@ -1185,7 +1668,23 @@ mod tests {
                 intercept_calls: Arc::new(StdMutex::new(Vec::new())),
                 power_calls: Arc::new(StdMutex::new(Vec::new())),
                 armed: Arc::new(StdMutex::new(0)),
+                input_mode_state: Arc::new(StdMutex::new(InputModeSnapshot {
+                    target_paths: vec![
+                        "/org/shadowblip/InputPlumber/devices/target/gamepad1".into(),
+                    ],
+                    profile_path: "/usr/share/inputplumber/profiles/default.yaml".into(),
+                })),
+                input_mode_calls: Arc::new(StdMutex::new(Vec::new())),
+                input_mode_fail_load: Arc::new(StdMutex::new(None)),
+                input_mode_fail_target: Arc::new(StdMutex::new(None)),
             }
+        }
+
+        fn custom_profile_path(&self) -> PathBuf {
+            self.config_path
+                .parent()
+                .unwrap()
+                .join(CUSTOM_PROFILE_FILENAME)
         }
 
         fn service(&self) -> Service {
@@ -1204,6 +1703,12 @@ mod tests {
                 armed: self.armed.clone(),
                 fail: self.intercept_fail,
             };
+            let input_mode = MockInputMode {
+                state: self.input_mode_state.clone(),
+                calls: self.input_mode_calls.clone(),
+                fail_load: self.input_mode_fail_load.clone(),
+                fail_target: self.input_mode_fail_target.clone(),
+            };
             let power = MockPower {
                 inhibitors: self.inhibitors.clone(),
                 calls: self.power_calls.clone(),
@@ -1214,6 +1719,7 @@ mod tests {
                 Box::new(auth),
                 Box::new(profile),
                 Box::new(intercept),
+                Box::new(input_mode),
                 Box::new(power),
             )
             .unwrap()
@@ -2282,5 +2788,437 @@ mod tests {
         zbus::block_on(restored.restore_all()).unwrap();
         assert_eq!(gpu_level(env._dir.path()), "auto");
         assert_eq!(fs::read_to_string(&od).unwrap().trim(), REAL_OD.trim());
+    }
+
+    #[test]
+    fn set_rgb_writes_led_and_saves_config_and_restores_on_resume() {
+        let env = Env::new();
+        let service = env.service();
+        let initial = zbus::block_on(service.get_rgb_state()).unwrap();
+        assert!(initial.available);
+        assert!(!initial.enabled);
+        assert_eq!(initial.color, 0xFF_FF_FF);
+        assert_eq!(initial.brightness, 50);
+
+        zbus::block_on(service.set_rgb(":1.1", true, 0xFF_00_00, 75)).unwrap();
+        let led = env
+            ._dir
+            .path()
+            .join("class/leds/ally:rgb:joystick_rings");
+        assert_eq!(
+            fs::read_to_string(led.join("multi_intensity"))
+                .unwrap()
+                .trim(),
+            "16711680 16711680 16711680 16711680"
+        );
+        let raw: u8 = fs::read_to_string(led.join("brightness"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(raw, 191);
+        let state = zbus::block_on(service.get_rgb_state()).unwrap();
+        assert!(state.enabled);
+        assert_eq!(state.color, 0xFF_00_00);
+        assert_eq!(state.brightness, 75);
+        let saved = Config::load(&env.config_path).unwrap();
+        assert_eq!(
+            saved.rgb,
+            Some(RgbConfig {
+                enabled: true,
+                color: 0xFF_00_00,
+                brightness: 75
+            })
+        );
+
+        // Turn off: hardware brightness 0, saved choice kept.
+        zbus::block_on(service.set_rgb(":1.1", false, 0x00_00_FF, 40)).unwrap();
+        assert_eq!(
+            fs::read_to_string(led.join("brightness"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+        let state = zbus::block_on(service.get_rgb_state()).unwrap();
+        assert!(!state.enabled);
+        assert_eq!(state.brightness, 40);
+        assert_eq!(state.color, 0x00_00_FF);
+
+        // Simulate an external reset (driver lost the values), then resume restore.
+        fs::write(led.join("brightness"), "128\n").unwrap();
+        fs::write(led.join("multi_intensity"), "0 0 0 0\n").unwrap();
+        let restored = env.service();
+        zbus::block_on(restored.restore_all()).unwrap();
+        assert_eq!(
+            fs::read_to_string(led.join("multi_intensity"))
+                .unwrap()
+                .trim(),
+            "255 255 255 255"
+        );
+        assert_eq!(
+            fs::read_to_string(led.join("brightness"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+    }
+
+    #[test]
+    fn restore_all_never_touches_rgb_when_never_configured() {
+        let env = Env::new();
+        let led = env
+            ._dir
+            .path()
+            .join("class/leds/ally:rgb:joystick_rings");
+        fs::write(led.join("brightness"), "77\n").unwrap();
+        fs::write(led.join("multi_intensity"), "1 2 3 4\n").unwrap();
+        let service = env.service();
+        zbus::block_on(service.restore_all()).unwrap();
+        assert_eq!(
+            fs::read_to_string(led.join("brightness")).unwrap().trim(),
+            "77"
+        );
+        assert_eq!(
+            fs::read_to_string(led.join("multi_intensity"))
+                .unwrap()
+                .trim(),
+            "1 2 3 4"
+        );
+    }
+
+    #[test]
+    fn set_rgb_rejects_bad_input_and_missing_led() {
+        let env = Env::new();
+        let service = env.service();
+        assert!(matches!(
+            zbus::block_on(service.set_rgb(":1.1", true, 0xFF_00_00, 0)),
+            Err(ServiceError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            zbus::block_on(service.set_rgb(":1.1", true, 0xFF_00_00, 101)),
+            Err(ServiceError::InvalidInput(_))
+        ));
+        fs::remove_dir_all(
+            env._dir
+                .path()
+                .join("class/leds/ally:rgb:joystick_rings"),
+        )
+        .unwrap();
+        let state = zbus::block_on(service.get_rgb_state()).unwrap();
+        assert!(!state.available);
+        assert!(matches!(
+            zbus::block_on(service.set_rgb(":1.1", true, 0xFF_00_00, 50)),
+            Err(ServiceError::InvalidInput(_))
+        ));
+
+        let mut env = Env::new();
+        env.allow = false;
+        let service = env.service();
+        assert_eq!(
+            zbus::block_on(service.set_rgb(":1.9", true, 0xFF_00_00, 50)).unwrap_err(),
+            ServiceError::Denied
+        );
+    }
+
+    #[test]
+    fn firmware_switches_write_hardware_only_and_are_not_persisted() {
+        let env = Env::new();
+        let service = env.service();
+        let initial = zbus::block_on(service.get_firmware_state()).unwrap();
+        assert!(initial.boot_sound_supported);
+        assert!(initial.boot_sound);
+        assert!(initial.mcu_powersave_supported);
+        assert!(initial.mcu_powersave);
+
+        zbus::block_on(service.set_firmware_option(":1.1", "boot_sound", false)).unwrap();
+        zbus::block_on(service.set_firmware_option(":1.1", "mcu_powersave", false)).unwrap();
+        let state = zbus::block_on(service.get_firmware_state()).unwrap();
+        assert!(!state.boot_sound);
+        assert!(!state.mcu_powersave);
+        let base = env
+            ._dir
+            .path()
+            .join("class/firmware-attributes/asus-armoury/attributes");
+        assert_eq!(
+            fs::read_to_string(base.join("boot_sound/current_value"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+        assert_eq!(
+            fs::read_to_string(base.join("mcu_powersave/current_value"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+        assert!(!env.config_path.exists(), "firmware choices must not be saved");
+
+        // restore_all must not touch firmware options either.
+        fs::write(base.join("boot_sound/current_value"), "1\n").unwrap();
+        fs::write(base.join("mcu_powersave/current_value"), "1\n").unwrap();
+        let restored = env.service();
+        zbus::block_on(restored.restore_all()).unwrap();
+        assert_eq!(
+            fs::read_to_string(base.join("boot_sound/current_value"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+        assert_eq!(
+            fs::read_to_string(base.join("mcu_powersave/current_value"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+    }
+
+    #[test]
+    fn firmware_rejects_unknown_or_missing_option_and_denied_callers() {
+        let env = Env::new();
+        let service = env.service();
+        assert!(matches!(
+            zbus::block_on(service.set_firmware_option(":1.1", "nope", true)),
+            Err(ServiceError::InvalidInput(_))
+        ));
+        fs::remove_dir_all(
+            env._dir
+                .path()
+                .join("class/firmware-attributes/asus-armoury/attributes/boot_sound"),
+        )
+        .unwrap();
+        let state = zbus::block_on(service.get_firmware_state()).unwrap();
+        assert!(!state.boot_sound_supported);
+        assert!(matches!(
+            zbus::block_on(service.set_firmware_option(":1.1", "boot_sound", true)),
+            Err(ServiceError::InvalidInput(_))
+        ));
+
+        let mut env = Env::new();
+        env.allow = false;
+        let service = env.service();
+        assert_eq!(
+            zbus::block_on(service.set_firmware_option(":1.9", "boot_sound", false)).unwrap_err(),
+            ServiceError::Denied
+        );
+    }
+
+    #[test]
+    fn mouse_mode_switches_profile_and_targets_and_restores_exact_previous_state() {
+        let env = Env::new();
+        // Custom pre-existing InputPlumber state must be remembered exactly.
+        *env.input_mode_state.lock().unwrap() = InputModeSnapshot {
+            target_paths: vec![
+                "/org/shadowblip/InputPlumber/devices/target/xbox-elite1".into(),
+                "/org/shadowblip/InputPlumber/devices/target/mouse0".into(),
+            ],
+            profile_path: "/usr/share/inputplumber/profiles/custom.yaml".into(),
+        };
+        let service = env.service();
+        zbus::block_on(service.set_hotkey(":agent", true)).unwrap();
+        zbus::block_on(service.set_input_mode(":1.1", "mouse")).unwrap();
+
+        let custom_path = env.custom_profile_path().to_string_lossy().into_owned();
+        assert!(env.custom_profile_path().exists());
+        let profile = fs::read_to_string(env.custom_profile_path()).unwrap();
+        assert!(profile.contains("- dbus: ui_quick"));
+        assert_eq!(
+            env.input_mode_calls.lock().unwrap().as_slice(),
+            [
+                format!("load:{custom_path}"),
+                "target:mouse,keyboard".to_owned()
+            ]
+        );
+        assert_eq!(
+            zbus::block_on(service.get_input_mode()).unwrap(),
+            InputModeDto {
+                available: true,
+                mode: "mouse".into()
+            }
+        );
+        assert!(!env.config_path.exists(), "input mode must not be persisted");
+
+        // Returning to gamepad restores the exact previous profile and targets.
+        zbus::block_on(service.set_input_mode(":1.1", "gamepad")).unwrap();
+        let calls = env.input_mode_calls.lock().unwrap();
+        assert_eq!(
+            &calls[2..],
+            [
+                "load:/usr/share/inputplumber/profiles/custom.yaml".to_owned(),
+                "target:xbox-elite,mouse".to_owned()
+            ]
+        );
+        drop(calls);
+        assert_eq!(
+            zbus::block_on(service.get_input_mode()).unwrap().mode,
+            "gamepad"
+        );
+    }
+
+    #[test]
+    fn mouse_mode_without_agent_is_refused() {
+        let env = Env::new();
+        let service = env.service();
+        let err = zbus::block_on(service.set_input_mode(":1.1", "mouse")).unwrap_err();
+        assert!(matches!(err, ServiceError::Failed(_)));
+        assert!(env.input_mode_calls.lock().unwrap().is_empty());
+
+        // Invalid mode names are rejected too.
+        assert!(matches!(
+            zbus::block_on(service.set_input_mode(":1.1", "nope")),
+            Err(ServiceError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn mouse_mode_rolls_back_on_partial_failure() {
+        let env = Env::new();
+        let service = env.service();
+        zbus::block_on(service.set_hotkey(":agent", true)).unwrap();
+        *env.input_mode_fail_target.lock().unwrap() = Some("mouse,keyboard".into());
+        let err = zbus::block_on(service.set_input_mode(":1.1", "mouse")).unwrap_err();
+        assert!(matches!(err, ServiceError::Failed(_)));
+        assert_eq!(
+            env.input_mode_state
+                .lock()
+                .unwrap()
+                .profile_path,
+            "/usr/share/inputplumber/profiles/default.yaml"
+        );
+        assert_eq!(
+            env.input_mode_state.lock().unwrap().target_paths,
+            vec!["/org/shadowblip/InputPlumber/devices/target/gamepad1".to_owned()]
+        );
+        let calls = env.input_mode_calls.lock().unwrap();
+        let custom_path = env.custom_profile_path().to_string_lossy().into_owned();
+        assert_eq!(
+            calls.as_slice(),
+            [
+                format!("load:{custom_path}"),
+                "target:mouse,keyboard".to_owned(),
+                "load:/usr/share/inputplumber/profiles/default.yaml".to_owned(),
+                "target:gamepad".to_owned(),
+            ]
+        );
+        drop(calls);
+        assert_eq!(
+            zbus::block_on(service.get_input_mode()).unwrap().mode,
+            "gamepad"
+        );
+        // Failure loading the custom profile also leaves the old state intact.
+        *env.input_mode_fail_target.lock().unwrap() = None;
+        *env.input_mode_fail_load.lock().unwrap() = Some(custom_path);
+        env.input_mode_calls.lock().unwrap().clear();
+        assert!(zbus::block_on(service.set_input_mode(":1.1", "mouse")).is_err());
+        assert_eq!(
+            env.input_mode_state.lock().unwrap().profile_path,
+            "/usr/share/inputplumber/profiles/default.yaml"
+        );
+        assert_eq!(
+            zbus::block_on(service.get_input_mode()).unwrap().mode,
+            "gamepad"
+        );
+    }
+
+    #[test]
+    fn mouse_mode_resets_on_agent_loss_shutdown_startup_and_resume() {
+        // Agent loss resets mouse mode.
+        let env = Env::new();
+        let service = env.service();
+        zbus::block_on(service.set_hotkey(":agent", true)).unwrap();
+        zbus::block_on(service.set_input_mode(":1.1", "mouse")).unwrap();
+        zbus::block_on(service.on_name_owner_changed(":agent", "")).unwrap();
+        assert_eq!(
+            zbus::block_on(service.get_input_mode()).unwrap().mode,
+            "gamepad"
+        );
+        assert_eq!(
+            env.input_mode_state.lock().unwrap().profile_path,
+            "/usr/share/inputplumber/profiles/default.yaml"
+        );
+
+        // Shutdown also restores the original profile/targets.
+        let env = Env::new();
+        let service = env.service();
+        zbus::block_on(service.set_hotkey(":agent", true)).unwrap();
+        zbus::block_on(service.set_input_mode(":1.1", "mouse")).unwrap();
+        zbus::block_on(service.shutdown()).unwrap();
+        assert_eq!(
+            env.input_mode_state.lock().unwrap().profile_path,
+            "/usr/share/inputplumber/profiles/default.yaml"
+        );
+        assert_eq!(
+            env.input_mode_state.lock().unwrap().target_paths,
+            vec!["/org/shadowblip/InputPlumber/devices/target/gamepad1".to_owned()]
+        );
+
+        // Resume/reset returns to the saved original state.
+        let env = Env::new();
+        let service = env.service();
+        zbus::block_on(service.set_hotkey(":agent", true)).unwrap();
+        zbus::block_on(service.set_input_mode(":1.1", "mouse")).unwrap();
+        zbus::block_on(service.reset_input_mode()).unwrap();
+        assert_eq!(
+            zbus::block_on(service.get_input_mode()).unwrap().mode,
+            "gamepad"
+        );
+
+        // Startup cleans a leftover custom profile to defaults without a saved state.
+        let env = Env::new();
+        let custom_path = env.custom_profile_path().to_string_lossy().into_owned();
+        *env.input_mode_state.lock().unwrap() = InputModeSnapshot {
+            target_paths: vec![
+                "/org/shadowblip/InputPlumber/devices/target/mouse0".into(),
+                "/org/shadowblip/InputPlumber/devices/target/keyboard0".into(),
+            ],
+            profile_path: custom_path,
+        };
+        let service = env.service();
+        zbus::block_on(service.reset_input_mode_on_startup()).unwrap();
+        assert_eq!(
+            env.input_mode_state.lock().unwrap().profile_path,
+            "/usr/share/inputplumber/profiles/default.yaml"
+        );
+        assert_eq!(
+            env.input_mode_state.lock().unwrap().target_paths,
+            vec!["/org/shadowblip/InputPlumber/devices/target/gamepad1".to_owned()]
+        );
+    }
+
+    #[test]
+    fn returning_to_gamepad_rolls_back_to_mouse_on_failure() {
+        let env = Env::new();
+        let service = env.service();
+        zbus::block_on(service.set_hotkey(":agent", true)).unwrap();
+        zbus::block_on(service.set_input_mode(":1.1", "mouse")).unwrap();
+        let custom_path = env.custom_profile_path().to_string_lossy().into_owned();
+        *env.input_mode_fail_load.lock().unwrap() =
+            Some("/usr/share/inputplumber/profiles/default.yaml".into());
+        let err = zbus::block_on(service.set_input_mode(":1.1", "gamepad")).unwrap_err();
+        assert!(matches!(err, ServiceError::Failed(_)));
+        // Rolled back to the mouse profile/targets and stayed in mouse mode.
+        assert_eq!(
+            env.input_mode_state.lock().unwrap().profile_path,
+            custom_path
+        );
+        assert_eq!(
+            env.input_mode_state.lock().unwrap().target_paths,
+            vec![
+                "/org/shadowblip/InputPlumber/devices/target/mouse1".to_owned(),
+                "/org/shadowblip/InputPlumber/devices/target/keyboard2".to_owned(),
+            ]
+        );
+        assert_eq!(
+            zbus::block_on(service.get_input_mode()).unwrap().mode,
+            "mouse"
+        );
+
+        let mut env = Env::new();
+        env.allow = false;
+        let service = env.service();
+        assert_eq!(
+            zbus::block_on(service.set_input_mode(":1.9", "mouse")).unwrap_err(),
+            ServiceError::Denied
+        );
+        assert!(env.input_mode_calls.lock().unwrap().is_empty());
     }
 }

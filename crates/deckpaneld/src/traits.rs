@@ -32,6 +32,21 @@ pub trait PowerBackend: Send + Sync {
     fn power<'a>(&'a self, action: PowerAction) -> BoxFuture<'a, io::Result<()>>;
 }
 
+/// Snapshot of InputPlumber's current composite device state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputModeSnapshot {
+    /// Target object paths, e.g. `/org/.../target/gamepad1`.
+    pub target_paths: Vec<String>,
+    pub profile_path: String,
+}
+
+/// Switches InputPlumber between the gamepad and mouse/keyboard profiles.
+pub trait InputModeBackend: Send + Sync {
+    fn read_state<'a>(&'a self) -> BoxFuture<'a, io::Result<InputModeSnapshot>>;
+    fn load_profile_path<'a>(&'a self, path: &'a str) -> BoxFuture<'a, io::Result<()>>;
+    fn set_target_devices<'a>(&'a self, devices: &'a [String]) -> BoxFuture<'a, io::Result<()>>;
+}
+
 /// Sets InputPlumber's gamepad intercept mode (0 off, 2 everything).
 pub trait InterceptBackend: Send + Sync {
     fn set_intercept<'a>(&'a self, enabled: bool) -> BoxFuture<'a, io::Result<()>>;

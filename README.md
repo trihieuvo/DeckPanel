@@ -7,11 +7,11 @@ Thiết kế 7 tính năng: [docs/THIET-KE-7-TINH-NANG.md](docs/THIET-KE-7-TINH-
 
 ## Thành phần
 
-- `deckpanel-core`: đọc và kiểm tra giới hạn phần cứng, đường cong quạt, CPU boost, GPU.
-- `deckpaneld`: dịch vụ nền chạy quyền root, ghi `/sys`, lưu cấu hình ở `/var/lib/deckpanel/config.toml`.
-- `deckpanelctl`: lệnh dòng lệnh (`status`, `doctor`, TDP, quạt, preset, ...).
+- `deckpanel-core`: đọc và kiểm tra giới hạn phần cứng, đường cong quạt, CPU boost, GPU, đèn RGB, tuỳ chọn firmware.
+- `deckpaneld`: dịch vụ nền chạy quyền root, ghi `/sys`, lưu cấu hình ở `/var/lib/deckpanel/config.toml`, chuyển chế độ InputPlumber.
+- `deckpanelctl`: lệnh dòng lệnh (`status`, `doctor`, TDP, quạt, RGB, firmware, chế độ tay cầm, preset, ...).
 - `deckpanel-agent`: dịch vụ người dùng, mở bảng bằng nút Armoury Crate và báo pin yếu.
-- `deckpanel-ui`: bảng nổi (`iced` + `iced_layershell`).
+- `deckpanel-ui`: bảng nổi (`iced` + `iced_layershell`), xoay màn hình máy và bật/tắt MangoHud bằng quyền người dùng.
 
 Đường cong quạt do DeckPanel ghi (Tự động của firmware không bị đụng tới) luôn giữ
 tối thiểu 10% ở mọi nhiệt độ; nhiệt độ cao vẫn có sàn an toàn cao hơn.
@@ -23,12 +23,43 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p deckpanelctl -- status
 cargo run -p deckpanelctl -- doctor
+cargo run -p deckpanelctl -- rgb
+cargo run -p deckpanelctl -- firmware
+cargo run -p deckpanelctl -- input-mode
 ```
 
 `deckpanelctl doctor` chỉ đọc, không cần sudo và không ghi gì: kiểm tra daemon/D-Bus,
-agent, InputPlumber `CompositeDevice0`/`InterceptMode`, polkit, các điều khiển sysfs,
-`wpctl`/`pactl`/`kscreen-doctor`, power-profiles-daemon, steamos-manager và bản cài trùng.
+agent, InputPlumber `CompositeDevice0`/`InterceptMode`, polkit, các điều khiển sysfs
+(kể cả LED RGB và firmware-attributes), `wpctl`/`pactl`/`kscreen-doctor`,
+power-profiles-daemon, steamos-manager và bản cài trùng.
 Mỗi mục in một dòng `OK` / `CẢNH BÁO` / `LỖI` kèm cách sửa; mã thoát khác 0 chỉ khi có `LỖI`.
+
+## Đèn RGB, tuỳ chọn firmware, xoay màn hình, chuột + phím, MangoHud
+
+- **Đèn RGB** (`/sys/class/leds/ally:rgb:joystick_rings`, 4 vùng `0xRRGGBB` trong
+  `multi_intensity`, độ sáng 0..255): bật/tắt, chọn màu sẵn (Trắng, Đỏ, Xanh lá,
+  Xanh dương, Tím, Cam) và độ sáng trong tab Hệ thống hoặc qua
+  `deckpanelctl rgb`, `rgb on|off`, `rgb color <tên|RRGGBB>`, `rgb brightness <1-100>`.
+  Lựa chọn được lưu vào `config.toml`; nếu chưa từng chỉnh thì daemon không đụng đèn.
+  Đã chỉnh thì áp lại khi khởi động và sau khi ngủ dậy. Không có LED thì mục này mờ/ẩn.
+- **Tuỳ chọn firmware** (`boot_sound`, `mcu_powersave` trong
+  `class/firmware-attributes/asus-armoury/attributes`): công tắc trong tab Hệ thống
+  hoặc `deckpanelctl firmware [boot-sound|mcu-powersave on|off]`. Ghi qua daemon,
+  không lưu vào `config.toml` vì firmware tự nhớ.
+- **Xoay màn hình máy** (chỉ panel tích hợp eDP, qua `kscreen-doctor` bằng quyền
+  người dùng): chọn Ngang/Trái/Ngược/Phải trong tab Nhanh. Sau khi xoay phải bấm
+  Xác nhận trong 10 giây, nếu không sẽ tự trả lại hướng cũ; đóng bảng khi chưa xác
+  nhận cũng trả lại hướng cũ.
+- **Chế độ tay cầm / Chuột + phím** (InputPlumber `CompositeDevice0`): chọn trong
+  tab Nhanh hoặc `deckpanelctl input-mode [gamepad|mouse]`. Daemon nạp profile riêng
+  `/var/lib/deckpanel/inputplumber-mouse-keyboard.yaml` (giữ chuột/WASD đồng thời
+  phát `ui_*` để nút Armoury vẫn mở bảng và tay cầm vẫn điều hướng bảng), nhớ đúng
+  target/profile trước đó để trả lại, rollback nếu lỗi giữa chừng. Chế độ không lưu
+  qua khởi động: daemon trả về tay cầm khi khởi động, dừng, sau ngủ dậy và khi
+  `deckpanel-agent` mất kết nối; `deckpanelctl input-mode gamepad` trả về tay cầm.
+- **MangoHud**: công tắc hiện/ẩn trong tab Nhanh thêm/bỏ dòng `no_display` trong
+  `~/.config/MangoHud/MangoHud.conf` (giữ nguyên mọi dòng khác, ghi nguyên tử). Chỉ
+  tác dụng với game chạy kèm MangoHud.
 
 ## Cài từ mã nguồn (install.sh)
 
@@ -76,7 +107,7 @@ Build và cài:
 ```bash
 cd packaging/arch
 makepkg -f
-sudo pacman -U deckpanel-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U deckpanel-0.1.0-2-x86_64.pkg.tar.zst
 ```
 
 Nếu vừa cài bằng `install.sh`, gỡ bản đó trước để tránh hai bản cùng chạy:

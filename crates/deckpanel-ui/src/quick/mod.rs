@@ -26,7 +26,8 @@ use std::{
 use deckpanel_core::Sysfs;
 
 pub use fake::FakeBackend;
-pub use crate::display::{DisplayState, VrrPolicy};
+pub use crate::display::{DisplayState, Rotation, VrrPolicy};
+pub use crate::mangohud::MangoHudState;
 use system::SystemBackend;
 use worker::Worker;
 
@@ -40,6 +41,9 @@ pub const VOLUME_DEBOUNCE: Duration = Duration::from_millis(40);
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 /// Duplicate Wi-Fi/Bluetooth commands are dropped for at most this long.
 pub const TRANSITION_TIMEOUT: Duration = Duration::from_secs(3);
+/// A rotated display automatically returns to its old orientation after this
+/// long unless the user confirms it.
+pub const ROTATION_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -91,6 +95,7 @@ pub struct QuickSnapshot {
     /// `None` when there is no default audio source (microphone).
     pub mic_muted: Option<bool>,
     pub display: DisplayState,
+    pub mangohud: MangoHudState,
     pub wifi: RadioState,
     pub bluetooth: RadioState,
 }
@@ -216,6 +221,9 @@ pub enum QuickCommand {
     SetMicMute(bool),
     SetRefreshRate(u32),
     SetVrr(VrrPolicy),
+    SetRotation(Rotation),
+    ConfirmRotation,
+    SetMangoHudVisible(bool),
     SetWifi(bool),
     SetBluetooth(bool),
     PollBrightness,
@@ -344,6 +352,9 @@ pub trait QuickBackend: Send + 'static {
     fn display(&mut self) -> DisplayState;
     fn set_refresh_rate(&mut self, hz: u32) -> Result<(), String>;
     fn set_vrr(&mut self, policy: VrrPolicy) -> Result<(), String>;
+    fn set_rotation(&mut self, rotation: Rotation) -> Result<(), String>;
+    fn mangohud(&mut self) -> MangoHudState;
+    fn set_mangohud_visible(&mut self, visible: bool) -> Result<(), String>;
     fn wifi(&mut self) -> RadioState;
     fn bluetooth(&mut self) -> RadioState;
     /// Starts a Wi-Fi transition. `done` must be called exactly once when the

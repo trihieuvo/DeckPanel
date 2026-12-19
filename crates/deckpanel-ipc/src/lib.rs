@@ -108,6 +108,34 @@ pub struct TuningStateDto {
     pub gpu_max_mhz: u32,
 }
 
+/// RGB joystick ring state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct RgbStateDto {
+    pub available: bool,
+    pub enabled: bool,
+    /// 1..=100 %.
+    pub brightness: u8,
+    /// 0xRRGGBB applied to all zones.
+    pub color: u32,
+}
+
+/// InputPlumber input mode (gamepad vs mouse + keyboard).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct InputModeDto {
+    pub available: bool,
+    /// `gamepad` or `mouse`.
+    pub mode: String,
+}
+
+/// Firmware switches (`asus-armoury` firmware-attributes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct FirmwareStateDto {
+    pub boot_sound_supported: bool,
+    pub boot_sound: bool,
+    pub mcu_powersave_supported: bool,
+    pub mcu_powersave: bool,
+}
+
 /// An inhibitor reported by systemd-logind (`ListInhibitors`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct InhibitorDto {
@@ -206,4 +234,16 @@ pub trait Daemon {
     fn set_cpu_boost(&self, enabled: bool) -> zbus::Result<()>;
     /// `0` returns to automatic; returns the clamped applied clock in MHz.
     fn set_gpu_clock(&self, mhz: u32) -> zbus::Result<u32>;
+
+    fn get_rgb_state(&self) -> zbus::Result<RgbStateDto>;
+    /// `color` is 0xRRGGBB, `brightness` is 1..=100 %.
+    fn set_rgb(&self, enabled: bool, color: u32, brightness: u8) -> zbus::Result<()>;
+
+    fn get_firmware_state(&self) -> zbus::Result<FirmwareStateDto>;
+    /// `option` is `boot_sound` or `mcu_powersave`.
+    fn set_firmware_option(&self, option: &str, enabled: bool) -> zbus::Result<()>;
+
+    fn get_input_mode(&self) -> zbus::Result<InputModeDto>;
+    /// `mode` is `gamepad` or `mouse`.
+    fn set_input_mode(&self, mode: &str) -> zbus::Result<()>;
 }

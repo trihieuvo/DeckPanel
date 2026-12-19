@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use deckpanel_core::{BatteryStatus, FAN_MIN_PCT, FanMode, Profile};
+use deckpanel_core::{BatteryStatus, FAN_MIN_PCT, FanMode, Profile, RGB_PRESET_COLORS};
 use deckpanel_ipc::PowerAction;
 use iced::{
     Alignment, Border, Color, Element, Length, Shadow, Task, Theme,
@@ -15,7 +15,7 @@ use iced::{
 use crate::{
     io::{self, IoHandle},
     message::Message,
-    quick::{RadioState, VrrPolicy},
+    quick::{RadioState, Rotation, VrrPolicy},
     runtime,
     screen::ScreenPref,
     state::{
@@ -169,6 +169,18 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
         }
         Message::TuningState(state) => {
             ui.app.apply_tuning_state(state);
+            Task::none()
+        }
+        Message::RgbState(state) => {
+            ui.app.apply_rgb_state(state);
+            Task::none()
+        }
+        Message::FirmwareState(state) => {
+            ui.app.apply_firmware_state(state);
+            Task::none()
+        }
+        Message::InputMode(mode) => {
+            ui.app.apply_input_mode(mode);
             Task::none()
         }
         Message::DaemonError(error) => {
@@ -737,6 +749,155 @@ fn vrr_section(app: &App) -> El<'_> {
         .spacing(6)
         .into()
     };
+    card(content, highlighted)
+}
+
+fn rotation_section(app: &App) -> El<'_> {
+    let focused = app.current_row() == StateRow::Rotation;
+    let locked = app.display_busy(Instant::now());
+    let content: El<'_> = if app.display.available && app.display.rotation.is_some() {
+        let buttons: Vec<El<'_>> = Rotation::ALL
+            .into_iter()
+            .map(|rotation| {
+                let selected = app.display.rotation == Some(rotation);
+                action_button_sized(
+                    rotation.label(),
+                    Message::Ui(UiAction::SetRotation(rotation)),
+                    if selected {
+                        ButtonKind::Selected
+                    } else {
+                        ButtonKind::Secondary
+                    },
+                    !locked,
+                    Length::Fill,
+                    14.0,
+                    [8.0, 4.0],
+                )
+                .into()
+            })
+            .collect();
+        column![
+            text("Xoay màn hình").size(16).color(MUTED_COLOR),
+            row(buttons).spacing(8).width(Length::Fill),
+        ]
+        .spacing(8)
+        .into()
+    } else {
+        column![
+            text("Xoay màn hình").size(16).color(MUTED_COLOR),
+            text("Không hỗ trợ").size(14).color(MUTED_COLOR),
+        ]
+        .spacing(6)
+        .into()
+    };
+    card(content, focused)
+}
+
+fn rotation_confirm_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::RotationConfirm;
+    let content = column![
+        text("Xoay màn hình mới?").size(16).color(TEXT_COLOR),
+        text("Tự trả lại sau 10 giây nếu không xác nhận")
+            .size(13)
+            .color(MUTED_COLOR),
+        action_button(
+            "Xác nhận",
+            Message::Ui(UiAction::ConfirmRotation),
+            ButtonKind::Primary,
+            true,
+            Length::Fill,
+        ),
+    ]
+    .spacing(8);
+    card(content, highlighted)
+}
+
+fn input_mode_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::InputMode;
+    let enabled = app.daemon_online && app.input_mode_available;
+    let trailing = if !app.input_mode_available {
+        "Không hỗ trợ".to_owned()
+    } else if app.input_mouse_mode {
+        "Chuột + phím".to_owned()
+    } else {
+        "Tay cầm".to_owned()
+    };
+    let gamepad_kind = if app.input_mouse_mode {
+        ButtonKind::Secondary
+    } else {
+        ButtonKind::Selected
+    };
+    let mouse_kind = if app.input_mouse_mode {
+        ButtonKind::Selected
+    } else {
+        ButtonKind::Secondary
+    };
+    let content = column![
+        section_title("Chế độ tay cầm", trailing),
+        row![
+            action_button(
+                "Tay cầm",
+                Message::Ui(UiAction::SetInputMode(false)),
+                gamepad_kind,
+                enabled,
+                Length::Fill,
+            ),
+            action_button(
+                "Chuột + phím",
+                Message::Ui(UiAction::SetInputMode(true)),
+                mouse_kind,
+                enabled,
+                Length::Fill,
+            ),
+        ]
+        .spacing(8)
+        .width(Length::Fill),
+        text("Armoury Crate vẫn mở bảng")
+            .size(13)
+            .color(MUTED_COLOR),
+    ]
+    .spacing(8);
+    card(content, highlighted)
+}
+
+fn mangohud_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::MangoHud;
+    let status = if !app.mangohud_available {
+        "Không có MangoHud.conf"
+    } else if app.mangohud_visible {
+        "Đang hiện"
+    } else {
+        "Đang ẩn"
+    };
+    let switch = toggler(app.mangohud_visible)
+        .size(30)
+        .on_toggle_maybe(
+            app.mangohud_available
+                .then_some(|value: bool| Message::Ui(UiAction::SetMangoHudVisible(value))),
+        )
+        .style(toggler_style);
+    let content = column![
+        row![
+            column![
+                text("MangoHud").size(16).color(MUTED_COLOR),
+                text(status).size(14).color(if !app.mangohud_available {
+                    MUTED_COLOR
+                } else if app.mangohud_visible {
+                    OK
+                } else {
+                    TEXT_COLOR
+                }),
+            ]
+            .spacing(4),
+            space().width(Length::Fill),
+            switch,
+        ]
+        .align_y(Alignment::Center),
+        text("Chỉ áp dụng với game chạy kèm MangoHud")
+            .size(13)
+            .color(MUTED_COLOR),
+    ]
+    .spacing(6);
     card(content, highlighted)
 }
 
@@ -1451,6 +1612,173 @@ fn ac_policy_section(app: &App) -> El<'_> {
         .into()
 }
 
+fn rgb_color_label(color: u32) -> &'static str {
+    match color & 0x00FF_FFFF {
+        0xFF_FF_FF => "Trắng",
+        0xFF_00_00 => "Đỏ",
+        0x00_FF_00 => "Xanh lá",
+        0x00_00_FF => "Xanh dương",
+        0x80_00_FF => "Tím",
+        0xFF_80_00 => "Cam",
+        _ => "Màu",
+    }
+}
+
+fn rgb_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::Rgb;
+    let content: El<'_> = if !app.rgb_available {
+        column![
+            text("Đèn RGB").size(16).color(MUTED_COLOR),
+            text(if app.daemon_online {
+                "Không có LED RGB"
+            } else {
+                "Chờ daemon"
+            })
+            .size(14)
+            .color(MUTED_COLOR),
+        ]
+        .spacing(6)
+        .into()
+    } else {
+        let enabled = app.daemon_online;
+        let status = if app.rgb_enabled { "Bật" } else { "Tắt" };
+        let switch = toggler(app.rgb_enabled)
+            .size(30)
+            .on_toggle_maybe(
+                enabled.then_some(|value: bool| Message::Ui(UiAction::SetRgbEnabled(value))),
+            )
+            .style(toggler_style);
+        row![
+            column![
+                text("Đèn RGB").size(16).color(MUTED_COLOR),
+                text(status)
+                    .size(14)
+                    .color(if app.rgb_enabled { OK } else { TEXT_COLOR }),
+            ]
+            .spacing(4),
+            space().width(Length::Fill),
+            switch,
+        ]
+        .align_y(Alignment::Center)
+        .into()
+    };
+    card(content, highlighted)
+}
+
+fn rgb_color_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::RgbColor;
+    let enabled = app.daemon_online && app.rgb_available;
+    let mut rows: Vec<El<'_>> = Vec::new();
+    for chunk in RGB_PRESET_COLORS.chunks(3) {
+        let buttons: Vec<El<'_>> = chunk
+            .iter()
+            .map(|color| {
+                let selected = app.rgb_color == *color;
+                action_button_sized(
+                    rgb_color_label(*color),
+                    Message::Ui(UiAction::SetRgbColor(*color)),
+                    if selected {
+                        ButtonKind::Selected
+                    } else {
+                        ButtonKind::Secondary
+                    },
+                    enabled,
+                    Length::Fill,
+                    14.0,
+                    [8.0, 4.0],
+                )
+                .into()
+            })
+            .collect();
+        rows.push(row(buttons).spacing(8).width(Length::Fill).into());
+    }
+    let content = column![
+        section_title("Màu RGB", rgb_color_label(app.rgb_color).to_owned()),
+        column(rows).spacing(8),
+    ]
+    .spacing(8);
+    card(content, highlighted)
+}
+
+fn rgb_brightness_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::RgbBrightness;
+    let percent = app.rgb_brightness.clamp(1, 100);
+    let head = row![
+        text("Độ sáng RGB").size(16).color(MUTED_COLOR),
+        space().width(Length::Fill),
+        text(format!("{percent}%")).size(20).color(TEXT_COLOR),
+    ]
+    .align_y(Alignment::Center);
+    let bar = slider(1..=100u8, percent, |value| {
+        Message::Ui(UiAction::SetRgbBrightness(value))
+    })
+    .step(1u8)
+    .width(Length::Fill);
+    card(column![head, bar].spacing(8), highlighted)
+}
+
+fn firmware_section<'a>(
+    title: &'a str,
+    supported: bool,
+    value: bool,
+    daemon_online: bool,
+    highlighted: bool,
+    action: impl Fn(bool) -> UiAction + 'a,
+) -> El<'a> {
+    let enabled = daemon_online && supported;
+    let status = if !supported {
+        "Không hỗ trợ"
+    } else if value {
+        "Bật"
+    } else {
+        "Tắt"
+    };
+    let status_color = if !supported {
+        MUTED_COLOR
+    } else if value {
+        OK
+    } else {
+        TEXT_COLOR
+    };
+    let switch = toggler(value)
+        .size(30)
+        .on_toggle_maybe(enabled.then_some(move |next: bool| Message::Ui(action(next))))
+        .style(toggler_style);
+    let content = row![
+        column![
+            text(title).size(16).color(MUTED_COLOR),
+            text(status).size(14).color(status_color),
+        ]
+        .spacing(4),
+        space().width(Length::Fill),
+        switch,
+    ]
+    .align_y(Alignment::Center);
+    card(content, highlighted)
+}
+
+fn boot_sound_section(app: &App) -> El<'_> {
+    firmware_section(
+        "Âm thanh khởi động",
+        app.boot_sound_supported,
+        app.boot_sound,
+        app.daemon_online,
+        app.current_row() == StateRow::BootSound,
+        UiAction::SetBootSound,
+    )
+}
+
+fn mcu_powersave_section(app: &App) -> El<'_> {
+    firmware_section(
+        "Tiết kiệm nguồn MCU",
+        app.mcu_powersave_supported,
+        app.mcu_powersave,
+        app.daemon_online,
+        app.current_row() == StateRow::McuPowersave,
+        UiAction::SetMcuPowersave,
+    )
+}
+
 fn charge_section(app: &App) -> El<'_> {
     let highlighted = app.current_row() == StateRow::Charge;
     let supported = app.charge_limit != 0;
@@ -1500,8 +1828,9 @@ fn charge_section(app: &App) -> El<'_> {
 
 fn actions_section(app: &App) -> El<'_> {
     let save_row = app.current_row() == StateRow::SavePreset;
-    let add_row = app.current_row() == StateRow::AddPreset;
-    let delete_row = app.current_row() == StateRow::DeletePreset;
+    let actions_focused = app.current_row() == StateRow::PresetActions;
+    let add_row = actions_focused && app.preset_action_selected == 0;
+    let delete_row = actions_focused && app.preset_action_selected == 1;
 
     let selected_name = app
         .presets
@@ -1879,8 +2208,14 @@ pub fn view(ui: &Ui) -> El<'_> {
             items.push(mic_section(app));
             items.push(refresh_rate_section(app));
             items.push(vrr_section(app));
+            items.push(rotation_section(app));
+            if app.display.rotation_pending {
+                items.push(rotation_confirm_section(app));
+            }
             items.push(wifi_section(app));
             items.push(bluetooth_section(app));
+            items.push(input_mode_section(app));
+            items.push(mangohud_section(app));
             items.push(tools_section(app));
         }
         Tab::Performance => {
@@ -1899,6 +2234,13 @@ pub fn view(ui: &Ui) -> El<'_> {
             items.push(charge_section(app));
             items.push(ac_policy_section(app));
             items.push(screen_section(app));
+            items.push(rgb_section(app));
+            if app.rgb_available {
+                items.push(rgb_color_section(app));
+                items.push(rgb_brightness_section(app));
+            }
+            items.push(boot_sound_section(app));
+            items.push(mcu_powersave_section(app));
             items.push(power_section(app));
             items.push(telemetry_section(app));
         }

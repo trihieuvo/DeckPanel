@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use deckpanel_core::Sysfs;
+use deckpanel_core::{FirmwareOption, Sysfs};
 use deckpanel_ipc::{BUS_NAME, OBJECT_PATH};
 
 const BINARIES: [&str; 4] = [
@@ -79,6 +79,8 @@ pub struct Facts {
     pub sysfs_cpu_boost: bool,
     pub sysfs_backlight: bool,
     pub sysfs_charge_limit: bool,
+    pub sysfs_rgb: bool,
+    pub sysfs_firmware: bool,
     pub wpctl: bool,
     pub pactl: bool,
     pub kscreen_doctor: bool,
@@ -114,6 +116,8 @@ impl Default for Facts {
             sysfs_cpu_boost: false,
             sysfs_backlight: false,
             sysfs_charge_limit: false,
+            sysfs_rgb: false,
+            sysfs_firmware: false,
             wpctl: false,
             pactl: false,
             kscreen_doctor: false,
@@ -308,6 +312,16 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
             "sysfs giới hạn sạc",
             facts.sysfs_charge_limit,
             "kiểm tra pin BAT* có charge_control_end_threshold",
+        ),
+        (
+            "sysfs RGB",
+            facts.sysfs_rgb,
+            "kiểm tra LED ally:rgb:joystick_rings (driver asus_rog_ally)",
+        ),
+        (
+            "sysfs firmware",
+            facts.sysfs_firmware,
+            "kiểm tra boot_sound/mcu_powersave trong asus-armoury",
         ),
     ];
     for (name, present, fix) in sysfs_checks {
@@ -617,6 +631,10 @@ pub fn gather(session_bus: bool, sysfs_root: &Path) -> Facts {
         sysfs_cpu_boost: sysfs.cpu_boost_supported(),
         sysfs_backlight: sysfs.backlight().is_some(),
         sysfs_charge_limit: sysfs.charge_limit().is_ok(),
+        sysfs_rgb: sysfs.rgb_supported(),
+        sysfs_firmware: FirmwareOption::ALL
+            .iter()
+            .any(|option| sysfs.firmware_supported(*option)),
         wpctl: command_in_path("wpctl"),
         pactl: command_in_path("pactl"),
         kscreen_doctor: command_in_path("kscreen-doctor"),
@@ -670,6 +688,8 @@ mod tests {
             sysfs_cpu_boost: true,
             sysfs_backlight: true,
             sysfs_charge_limit: true,
+            sysfs_rgb: true,
+            sysfs_firmware: true,
             wpctl: true,
             pactl: true,
             kscreen_doctor: true,
@@ -702,7 +722,7 @@ mod tests {
         let checks = evaluate(&healthy());
         assert!(checks.iter().all(|check| check.status == CheckStatus::Ok));
         assert!(!has_errors(&checks));
-        assert_eq!(checks.len(), 17);
+        assert_eq!(checks.len(), 19);
     }
 
     #[test]
@@ -742,6 +762,8 @@ mod tests {
         facts.kscreen_doctor = false;
         facts.sysfs_fan_curve = false;
         facts.sysfs_backlight = false;
+        facts.sysfs_rgb = false;
+        facts.sysfs_firmware = false;
         facts.power_profiles_daemon = Some(false);
         facts.steamos_manager_user = Some(true);
         facts.usr_local_bin = BINARIES.iter().map(|b| (*b).to_owned()).collect();
@@ -757,6 +779,8 @@ mod tests {
             "kscreen-doctor",
             "sysfs quạt",
             "sysfs đèn nền",
+            "sysfs RGB",
+            "sysfs firmware",
             "power-profiles-daemon",
             "steamos-manager",
             "bản cài trùng",

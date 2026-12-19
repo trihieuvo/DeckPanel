@@ -5,8 +5,8 @@ use std::{
 
 use super::{
     ADJUST_SUPPRESS, COMMAND_TIMEOUT, QuickBackend, QuickCommand, QuickEvent, QuickSnapshot,
-    RadioKind, RadioState, TRANSITION_TIMEOUT, VOLUME_DEBOUNCE, VrrPolicy, WRITE_INTERVAL,
-    WorkerInput,
+    ROTATION_CONFIRM_TIMEOUT, RadioKind, RadioState, TRANSITION_TIMEOUT, VOLUME_DEBOUNCE,
+    Rotation, VrrPolicy, WRITE_INTERVAL, WorkerInput,
 };
 
 /// Folds rapid edits down to the latest value and spaces writes by [`WRITE_INTERVAL`].
@@ -51,6 +51,13 @@ impl<T: Copy> LatestWrite<T> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PendingRotation {
+    original: Rotation,
+    current: Rotation,
+    deadline: Instant,
+}
+
 pub(super) struct Worker {
     backend: Box<dyn QuickBackend>,
     emit: Box<dyn FnMut(QuickEvent) + Send>,
@@ -67,6 +74,7 @@ pub(super) struct Worker {
     bluetooth_busy_until: Option<Instant>,
     wifi_token: u64,
     bluetooth_token: u64,
+    pub(super) rotation_pending: Option<PendingRotation>,
 }
 
 impl Worker {
@@ -80,6 +88,7 @@ impl Worker {
         let audio_outputs = backend.audio_outputs();
         let mic_muted = backend.mic_muted();
         let display = backend.display();
+        let mangohud = backend.mangohud();
         let wifi = backend.wifi();
         let bluetooth = backend.bluetooth();
         let snapshot = QuickSnapshot {
@@ -89,6 +98,7 @@ impl Worker {
             audio_outputs,
             mic_muted,
             display,
+            mangohud,
             wifi,
             bluetooth,
         };
@@ -108,6 +118,7 @@ impl Worker {
             bluetooth_busy_until: None,
             wifi_token: 0,
             bluetooth_token: 0,
+            rotation_pending: None,
         }
     }
 
@@ -184,7 +195,8 @@ impl Worker {
     }
 
     fn refresh_display(&mut self, force: bool) {
-        let display = self.backend.display();
+        let mut display = self.backend.display();
+        display.rotation_pending = self.rotation_pending.is_some();
         let mut next = self.snapshot.clone().unwrap_or_default();
         next.display = display;
         self.set_snapshot(next, force);
@@ -206,6 +218,90 @@ impl Worker {
             Err(error) => {
                 self.emit(QuickEvent::Notice(format!("VRR: {error}")));
                 self.refresh_display(true);
+            }
+        }
+    }
+
+    fn set_rotation(&mut self, rotation: Rotation, now: Instant) {
+        let Some(display) = self.snapshot.as_ref().map(|snapshot| &snapshot.display) else {
+            return;
+        };
+        if !display.available || display.rotation.is_none() {
+            return;
+        }
+        let current = display.rotation.unwrap_or(Rotation::Normal);
+        let original = self
+            .rotation_pending
+            .map_or(current, |pending| pending.original);
+        if self.rotation_pending.is_none() && current == rotation {
+            return;
+        }
+        match self.backend.set_rotation(rotation) {
+            Ok(()) => {
+                self.rotation_pending = if rotation == original {
+                    None
+                } else {
+                    Some(PendingRotation {
+                        original,
+                        current: rotation,
+                        deadline: now + ROTATION_CONFIRM_TIMEOUT,
+                    })
+                };
+                self.refresh_display(false);
+            }
+            Err(error) => {
+                self.emit(QuickEvent::Notice(format!("Xoay màn hình: {error}")));
+                self.refresh_display(true);
+            }
+        }
+    }
+
+    fn confirm_rotation(&mut self) {
+        if self.rotation_pending.take().is_some() {
+            self.refresh_display(false);
+        }
+    }
+
+    fn revert_rotation(&mut self, now: Instant) {
+        let Some(pending) = self.rotation_pending.take() else {
+            return;
+        };
+        if pending.current != pending.original {
+            match self.backend.set_rotation(pending.original) {
+                Ok(()) => self.emit(QuickEvent::Notice(
+                    "Đã trả lại hướng màn hình cũ do không xác nhận".into(),
+                )),
+                Err(error) => self.emit(QuickEvent::Notice(format!(
+                    "Không trả lại được hướng màn hình: {error}"
+                ))),
+            }
+        }
+        self.refresh_display(true);
+        let _ = now;
+    }
+
+    fn refresh_mangohud(&mut self, force: bool) {
+        let mangohud = self.backend.mangohud();
+        let mut next = self.snapshot.clone().unwrap_or_default();
+        next.mangohud = mangohud;
+        self.set_snapshot(next, force);
+    }
+
+    fn set_mangohud_visible(&mut self, visible: bool) {
+        if !self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.mangohud.available)
+        {
+            return;
+        }
+        match self.backend.set_mangohud_visible(visible) {
+            Ok(()) => {
+                self.update_snapshot(|snapshot| snapshot.mangohud.visible = visible);
+            }
+            Err(error) => {
+                self.emit(QuickEvent::Notice(format!("MangoHud: {error}")));
+                self.refresh_mangohud(true);
             }
         }
     }
@@ -259,6 +355,9 @@ impl Worker {
             QuickCommand::SetMicMute(muted) => self.set_mic_mute(muted),
             QuickCommand::SetRefreshRate(hz) => self.set_refresh_rate(hz),
             QuickCommand::SetVrr(policy) => self.set_vrr(policy),
+            QuickCommand::SetRotation(rotation) => self.set_rotation(rotation, now),
+            QuickCommand::ConfirmRotation => self.confirm_rotation(),
+            QuickCommand::SetMangoHudVisible(visible) => self.set_mangohud_visible(visible),
             QuickCommand::SetWifi(enabled) => self.request_radio(RadioKind::Wifi, enabled, now),
             QuickCommand::SetBluetooth(enabled) => {
                 self.request_radio(RadioKind::Bluetooth, enabled, now)
@@ -408,6 +507,12 @@ impl Worker {
     }
 
     pub(super) fn process_due(&mut self, now: Instant) {
+        if self
+            .rotation_pending
+            .is_some_and(|pending| now >= pending.deadline)
+        {
+            self.revert_rotation(now);
+        }
         if let Some(percent) = self.brightness_write.take_due(now, WRITE_INTERVAL) {
             match self.backend.set_brightness(percent) {
                 Ok(()) => self.update_snapshot(|snapshot| snapshot.brightness = Some(percent)),
@@ -497,6 +602,7 @@ impl Worker {
             self.volume_read_due,
             self.wifi_busy_until,
             self.bluetooth_busy_until,
+            self.rotation_pending.map(|pending| pending.deadline),
         ]
         .into_iter()
         .flatten()
@@ -531,8 +637,16 @@ impl Worker {
         }
     }
 
-    fn shutdown(&mut self) {
+    pub(super) fn shutdown(&mut self) {
         self.flush_writes(Instant::now() + COMMAND_TIMEOUT);
+        // Closing the panel without confirming represents a rejection: return
+        // the old orientation immediately so a closed panel can never leave
+        // the built-in display rotated.
+        if let Some(pending) = self.rotation_pending.take()
+            && pending.current != pending.original
+        {
+            let _ = self.backend.set_rotation(pending.original);
+        }
         self.backend.shutdown();
         self.emit(QuickEvent::ShutdownComplete);
     }

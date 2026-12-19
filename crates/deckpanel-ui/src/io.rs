@@ -645,22 +645,25 @@ impl WorkerState {
             Ok(state) => {
                 self.daemon_ok = true;
                 self.emit(Message::DaemonState(state));
-                let extra = match self.proxy_or_connect() {
-                    Ok(proxy) => (
-                        zbus::block_on(proxy.get_fan_state()).ok(),
-                        zbus::block_on(proxy.get_ac_policy()).ok(),
-                        zbus::block_on(proxy.get_tuning_state()).ok(),
-                    ),
-                    Err(_) => (None, None, None),
-                };
-                if let Some(fan) = extra.0 {
-                    self.emit(Message::FanState(fan));
-                }
-                if let Some(policy) = extra.1 {
-                    self.emit(Message::AcPolicy(policy));
-                }
-                if let Some(tuning) = extra.2 {
-                    self.emit(Message::TuningState(tuning));
+                if let Ok(proxy) = self.proxy_or_connect() {
+                    if let Ok(fan) = zbus::block_on(proxy.get_fan_state()) {
+                        self.emit(Message::FanState(fan));
+                    }
+                    if let Ok(policy) = zbus::block_on(proxy.get_ac_policy()) {
+                        self.emit(Message::AcPolicy(policy));
+                    }
+                    if let Ok(tuning) = zbus::block_on(proxy.get_tuning_state()) {
+                        self.emit(Message::TuningState(tuning));
+                    }
+                    if let Ok(rgb) = zbus::block_on(proxy.get_rgb_state()) {
+                        self.emit(Message::RgbState(rgb));
+                    }
+                    if let Ok(firmware) = zbus::block_on(proxy.get_firmware_state()) {
+                        self.emit(Message::FirmwareState(firmware));
+                    }
+                    if let Ok(mode) = zbus::block_on(proxy.get_input_mode()) {
+                        self.emit(Message::InputMode(mode));
+                    }
                 }
                 self.maybe_enable_intercept();
             }
@@ -803,6 +806,19 @@ impl WorkerState {
             }
             IoCommand::SetGpuClock(mhz) => self.call(|proxy| {
                 zbus::block_on(proxy.set_gpu_clock(mhz)).map(|_| ())
+            }),
+            IoCommand::SetRgb {
+                enabled,
+                color,
+                brightness,
+            } => self.call(|proxy| {
+                zbus::block_on(proxy.set_rgb(enabled, color, brightness))
+            }),
+            IoCommand::SetFirmware(option, enabled) => self.call(|proxy| {
+                zbus::block_on(proxy.set_firmware_option(option.as_str(), enabled))
+            }),
+            IoCommand::SetInputMode(mouse) => self.call(|proxy| {
+                zbus::block_on(proxy.set_input_mode(if mouse { "mouse" } else { "gamepad" }))
             }),
             IoCommand::SetAcPolicy {
                 enabled,

@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use deckpanel_ipc::{AcPolicyDto, FanStateDto, InhibitorDto, PresetDto, State, TuningStateDto};
+use deckpanel_ipc::{
+    AcPolicyDto, FanStateDto, FirmwareStateDto, InhibitorDto, InputModeDto, PresetDto,
+    RgbStateDto, State, TuningStateDto,
+};
 use zbus::message::Header;
 
 use crate::service::Service;
@@ -182,5 +185,53 @@ impl DaemonInterface {
     ) -> zbus::fdo::Result<u32> {
         let sender = sender_of(&header)?;
         Ok(self.service.set_gpu_clock(&sender, mhz).await?)
+    }
+
+    async fn get_rgb_state(&self) -> zbus::fdo::Result<RgbStateDto> {
+        Ok(self.service.get_rgb_state().await?)
+    }
+
+    async fn set_rgb(
+        &self,
+        enabled: bool,
+        color: u32,
+        brightness: u8,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let sender = sender_of(&header)?;
+        Ok(self
+            .service
+            .set_rgb(&sender, enabled, color, brightness)
+            .await?)
+    }
+
+    async fn get_firmware_state(&self) -> zbus::fdo::Result<FirmwareStateDto> {
+        Ok(self.service.get_firmware_state().await?)
+    }
+
+    async fn set_firmware_option(
+        &self,
+        option: &str,
+        enabled: bool,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let sender = sender_of(&header)?;
+        Ok(self
+            .service
+            .set_firmware_option(&sender, option, enabled)
+            .await?)
+    }
+
+    async fn get_input_mode(&self) -> zbus::fdo::Result<InputModeDto> {
+        Ok(self.service.get_input_mode().await?)
+    }
+
+    async fn set_input_mode(
+        &self,
+        mode: &str,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let sender = sender_of(&header)?;
+        Ok(self.service.set_input_mode(&sender, mode).await?)
     }
 }

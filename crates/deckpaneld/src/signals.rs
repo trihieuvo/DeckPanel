@@ -243,6 +243,9 @@ async fn watch_prepare_for_sleep_once(service: &Service, conn: &Connection) -> z
         if let Err(err) = restore {
             eprintln!("deckpaneld: restoring settings after resume failed: {err}");
         }
+        if let Err(err) = service.reset_input_mode().await {
+            eprintln!("deckpaneld: resetting input mode after resume failed: {err}");
+        }
         if let Err(err) = service.rearm_intercept().await {
             eprintln!("deckpaneld: restoring input intercept after resume failed: {err}");
         }

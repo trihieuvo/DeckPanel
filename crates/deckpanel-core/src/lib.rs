@@ -14,6 +14,10 @@ mod fan;
 pub use fan::*;
 mod tuning;
 pub use tuning::*;
+mod rgb;
+pub use rgb::*;
+mod firmware;
+pub use firmware::*;
 
 /// The three power limits: sustained, short boost, instant boost.
 pub const LIMITS: [&str; 3] = ["ppt_pl1_spl", "ppt_pl2_sppt", "ppt_pl3_fppt"];
@@ -225,6 +229,9 @@ pub struct Config {
     /// Last GPU clock lock in MHz; `None` means automatic.
     #[serde(default)]
     pub gpu_clock_mhz: Option<u32>,
+    /// RGB joystick rings; `None` means never configured (leave hardware alone).
+    #[serde(default)]
+    pub rgb: Option<RgbConfig>,
 }
 
 const MAX_PRESET_NAME_CHARS: usize = 24;
@@ -264,6 +271,7 @@ impl Default for Config {
             ac_policy: AcPolicyConfig::default(),
             cpu_boost: None,
             gpu_clock_mhz: None,
+            rgb: None,
         }
     }
 }
@@ -281,6 +289,7 @@ impl Config {
         })?;
         // A hand-edited config must still respect the hard thermal safety floor.
         config.fan.sanitize();
+        config.rgb = config.rgb.map(|rgb| rgb.sanitize());
         Ok(config)
     }
 
@@ -294,6 +303,7 @@ impl Config {
 
         let mut safe = self.clone();
         safe.fan.sanitize();
+        safe.rgb = safe.rgb.map(|rgb| rgb.sanitize());
         let text = toml::to_string(&safe).map_err(|err| {
             io::Error::new(
                 io::ErrorKind::InvalidData,

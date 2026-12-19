@@ -44,7 +44,9 @@ Armoury Crate (bấm ngắn, InputPlumber gọi là `QuickAccess`) mở và đó
 
 ## Để sau
 
-- Đường cong quạt, độ sáng, âm lượng, đèn cần analog, tự đổi mức khi cắm sạc.
+- Hiệu ứng RGB theo từng vùng (hiện là một màu cho cả 4 vùng) và hẹn giờ tắt đèn.
+- Chọn target/profile InputPlumber khác cho từng game hoặc lưu chế độ theo ứng dụng.
+- Mở rộng xoay màn hình cho màn ngoài và phản chiếu nếu cách ly được rủi ro modeset.
 
 ## Đã thử trên máy thật (19/12/2026)
 
@@ -58,6 +60,12 @@ Armoury Crate (bấm ngắn, InputPlumber gọi là `QuickAccess`) mở và đó
 - Ngủ rồi dậy: preset đang chọn có được áp lại.
 - Đổi chế độ điện có xoá TDP không; `steamos-manager` có ghi đè không.
 - Cảm ứng trên màn hình máy; thời gian mở.
+- Đèn RGB: đổi màu/độ sáng bằng `deckpanelctl rgb` hoặc UI, khởi động/ngủ dậy áp lại.
+- Công tắc firmware `boot-sound` và `mcu-powersave` trong tab Hệ thống.
+- Xoay eDP trái/phải/ngược: bấm xác nhận trong 10 giây và trường hợp không xác nhận.
+- Chế độ chuột + phím: nút Armoury mở bảng, D-pad/A/B điều hướng bảng, trả về tay cầm
+  bằng UI hoặc `deckpanelctl input-mode gamepad`, và trả về khi dừng agent/ngủ dậy.
+- MangoHud: bật/tắt hiện overlay trong game chạy kèm MangoHud.
 
 ## Lưu ý build
 
@@ -123,3 +131,24 @@ Một dòng `Row::Power` ở cuối bảng (sau Screen): `Ngủ | Khởi động
 ## 7 tính năng tiếp theo
 
 Thiết kế chi tiết: [THIET-KE-7-TINH-NANG.md](THIET-KE-7-TINH-NANG.md). Làm theo thứ tự gói G1..G7.
+
+
+## Đèn RGB, tuỳ chọn firmware, xoay màn hình, chuột + phím, MangoHud
+
+- **RGB** (`class/leds/ally:rgb:joystick_rings`): daemon ghi `multi_intensity` (4 số thập
+  phân 0xRRGGBB cho 4 vùng) và `brightness` 0..255 dưới khoá phần cứng sẵn có.
+  `Config.rgb: Option<RgbConfig>`: `None` = chưa từng chỉnh, mọi đường restore bỏ qua
+  để không đụng đèn; daemon áp lại cấu hình sau khởi động và sau ngủ dậy. Đường dẫn
+  LED và firmware-attributes đều là symlink vào `/sys/devices`, nằm trong
+  `ReadWritePaths=/sys/devices` của unit.
+- **Firmware**: `boot_sound`/`mcu_powersave` đọc/ghi qua daemon, không lưu config.
+- **Xoay màn hình**: chỉ eDP/LVDS/DSI, qua `DisplayBackend`/`kscreen-doctor`; xoay xong
+  chờ xác nhận 10 giây, quá hạn tự trả hướng cũ; đóng bảng khi chưa xác nhận cũng trả
+  hướng cũ. Màn ngoài không có nút xoay.
+- **InputPlumber**: profile riêng có cả mapping chuột/WASD lẫn `ui_up/down/left/right/accept/back/l1/r1`
+  và `ui_quick`; daemon lưu target id + profile path trước khi đổi, rollback khi lỗi,
+  trả lại đúng target/profile cũ khi thoát/ngủ/dừng/agent mất kết nối, và dọn profile
+  riêng còn sót khi khởi động. Không lưu chế độ vào config.
+- **MangoHud**: sửa `~/.config/MangoHud/MangoHud.conf` ở phía UI, chỉ thêm/bỏ dòng
+  `no_display`, giữ nguyên dòng khác, ghi file tạm cùng thư mục rồi rename; backend giả
+  tự bật khi có `--session-bus` hoặc `--sysfs-root != /sys` nên test không chạm file thật.

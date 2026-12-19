@@ -3,6 +3,7 @@ mod desktop;
 mod display;
 mod input;
 mod io;
+mod mangohud;
 mod message;
 mod quick;
 mod runtime;

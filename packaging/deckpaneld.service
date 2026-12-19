@@ -15,8 +15,9 @@ PrivateTmp=yes
 PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX
 ProtectKernelTunables=yes
-# Both of the above make sysfs read-only; reopen only the trees holding the settings
-# (the /sys/class entries the daemon writes are links into /sys/devices).
+# Both of the above make sysfs read-only; reopen only the trees holding the settings.
+# The /sys/class entries the daemon writes (firmware-attributes, power_supply and
+# ally:rgb:joystick_rings) are links into /sys/devices, so they are writable here.
 ReadWritePaths=/sys/devices /sys/firmware/acpi
 
 [Install]

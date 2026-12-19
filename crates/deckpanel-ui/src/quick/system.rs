@@ -10,7 +10,8 @@ use std::{
 
 use deckpanel_core::{RfkillState, Sysfs, brightness_to_percent, brightness_to_raw};
 
-use crate::display::{DisplayBackend, DisplayState, KScreenBackend, VrrPolicy};
+use crate::display::{DisplayBackend, DisplayState, KScreenBackend, Rotation, VrrPolicy};
+use crate::mangohud::{self, MangoHudState};
 use futures_util::{
     StreamExt,
     future::{Either, poll_fn, select},
@@ -1329,6 +1330,22 @@ impl QuickBackend for SystemBackend {
 
     fn set_vrr(&mut self, policy: VrrPolicy) -> Result<(), String> {
         self.display.set_vrr(policy)
+    }
+
+    fn set_rotation(&mut self, rotation: Rotation) -> Result<(), String> {
+        self.display.set_rotation(rotation)
+    }
+
+    fn mangohud(&mut self) -> MangoHudState {
+        mangohud::config_path()
+            .map(|path| mangohud::state_at(&path))
+            .unwrap_or_default()
+    }
+
+    fn set_mangohud_visible(&mut self, visible: bool) -> Result<(), String> {
+        let path = mangohud::config_path()
+            .ok_or_else(|| "không tìm thấy thư mục cấu hình MangoHud".to_owned())?;
+        mangohud::set_visible_at(&path, visible)
     }
 
     fn wifi(&mut self) -> RadioState {

@@ -3,8 +3,13 @@ mod doctor;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use deckpanel_core::{CHARGE_LIMIT_RANGE, FAN_TEMPS, FanMode, Profile, Sysfs};
-use deckpanel_ipc::{AcPolicyDto, DaemonProxy, FanStateDto, PresetDto, State, TuningStateDto};
+use deckpanel_core::{
+    CHARGE_LIMIT_RANGE, FAN_TEMPS, FanMode, FirmwareOption, Profile, Sysfs, parse_rgb_preset,
+};
+use deckpanel_ipc::{
+    AcPolicyDto, DaemonProxy, FanStateDto, FirmwareStateDto, InputModeDto, PresetDto,
+    RgbStateDto, State, TuningStateDto,
+};
 use zbus::Connection;
 
 const HELP: &str = "\
@@ -29,6 +34,14 @@ Lệnh:
   cpu-boost <on|off>                              Bật/tắt CPU Boost
   gpu-clock                                       Xem khoá xung GPU
   gpu-clock <auto|MHz>                            Tự động hoặc khoá xung (MHz)
+  rgb                                             Xem đèn RGB
+  rgb <on|off>                                    Bật/tắt đèn RGB
+  rgb color <tên|RRGGBB>                          Đổi màu (trang, do, xanh-la, xanh-duong, tim, cam)
+  rgb brightness <1-100>                          Đặt độ sáng RGB (%)
+  firmware                                        Xem công tắc firmware
+  firmware <boot-sound|mcu-powersave> <on|off>    Bật/tắt tuỳ chọn firmware
+  input-mode                                      Xem chế độ tay cầm / chuột + phím
+  input-mode <gamepad|mouse>                      Đổi chế độ (gamepad = trả về tay cầm)
   preset list                                    Liệt kê preset
   preset apply <name>                             Áp dụng preset
   preset save <name> <spl> <sppt> <fppt> <profile>
@@ -61,6 +74,9 @@ enum Command {
     Ac(AcCommand),
     CpuBoost(Option<bool>),
     GpuClock(Option<u32>),
+    Rgb(RgbCommand),
+    Firmware(Option<(FirmwareOption, bool)>),
+    InputMode(Option<String>),
     Preset(PresetCommand),
 }
 
@@ -69,6 +85,14 @@ enum FanCommand {
     Show,
     Mode(FanMode),
     Curve([(u8, u8); 8]),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RgbCommand {
+    Show,
+    Enabled(bool),
+    Color(u32),
+    Brightness(u8),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,6 +323,68 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
             };
             Command::GpuClock(command)
         }
+        "rgb" => {
+            let command = match rest.as_slice() {
+                [_] => RgbCommand::Show,
+                [_, value] if value == "on" => RgbCommand::Enabled(true),
+                [_, value] if value == "off" => RgbCommand::Enabled(false),
+                [_, sub, value] if sub == "color" => RgbCommand::Color(
+                    parse_rgb_preset(value)
+                        .ok_or_else(|| format!("màu RGB không hợp lệ: {value}"))?,
+                ),
+                [_, sub, value] if sub == "brightness" => {
+                    let percent = value.parse::<u8>().map_err(|_| {
+                        format!("độ sáng RGB phải là số nguyên 1..=100: {value}")
+                    })?;
+                    if !(1..=100).contains(&percent) {
+                        return Err(format!("độ sáng RGB phải nằm trong 1..=100: {value}"));
+                    }
+                    RgbCommand::Brightness(percent)
+                }
+                _ => {
+                    return Err(
+                        "cách dùng: rgb [on|off|color <tên|RRGGBB>|brightness <1-100>]".to_owned(),
+                    );
+                }
+            };
+            Command::Rgb(command)
+        }
+        "firmware" => {
+            let command = match rest.as_slice() {
+                [_] => None,
+                [_, option, value] => {
+                    let option: FirmwareOption = option
+                        .parse()
+                        .map_err(|_| format!("tuỳ chọn firmware không hợp lệ: {option}"))?;
+                    let enabled = match value.as_str() {
+                        "on" => true,
+                        "off" => false,
+                        _ => {
+                            return Err(
+                                "cách dùng: firmware [boot-sound|mcu-powersave on|off]".to_owned(),
+                            );
+                        }
+                    };
+                    Some((option, enabled))
+                }
+                _ => {
+                    return Err(
+                        "cách dùng: firmware [boot-sound|mcu-powersave on|off]".to_owned(),
+                    );
+                }
+            };
+            Command::Firmware(command)
+        }
+        "input-mode" => {
+            let command = match rest.as_slice() {
+                [_] => None,
+                [_, mode] if mode == "gamepad" || mode == "mouse" => Some(mode.clone()),
+                _ => {
+                    return Err("cách dùng: input-mode [gamepad|mouse]".to_owned());
+                }
+            };
+            Command::InputMode(command)
+        }
         "preset" => {
             if rest.len() < 2 {
                 return Err("cách dùng: preset list|apply|save|delete ...".to_owned());
@@ -453,6 +539,42 @@ fn print_gpu_clock(state: &TuningStateDto) {
         println!("GPU clock: tự động");
     }
     println!("GPU range: {}–{} MHz", state.gpu_min_mhz, state.gpu_max_mhz);
+}
+
+fn print_rgb_state(state: &RgbStateDto) {
+    if !state.available {
+        println!("RGB: không có LED RGB");
+        return;
+    }
+    println!("RGB: {}", if state.enabled { "bật" } else { "tắt" });
+    println!("Màu RGB: #{:06X}", state.color & 0x00FF_FFFF);
+    println!("Độ sáng RGB: {}%", state.brightness);
+}
+
+fn print_firmware_state(state: &FirmwareStateDto) {
+    let show = |label: &str, supported: bool, enabled: bool| {
+        if !supported {
+            println!("{label}: không hỗ trợ");
+        } else {
+            println!("{label}: {}", if enabled { "bật" } else { "tắt" });
+        }
+    };
+    show("Âm thanh khởi động", state.boot_sound_supported, state.boot_sound);
+    show(
+        "Tiết kiệm nguồn MCU",
+        state.mcu_powersave_supported,
+        state.mcu_powersave,
+    );
+}
+
+fn print_input_mode(mode: &InputModeDto) {
+    if !mode.available {
+        println!("Chế độ tay cầm: không hỗ trợ InputPlumber");
+    } else if mode.mode == "mouse" {
+        println!("Chế độ tay cầm: chuột + phím");
+    } else {
+        println!("Chế độ tay cầm: gamepad");
+    }
 }
 
 fn print_ac_policy(policy: &AcPolicyDto) {
@@ -649,6 +771,88 @@ async fn run(cli: &Cli) -> Result<(), String> {
                     println!("GPU clock: tự động");
                 } else {
                     println!("GPU clock: khoá {applied} MHz");
+                }
+            }
+        },
+        Command::Rgb(cmd) => match cmd {
+            RgbCommand::Show => {
+                let state = proxy
+                    .get_rgb_state()
+                    .await
+                    .map_err(|e| format!("không đọc được trạng thái RGB: {}", one_line(e)))?;
+                print_rgb_state(&state);
+            }
+            RgbCommand::Enabled(enabled) => {
+                let state = proxy
+                    .get_rgb_state()
+                    .await
+                    .map_err(|e| format!("không đọc được trạng thái RGB: {}", one_line(e)))?;
+                proxy
+                    .set_rgb(*enabled, state.color, state.brightness)
+                    .await
+                    .map_err(|e| format!("không đặt được đèn RGB: {}", one_line(e)))?;
+                println!("RGB: {}", if *enabled { "bật" } else { "tắt" });
+            }
+            RgbCommand::Color(color) => {
+                let state = proxy
+                    .get_rgb_state()
+                    .await
+                    .map_err(|e| format!("không đọc được trạng thái RGB: {}", one_line(e)))?;
+                proxy
+                    .set_rgb(state.enabled, *color, state.brightness)
+                    .await
+                    .map_err(|e| format!("không đặt được màu RGB: {}", one_line(e)))?;
+                println!("Màu RGB: #{color:06X}");
+            }
+            RgbCommand::Brightness(percent) => {
+                let state = proxy
+                    .get_rgb_state()
+                    .await
+                    .map_err(|e| format!("không đọc được trạng thái RGB: {}", one_line(e)))?;
+                proxy
+                    .set_rgb(state.enabled, state.color, *percent)
+                    .await
+                    .map_err(|e| format!("không đặt được độ sáng RGB: {}", one_line(e)))?;
+                println!("Độ sáng RGB: {percent}%");
+            }
+        },
+        Command::Firmware(change) => match change {
+            None => {
+                let state = proxy
+                    .get_firmware_state()
+                    .await
+                    .map_err(|e| format!("không đọc được công tắc firmware: {}", one_line(e)))?;
+                print_firmware_state(&state);
+            }
+            Some((option, enabled)) => {
+                proxy
+                    .set_firmware_option(option.as_str(), *enabled)
+                    .await
+                    .map_err(|e| format!("không đặt được công tắc firmware: {}", one_line(e)))?;
+                println!(
+                    "{}: {}",
+                    option.cli_name(),
+                    if *enabled { "bật" } else { "tắt" }
+                );
+            }
+        },
+        Command::InputMode(change) => match change {
+            None => {
+                let mode = proxy
+                    .get_input_mode()
+                    .await
+                    .map_err(|e| format!("không đọc được chế độ tay cầm: {}", one_line(e)))?;
+                print_input_mode(&mode);
+            }
+            Some(mode) => {
+                proxy
+                    .set_input_mode(mode)
+                    .await
+                    .map_err(|e| format!("không đặt được chế độ tay cầm: {}", one_line(e)))?;
+                if mode == "mouse" {
+                    println!("Chế độ tay cầm: chuột + phím");
+                } else {
+                    println!("Chế độ tay cầm: gamepad");
                 }
             }
         },
@@ -872,6 +1076,67 @@ mod tests {
         assert!(parse(&["gpu-clock", "-1"]).is_err());
         assert!(parse(&["gpu-clock", "fast"]).is_err());
         assert!(parse(&["gpu-clock", "100", "200"]).is_err());
+    }
+
+    #[test]
+    fn rgb_commands() {
+        assert_eq!(ok(&["rgb"]).command, Command::Rgb(RgbCommand::Show));
+        assert_eq!(
+            ok(&["rgb", "on"]).command,
+            Command::Rgb(RgbCommand::Enabled(true))
+        );
+        assert_eq!(
+            ok(&["rgb", "off"]).command,
+            Command::Rgb(RgbCommand::Enabled(false))
+        );
+        assert_eq!(
+            ok(&["rgb", "color", "red"]).command,
+            Command::Rgb(RgbCommand::Color(0xFF_00_00))
+        );
+        assert_eq!(
+            ok(&["rgb", "color", "#00FF00"]).command,
+            Command::Rgb(RgbCommand::Color(0x00_FF_00))
+        );
+        assert_eq!(
+            ok(&["rgb", "brightness", "75"]).command,
+            Command::Rgb(RgbCommand::Brightness(75))
+        );
+        assert!(parse(&["rgb", "maybe"]).is_err());
+        assert!(parse(&["rgb", "color", "nope"]).is_err());
+        assert!(parse(&["rgb", "brightness", "0"]).is_err());
+        assert!(parse(&["rgb", "brightness", "101"]).is_err());
+        assert!(parse(&["rgb", "on", "extra"]).is_err());
+    }
+
+    #[test]
+    fn firmware_commands() {
+        assert_eq!(ok(&["firmware"]).command, Command::Firmware(None));
+        assert_eq!(
+            ok(&["firmware", "boot-sound", "off"]).command,
+            Command::Firmware(Some((FirmwareOption::BootSound, false)))
+        );
+        assert_eq!(
+            ok(&["firmware", "mcu_powersave", "on"]).command,
+            Command::Firmware(Some((FirmwareOption::McuPowersave, true)))
+        );
+        assert!(parse(&["firmware", "nope", "on"]).is_err());
+        assert!(parse(&["firmware", "boot-sound", "maybe"]).is_err());
+        assert!(parse(&["firmware", "boot-sound"]).is_err());
+    }
+
+    #[test]
+    fn input_mode_commands() {
+        assert_eq!(ok(&["input-mode"]).command, Command::InputMode(None));
+        assert_eq!(
+            ok(&["input-mode", "gamepad"]).command,
+            Command::InputMode(Some("gamepad".into()))
+        );
+        assert_eq!(
+            ok(&["input-mode", "mouse"]).command,
+            Command::InputMode(Some("mouse".into()))
+        );
+        assert!(parse(&["input-mode", "other"]).is_err());
+        assert!(parse(&["input-mode", "gamepad", "extra"]).is_err());
     }
 
     #[test]

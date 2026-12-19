@@ -4,18 +4,19 @@
 use std::time::{Duration, Instant};
 
 use deckpanel_core::{
-    BatteryReading, BatteryStatus, FanMode, PowerLimit, Profile, Telemetry, Watts,
-    default_fan_custom_points, enforce_fan_safety, fan_safety_floor, valid_battery_time_secs,
+    BatteryReading, BatteryStatus, FanMode, FirmwareOption, PowerLimit, Profile,
+    RGB_PRESET_COLORS, Telemetry, Watts, default_fan_custom_points, enforce_fan_safety,
+    fan_safety_floor, valid_battery_time_secs,
 };
 use deckpanel_ipc::{
-    AcPolicyDto, FanStateDto, InhibitorDto, PowerAction, PresetDto, State as DaemonState,
-    TuningStateDto, is_update_inhibitor,
+    AcPolicyDto, FanStateDto, FirmwareStateDto, InhibitorDto, InputModeDto, PowerAction,
+    PresetDto, RgbStateDto, State as DaemonState, TuningStateDto, is_update_inhibitor,
 };
 
 use crate::{
     quick::{
         ADJUST_SUPPRESS, AudioOutput, DisplayState, QuickCommand, QuickSnapshot, RadioState,
-        VrrPolicy,
+        Rotation, VrrPolicy,
     },
     runtime::PostCloseAction,
     screen::{ScreenPref, is_builtin},
@@ -49,6 +50,13 @@ pub enum IoCommand {
     SetCustomFanCurve(Vec<(u8, u8)>),
     SetCpuBoost(bool),
     SetGpuClock(u32),
+    SetRgb {
+        enabled: bool,
+        color: u32,
+        brightness: u8,
+    },
+    SetFirmware(FirmwareOption, bool),
+    SetInputMode(bool),
     SetAcPolicy {
         enabled: bool,
         ac_preset: String,
@@ -125,6 +133,8 @@ pub enum UiAction {
     SetMicMute(bool),
     SetRefreshRate(u32),
     SetVrr(VrrPolicy),
+    SetRotation(Rotation),
+    ConfirmRotation,
     SetWifi(bool),
     SetBluetooth(bool),
     SetFanMode(FanMode),
@@ -134,6 +144,13 @@ pub enum UiAction {
     SetGpuMode(bool),
     SetGpuClock(u32),
     NudgeGpuClock(i32),
+    SetRgbEnabled(bool),
+    SetRgbColor(u32),
+    SetRgbBrightness(u8),
+    SetBootSound(bool),
+    SetMcuPowersave(bool),
+    SetInputMode(bool),
+    SetMangoHudVisible(bool),
     SetAcEnabled(bool),
     CycleAcPreset(bool, i32),
     OpenVirtualKeyboard,
@@ -150,8 +167,12 @@ pub enum Row {
     MicMute,
     RefreshRate,
     Vrr,
+    Rotation,
+    RotationConfirm,
     Wifi,
     Bluetooth,
+    InputMode,
+    MangoHud,
     Preset,
     Tdp,
     Spl,
@@ -163,13 +184,19 @@ pub enum Row {
     GpuClockValue,
     FanMode,
     FanCurve,
+    Rgb,
+    RgbColor,
+    RgbBrightness,
+    BootSound,
+    McuPowersave,
     Charge,
     AcPolicy,
     AcPreset,
     BatteryPreset,
     SavePreset,
-    AddPreset,
-    DeletePreset,
+    /// "Thêm preset" and "Xoá preset" share one line; left/right switches
+    /// between the two buttons.
+    PresetActions,
     Screen,
     Power,
     Tools,
@@ -203,6 +230,14 @@ struct PendingFan {
 #[derive(Debug, Clone)]
 struct PendingGpu {
     mhz: u32,
+    deadline: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct PendingRgb {
+    enabled: bool,
+    color: u32,
+    brightness: u8,
     deadline: Instant,
 }
 
@@ -249,6 +284,8 @@ pub struct App {
     pending_select_preset: Option<String>,
     /// Preset whose deletion waits for a second tap.
     pub confirm_delete: Option<String>,
+    /// 0 = "Thêm preset", 1 = "Xoá preset" inside [`Row::PresetActions`].
+    pub preset_action_selected: usize,
     pub profile: Profile,
     /// 0 when the battery has no charge threshold.
     pub charge_limit: u8,
@@ -293,6 +330,19 @@ pub struct App {
     pub gpu_max_mhz: u32,
     pending_gpu: Option<PendingGpu>,
     gpu_mode_selected: Option<bool>,
+    pub rgb_available: bool,
+    pub rgb_enabled: bool,
+    pub rgb_color: u32,
+    pub rgb_brightness: u8,
+    pending_rgb: Option<PendingRgb>,
+    pub boot_sound_supported: bool,
+    pub boot_sound: bool,
+    pub mcu_powersave_supported: bool,
+    pub mcu_powersave: bool,
+    pub input_mode_available: bool,
+    pub input_mouse_mode: bool,
+    pub mangohud_available: bool,
+    pub mangohud_visible: bool,
     pub ac_enabled: bool,
     pub ac_preset: String,
     pub battery_preset: String,
@@ -337,6 +387,7 @@ impl App {
             selected_preset: 0,
             pending_select_preset: None,
             confirm_delete: None,
+            preset_action_selected: 0,
             profile: Profile::Balanced,
             charge_limit: 0,
             watts: Watts::flat(15),
@@ -376,6 +427,19 @@ impl App {
             gpu_max_mhz: 0,
             pending_gpu: None,
             gpu_mode_selected: None,
+            rgb_available: false,
+            rgb_enabled: false,
+            rgb_color: 0xFF_FF_FF,
+            rgb_brightness: 50,
+            pending_rgb: None,
+            boot_sound_supported: false,
+            boot_sound: false,
+            mcu_powersave_supported: false,
+            mcu_powersave: false,
+            input_mode_available: false,
+            input_mouse_mode: false,
+            mangohud_available: false,
+            mangohud_visible: true,
             ac_enabled: false,
             ac_preset: String::new(),
             battery_preset: String::new(),
@@ -397,17 +461,28 @@ impl App {
 
     pub fn row_list(&self) -> Vec<Row> {
         match self.tab {
-            Tab::Quick => vec![
-                Row::Brightness,
-                Row::Volume,
-                Row::AudioOutput,
-                Row::MicMute,
-                Row::RefreshRate,
-                Row::Vrr,
-                Row::Wifi,
-                Row::Bluetooth,
-                Row::Tools,
-            ],
+            Tab::Quick => {
+                let mut rows = vec![
+                    Row::Brightness,
+                    Row::Volume,
+                    Row::AudioOutput,
+                    Row::MicMute,
+                    Row::RefreshRate,
+                    Row::Vrr,
+                    Row::Rotation,
+                ];
+                if self.display.rotation_pending {
+                    rows.push(Row::RotationConfirm);
+                }
+                rows.extend([
+                    Row::Wifi,
+                    Row::Bluetooth,
+                    Row::InputMode,
+                    Row::MangoHud,
+                    Row::Tools,
+                ]);
+                rows
+            }
             Tab::Performance => {
                 let mut rows = vec![Row::Preset, Row::Tdp];
                 if self.tdp_expanded {
@@ -421,17 +496,25 @@ impl App {
                 if self.fan_mode == FanMode::Custom && self.fan_available {
                     rows.push(Row::FanCurve);
                 }
-                rows.extend([Row::SavePreset, Row::AddPreset, Row::DeletePreset]);
+                rows.extend([Row::SavePreset, Row::PresetActions]);
                 rows
             }
-            Tab::System => vec![
-                Row::Charge,
-                Row::AcPolicy,
-                Row::AcPreset,
-                Row::BatteryPreset,
-                Row::Screen,
-                Row::Power,
-            ],
+            Tab::System => {
+                let mut rows = vec![
+                    Row::Charge,
+                    Row::AcPolicy,
+                    Row::AcPreset,
+                    Row::BatteryPreset,
+                    Row::Screen,
+                    Row::Rgb,
+                ];
+                if self.rgb_available {
+                    rows.extend([Row::RgbColor, Row::RgbBrightness]);
+                }
+                rows.extend([Row::BootSound, Row::McuPowersave]);
+                rows.push(Row::Power);
+                rows
+            }
         }
     }
 
@@ -445,7 +528,10 @@ impl App {
             Row::Brightness | Row::Volume => 100.0,
             Row::AudioOutput | Row::MicMute | Row::Tools => 88.0,
             Row::RefreshRate | Row::Vrr => 100.0,
+            Row::Rotation => 112.0,
+            Row::RotationConfirm => 110.0,
             Row::Wifi | Row::Bluetooth => 88.0,
+            Row::InputMode | Row::MangoHud => 112.0,
             Row::Preset => 44.0 + 56.0 * preset_lines,
             Row::Tdp => 170.0,
             Row::Spl | Row::Sppt | Row::Fppt => 100.0,
@@ -453,12 +539,15 @@ impl App {
             Row::CpuBoost | Row::GpuClock | Row::GpuClockValue => 100.0,
             Row::FanMode => 112.0,
             Row::FanCurve => 210.0,
+            Row::Rgb => 88.0,
+            Row::RgbColor => 112.0,
+            Row::RgbBrightness => 100.0,
+            Row::BootSound | Row::McuPowersave => 88.0,
             Row::AcPolicy => 100.0,
             Row::AcPreset | Row::BatteryPreset => 74.0,
             Row::SavePreset => 100.0,
             // Add and delete share one line.
-            Row::AddPreset => 0.0,
-            Row::DeletePreset => 74.0,
+            Row::PresetActions => 74.0,
         };
         const TELEMETRY: f32 = 230.0;
         const FOOTER: f32 = 50.0;
@@ -664,6 +753,9 @@ impl App {
         self.audio_outputs = state.audio_outputs;
         self.mic_muted = state.mic_muted;
         self.display = state.display;
+        let mangohud = state.mangohud;
+        self.mangohud_available = mangohud.available;
+        self.mangohud_visible = mangohud.visible;
         self.wifi = state.wifi;
         self.bluetooth = state.bluetooth;
     }
@@ -719,6 +811,34 @@ impl App {
         if rows > 0 && self.selected_row >= rows {
             self.selected_row = rows - 1;
         }
+    }
+
+    pub fn apply_rgb_state(&mut self, state: RgbStateDto) {
+        self.rgb_available = state.available;
+        if !state.available {
+            self.pending_rgb = None;
+            self.rgb_enabled = false;
+        } else if self.pending_rgb.is_none() {
+            self.rgb_enabled = state.enabled;
+            self.rgb_color = state.color & 0x00FF_FFFF;
+            self.rgb_brightness = state.brightness.clamp(1, 100);
+        }
+        let rows = self.row_list().len();
+        if rows > 0 && self.selected_row >= rows {
+            self.selected_row = rows - 1;
+        }
+    }
+
+    pub fn apply_firmware_state(&mut self, state: FirmwareStateDto) {
+        self.boot_sound_supported = state.boot_sound_supported;
+        self.boot_sound = state.boot_sound_supported && state.boot_sound;
+        self.mcu_powersave_supported = state.mcu_powersave_supported;
+        self.mcu_powersave = state.mcu_powersave_supported && state.mcu_powersave;
+    }
+
+    pub fn apply_input_mode(&mut self, mode: InputModeDto) {
+        self.input_mode_available = mode.available;
+        self.input_mouse_mode = mode.available && mode.mode == "mouse";
     }
 
     pub fn apply_ac_policy(&mut self, policy: AcPolicyDto) {
@@ -1091,6 +1211,145 @@ impl App {
         options
     }
 
+    fn require_rgb(&mut self) -> bool {
+        if !self.daemon_online {
+            self.warn("Daemon chưa chạy");
+            false
+        } else if !self.rgb_available {
+            self.warn("Không có LED RGB");
+            false
+        } else {
+            true
+        }
+    }
+
+    fn rgb_command(&mut self) -> Vec<IoCommand> {
+        self.pending_rgb = None;
+        vec![IoCommand::SetRgb {
+            enabled: self.rgb_enabled,
+            color: self.rgb_color,
+            brightness: self.rgb_brightness,
+        }]
+    }
+
+    fn set_rgb_enabled(&mut self, enabled: bool) -> Vec<IoCommand> {
+        if !self.require_rgb() {
+            return Vec::new();
+        }
+        if self.rgb_enabled == enabled && self.pending_rgb.is_none() {
+            return Vec::new();
+        }
+        self.rgb_enabled = enabled;
+        self.rgb_command()
+    }
+
+    fn set_rgb_color(&mut self, color: u32) -> Vec<IoCommand> {
+        if !self.require_rgb() {
+            return Vec::new();
+        }
+        let color = color & 0x00FF_FFFF;
+        if self.rgb_color == color && self.pending_rgb.is_none() {
+            return Vec::new();
+        }
+        self.rgb_color = color;
+        self.rgb_command()
+    }
+
+    fn cycle_rgb_color(&mut self, delta: i32) -> Vec<IoCommand> {
+        let current = RGB_PRESET_COLORS
+            .iter()
+            .position(|color| *color == self.rgb_color)
+            .unwrap_or(if delta < 0 {
+                0
+            } else {
+                RGB_PRESET_COLORS.len() - 1
+            }) as i32;
+        let len = RGB_PRESET_COLORS.len() as i32;
+        let next = RGB_PRESET_COLORS[((current + delta).rem_euclid(len)) as usize];
+        self.set_rgb_color(next)
+    }
+
+    fn set_rgb_brightness(&mut self, brightness: u8, now: Instant) -> Vec<IoCommand> {
+        if !self.require_rgb() {
+            return Vec::new();
+        }
+        let brightness = brightness.clamp(1, 100);
+        self.rgb_brightness = brightness;
+        self.pending_rgb = Some(PendingRgb {
+            enabled: self.rgb_enabled,
+            color: self.rgb_color,
+            brightness,
+            deadline: now + DEBOUNCE,
+        });
+        Vec::new()
+    }
+
+    fn nudge_rgb_brightness(&mut self, delta: i32, now: Instant) -> Vec<IoCommand> {
+        let mut value = i32::from(self.rgb_brightness) + delta;
+        value = value.clamp(1, 100);
+        self.set_rgb_brightness(value as u8, now)
+    }
+
+    fn set_boot_sound(&mut self, enabled: bool) -> Vec<IoCommand> {
+        if !self.daemon_online {
+            self.warn("Daemon chưa chạy");
+            return Vec::new();
+        }
+        if !self.boot_sound_supported {
+            self.warn("Không hỗ trợ âm thanh khởi động");
+            return Vec::new();
+        }
+        if self.boot_sound == enabled {
+            return Vec::new();
+        }
+        self.boot_sound = enabled;
+        vec![IoCommand::SetFirmware(FirmwareOption::BootSound, enabled)]
+    }
+
+    fn set_mcu_powersave(&mut self, enabled: bool) -> Vec<IoCommand> {
+        if !self.daemon_online {
+            self.warn("Daemon chưa chạy");
+            return Vec::new();
+        }
+        if !self.mcu_powersave_supported {
+            self.warn("Không hỗ trợ tiết kiệm nguồn MCU");
+            return Vec::new();
+        }
+        if self.mcu_powersave == enabled {
+            return Vec::new();
+        }
+        self.mcu_powersave = enabled;
+        vec![IoCommand::SetFirmware(FirmwareOption::McuPowersave, enabled)]
+    }
+
+    fn set_input_mode(&mut self, mouse: bool) -> Vec<IoCommand> {
+        if !self.daemon_online {
+            self.warn("Daemon chưa chạy");
+            return Vec::new();
+        }
+        if !self.input_mode_available {
+            self.warn("Không hỗ trợ đổi chế độ tay cầm");
+            return Vec::new();
+        }
+        if self.input_mouse_mode == mouse {
+            return Vec::new();
+        }
+        self.input_mouse_mode = mouse;
+        vec![IoCommand::SetInputMode(mouse)]
+    }
+
+    fn set_mangohud_visible(&mut self, visible: bool) -> Vec<IoCommand> {
+        if !self.mangohud_available {
+            self.warn("Không có MangoHud.conf");
+            return Vec::new();
+        }
+        if self.mangohud_visible == visible {
+            return Vec::new();
+        }
+        self.mangohud_visible = visible;
+        vec![IoCommand::Quick(QuickCommand::SetMangoHudVisible(visible))]
+    }
+
     fn set_ac_enabled(&mut self, enabled: bool) -> Vec<IoCommand> {
         if !self.daemon_online {
             self.warn("Daemon chưa chạy");
@@ -1315,6 +1574,31 @@ impl App {
         self.set_vrr(VrrPolicy::ALL[next], now)
     }
 
+    fn set_rotation(&mut self, rotation: Rotation, now: Instant) -> Vec<IoCommand> {
+        if !self.display.available || self.display.rotation.is_none() {
+            self.warn("Màn hình này không hỗ trợ xoay");
+            return Vec::new();
+        }
+        if self.display_busy(now) {
+            return Vec::new();
+        }
+        if self.display.rotation == Some(rotation) && !self.display.rotation_pending {
+            return Vec::new();
+        }
+        self.display.rotation = Some(rotation);
+        self.display.rotation_pending = true;
+        self.display_busy_until = Some(now + DISPLAY_TRANSITION);
+        vec![IoCommand::Quick(QuickCommand::SetRotation(rotation))]
+    }
+
+    fn confirm_rotation(&mut self) -> Vec<IoCommand> {
+        if !self.display.rotation_pending {
+            return Vec::new();
+        }
+        self.display.rotation_pending = false;
+        vec![IoCommand::Quick(QuickCommand::ConfirmRotation)]
+    }
+
     fn set_wifi(&mut self, enabled: bool) -> Vec<IoCommand> {
         if !self.wifi.available {
             return Vec::new();
@@ -1459,6 +1743,8 @@ impl App {
             UiAction::SetMicMute(muted) => self.set_mic_muted(muted),
             UiAction::SetRefreshRate(hz) => self.set_refresh_rate(hz, now),
             UiAction::SetVrr(policy) => self.set_vrr(policy, now),
+            UiAction::SetRotation(rotation) => self.set_rotation(rotation, now),
+            UiAction::ConfirmRotation => self.confirm_rotation(),
             UiAction::OpenVirtualKeyboard => {
                 self.request_close_with(PostCloseAction::VirtualKeyboard)
             }
@@ -1477,6 +1763,13 @@ impl App {
             UiAction::SetGpuMode(lock) => self.set_gpu_mode(lock, now),
             UiAction::SetGpuClock(mhz) => self.set_gpu_clock(mhz, now),
             UiAction::NudgeGpuClock(delta) => self.nudge_gpu_clock(delta, now),
+            UiAction::SetRgbEnabled(enabled) => self.set_rgb_enabled(enabled),
+            UiAction::SetRgbColor(color) => self.set_rgb_color(color),
+            UiAction::SetRgbBrightness(brightness) => self.set_rgb_brightness(brightness, now),
+            UiAction::SetBootSound(enabled) => self.set_boot_sound(enabled),
+            UiAction::SetMcuPowersave(enabled) => self.set_mcu_powersave(enabled),
+            UiAction::SetInputMode(mouse) => self.set_input_mode(mouse),
+            UiAction::SetMangoHudVisible(visible) => self.set_mangohud_visible(visible),
             UiAction::SetAcEnabled(enabled) => self.set_ac_enabled(enabled),
             UiAction::CycleAcPreset(for_ac, delta) => self.cycle_ac_preset(for_ac, delta),
             UiAction::PowerPress(action) => self.press_power(action, now),
@@ -1600,6 +1893,18 @@ impl App {
         {
             commands.push(IoCommand::SetGpuClock(pending.mhz));
         }
+        if self
+            .pending_rgb
+            .as_ref()
+            .is_some_and(|pending| now >= pending.deadline)
+            && let Some(pending) = self.pending_rgb.take()
+        {
+            commands.push(IoCommand::SetRgb {
+                enabled: pending.enabled,
+                color: pending.color,
+                brightness: pending.brightness,
+            });
+        }
         commands
     }
 
@@ -1616,11 +1921,21 @@ impl App {
         if let Some(pending) = self.pending_gpu.take() {
             commands.push(IoCommand::SetGpuClock(pending.mhz));
         }
+        if let Some(pending) = self.pending_rgb.take() {
+            commands.push(IoCommand::SetRgb {
+                enabled: pending.enabled,
+                color: pending.color,
+                brightness: pending.brightness,
+            });
+        }
         commands
     }
 
     pub fn pending_debounce(&self) -> bool {
-        self.pending.is_some() || self.pending_fan.is_some() || self.pending_gpu.is_some()
+        self.pending.is_some()
+            || self.pending_fan.is_some()
+            || self.pending_gpu.is_some()
+            || self.pending_rgb.is_some()
     }
 
     fn set_profile(&mut self, profile: Profile) -> Vec<IoCommand> {
@@ -1825,8 +2140,15 @@ impl App {
                 self.set_refresh_rate(hz, now)
             }
             Row::Vrr => self.cycle_vrr(delta, now),
+            Row::Rotation => {
+                let current = self.display.rotation.unwrap_or(Rotation::Normal);
+                self.set_rotation(current.cycle(delta), now)
+            }
+            Row::RotationConfirm => Vec::new(),
             Row::Wifi => self.set_wifi(delta > 0),
             Row::Bluetooth => self.set_bluetooth(delta > 0),
+            Row::InputMode => self.set_input_mode(delta > 0),
+            Row::MangoHud => self.set_mangohud_visible(delta > 0),
             Row::Preset => {
                 self.cycle_preset(delta);
                 Vec::new()
@@ -1859,10 +2181,23 @@ impl App {
                 let percent = if delta < 0 { 80 } else { 100 };
                 self.set_charge(percent)
             }
+            Row::Rgb => self.set_rgb_enabled(delta > 0),
+            Row::RgbColor => self.cycle_rgb_color(delta),
+            Row::RgbBrightness => self.nudge_rgb_brightness(delta * 5, now),
+            Row::BootSound => self.set_boot_sound(delta > 0),
+            Row::McuPowersave => self.set_mcu_powersave(delta > 0),
             Row::AcPolicy => self.set_ac_enabled(delta > 0),
             Row::AcPreset => self.cycle_ac_preset(true, delta),
             Row::BatteryPreset => self.cycle_ac_preset(false, delta),
-            Row::SavePreset | Row::AddPreset | Row::DeletePreset => Vec::new(),
+            Row::SavePreset => Vec::new(),
+            Row::PresetActions => {
+                let next = if delta < 0 { 0 } else { 1 };
+                if next != self.preset_action_selected {
+                    self.preset_action_selected = next;
+                    self.confirm_delete = None;
+                }
+                Vec::new()
+            }
             Row::Screen => self.cycle_screen(delta),
             Row::Power => {
                 self.cycle_power_choice(delta);
@@ -1894,8 +2229,12 @@ impl App {
             },
             Row::RefreshRate => self.toggle_refresh_rate(now),
             Row::Vrr => self.cycle_vrr(1, now),
+            Row::Rotation => Vec::new(),
+            Row::RotationConfirm => self.confirm_rotation(),
             Row::Wifi => self.set_wifi(!self.wifi.enabled),
             Row::Bluetooth => self.set_bluetooth(!self.bluetooth.enabled),
+            Row::InputMode => self.set_input_mode(!self.input_mouse_mode),
+            Row::MangoHud => self.set_mangohud_visible(!self.mangohud_visible),
             Row::Preset => self.handle_ui(UiAction::ApplyPreset(self.selected_preset), now),
             Row::Tdp => {
                 self.tdp_expanded = !self.tdp_expanded;
@@ -1917,12 +2256,22 @@ impl App {
                 let next = if self.charge_limit == 80 { 100 } else { 80 };
                 self.set_charge(next)
             }
+            Row::Rgb => self.set_rgb_enabled(!self.rgb_enabled),
+            Row::RgbColor => self.cycle_rgb_color(1),
+            Row::RgbBrightness => Vec::new(),
+            Row::BootSound => self.set_boot_sound(!self.boot_sound),
+            Row::McuPowersave => self.set_mcu_powersave(!self.mcu_powersave),
             Row::AcPolicy => self.set_ac_enabled(!self.ac_enabled),
             Row::AcPreset => self.cycle_ac_preset(true, 1),
             Row::BatteryPreset => self.cycle_ac_preset(false, 1),
             Row::SavePreset => self.save_selected_preset(),
-            Row::AddPreset => self.add_preset(),
-            Row::DeletePreset => self.delete_selected_preset(),
+            Row::PresetActions => {
+                if self.preset_action_selected == 0 {
+                    self.add_preset()
+                } else {
+                    self.delete_selected_preset()
+                }
+            }
             Row::Screen => self.cycle_screen(1),
             Row::Power => self.press_power(self.power_choice, now),
             Row::Tools => {
@@ -1993,6 +2342,7 @@ fn clamp_delta(current: u32, delta: i32, lo: u32, hi: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quick::MangoHudState;
     use deckpanel_ipc::LimitDto;
 
     fn wifi_state(enabled: bool) -> RadioState {
@@ -2414,8 +2764,7 @@ mod tests {
                 Row::GpuClock,
                 Row::FanMode,
                 Row::SavePreset,
-                Row::AddPreset,
-                Row::DeletePreset,
+                Row::PresetActions,
             ]
         );
         // Navigate to Profile row: Preset(0) Tdp(1) Spl(2) Sppt(3) Fppt(4) Profile(5)
@@ -2544,6 +2893,68 @@ mod tests {
     }
 
     #[test]
+    fn preset_actions_share_one_row_and_left_right_switches_buttons() {
+        let mut app = online();
+        let now = Instant::now();
+        app.tab = Tab::Performance;
+        let rows = app.row_list();
+        let save = rows.iter().position(|row| *row == Row::SavePreset).unwrap();
+        let actions = rows
+            .iter()
+            .position(|row| *row == Row::PresetActions)
+            .unwrap();
+        assert_eq!(actions, save + 1);
+        assert_eq!(actions, rows.len() - 1);
+        app.selected_row = actions;
+        assert_eq!(app.current_row(), Row::PresetActions);
+        assert_eq!(app.preset_action_selected, 0);
+
+        // Left/right switches between "Thêm" and "Xoá" without moving rows.
+        assert!(app.handle_nav(NavAction::Right, false, now).is_empty());
+        assert_eq!(app.preset_action_selected, 1);
+        assert_eq!(app.current_row(), Row::PresetActions);
+        assert!(app.handle_nav(NavAction::Left, false, now).is_empty());
+        assert_eq!(app.preset_action_selected, 0);
+
+        // Enter on the delete button still needs two taps.
+        app.handle_nav(NavAction::Right, false, now);
+        assert!(app.handle_nav(NavAction::Enter, false, now).is_empty());
+        assert!(app.confirm_delete.is_some());
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, now),
+            vec![IoCommand::DeletePreset("Silent".into())]
+        );
+        assert_eq!(app.confirm_delete, None);
+
+        // Switching back to add cancels a pending delete confirmation; add works.
+        app.handle_nav(NavAction::Right, false, now);
+        app.handle_nav(NavAction::Enter, false, now);
+        assert!(app.confirm_delete.is_some());
+        app.handle_nav(NavAction::Left, false, now);
+        assert_eq!(app.confirm_delete, None);
+        let cmds = app.handle_nav(NavAction::Enter, false, now);
+        assert_eq!(
+            cmds,
+            vec![IoCommand::SavePreset(PresetDto {
+                name: "Preset 1".into(),
+                spl: 15,
+                sppt: 18,
+                fppt: 25,
+                profile: "balanced".into(),
+            })]
+        );
+
+        // Up/down move past the whole line, not between add and delete.
+        app.selected_row = actions;
+        app.handle_nav(NavAction::Up, false, now);
+        assert_eq!(app.current_row(), Row::SavePreset);
+        app.handle_nav(NavAction::Down, false, now);
+        assert_eq!(app.current_row(), Row::PresetActions);
+        app.handle_nav(NavAction::Down, false, now);
+        assert_eq!(app.current_row(), Row::Preset);
+    }
+
+    #[test]
     fn deleting_a_preset_needs_a_second_tap() {
         let mut app = online();
         let now = Instant::now();
@@ -2556,6 +2967,139 @@ mod tests {
             vec![IoCommand::DeletePreset("Silent".into())]
         );
         assert_eq!(app.confirm_delete, None);
+    }
+
+    #[test]
+    fn rgb_controls_only_work_when_led_is_available_and_debounce_brightness() {
+        let mut app = online();
+        let now = Instant::now();
+        app.tab = Tab::System;
+        assert!(!app.rgb_available);
+        assert!(app.handle_ui(UiAction::SetRgbEnabled(true), now).is_empty());
+        assert!(app.handle_ui(UiAction::SetRgbColor(0xFF_00_00), now).is_empty());
+        assert!(app.handle_ui(UiAction::SetRgbBrightness(60), now).is_empty());
+        assert!(app.notice.is_some());
+
+        app.apply_rgb_state(RgbStateDto {
+            available: true,
+            enabled: false,
+            brightness: 50,
+            color: 0xFF_FF_FF,
+        });
+        assert!(app.row_list().contains(&Row::RgbColor));
+        assert!(app.row_list().contains(&Row::RgbBrightness));
+
+        assert_eq!(
+            app.handle_ui(UiAction::SetRgbEnabled(true), now),
+            vec![IoCommand::SetRgb {
+                enabled: true,
+                color: 0xFF_FF_FF,
+                brightness: 50
+            }]
+        );
+        assert_eq!(
+            app.handle_ui(UiAction::SetRgbColor(0xFF_00_00), now),
+            vec![IoCommand::SetRgb {
+                enabled: true,
+                color: 0xFF_00_00,
+                brightness: 50
+            }]
+        );
+        assert!(app.handle_ui(UiAction::SetRgbBrightness(70), now).is_empty());
+        // A stale daemon state does not clobber the slider while debouncing.
+        app.apply_rgb_state(RgbStateDto {
+            available: true,
+            enabled: true,
+            brightness: 50,
+            color: 0xFF_00_00,
+        });
+        assert_eq!(app.rgb_brightness, 70);
+        assert!(app.tick(now + Duration::from_millis(100)).is_empty());
+        assert_eq!(
+            app.tick(now + DEBOUNCE),
+            vec![IoCommand::SetRgb {
+                enabled: true,
+                color: 0xFF_00_00,
+                brightness: 70
+            }]
+        );
+        assert!(!app.pending_debounce());
+
+        // D-pad: left/right on the brightness row nudges by 5 %, enters toggle.
+        app.tab = Tab::System;
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::RgbBrightness)
+            .unwrap();
+        app.handle_nav(NavAction::Right, false, now);
+        assert_eq!(app.rgb_brightness, 75);
+        app.selected_row = app.row_list().iter().position(|row| *row == Row::Rgb).unwrap();
+        assert_eq!(
+            app.handle_nav(NavAction::Left, false, now),
+            vec![IoCommand::SetRgb {
+                enabled: false,
+                color: 0xFF_00_00,
+                brightness: 75
+            }]
+        );
+
+        // Missing LED: rows collapse and commands are ignored.
+        app.apply_rgb_state(RgbStateDto {
+            available: false,
+            enabled: false,
+            brightness: 50,
+            color: 0xFF_FF_FF,
+        });
+        assert!(!app.row_list().contains(&Row::RgbColor));
+        assert!(app.handle_ui(UiAction::SetRgbEnabled(true), now).is_empty());
+        app.handle_nav(NavAction::Close, false, now);
+    }
+
+    #[test]
+    fn firmware_toggles_only_emit_commands_when_supported() {
+        let mut app = online();
+        let now = Instant::now();
+        assert!(app.handle_ui(UiAction::SetBootSound(true), now).is_empty());
+        assert!(app.handle_ui(UiAction::SetMcuPowersave(false), now).is_empty());
+        assert!(app.notice.is_some());
+
+        app.apply_firmware_state(FirmwareStateDto {
+            boot_sound_supported: true,
+            boot_sound: true,
+            mcu_powersave_supported: false,
+            mcu_powersave: false,
+        });
+        // No-op when already in that state.
+        assert!(app.handle_ui(UiAction::SetBootSound(true), now).is_empty());
+        assert_eq!(
+            app.handle_ui(UiAction::SetBootSound(false), now),
+            vec![IoCommand::SetFirmware(FirmwareOption::BootSound, false)]
+        );
+        assert!(app.handle_ui(UiAction::SetMcuPowersave(true), now).is_empty());
+
+        app.apply_firmware_state(FirmwareStateDto {
+            boot_sound_supported: true,
+            boot_sound: false,
+            mcu_powersave_supported: true,
+            mcu_powersave: true,
+        });
+        app.tab = Tab::System;
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::McuPowersave)
+            .unwrap();
+        assert_eq!(
+            app.handle_nav(NavAction::Left, false, now),
+            vec![IoCommand::SetFirmware(FirmwareOption::McuPowersave, false)]
+        );
+        app.handle_nav(NavAction::Up, false, now);
+        assert_eq!(app.current_row(), Row::BootSound);
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, now),
+            vec![IoCommand::SetFirmware(FirmwareOption::BootSound, true)]
+        );
     }
 
     fn test_audio_outputs() -> Vec<AudioOutput> {
@@ -2583,6 +3127,7 @@ mod tests {
                 audio_outputs: test_audio_outputs(),
                 mic_muted: Some(false),
                 display: DisplayState::default(),
+                mangohud: MangoHudState::default(),
                 wifi: wifi_state(true),
                 bluetooth: bluetooth_state(false),
             },
@@ -2605,8 +3150,11 @@ mod tests {
                 Row::MicMute,
                 Row::RefreshRate,
                 Row::Vrr,
+                Row::Rotation,
                 Row::Wifi,
                 Row::Bluetooth,
+                Row::InputMode,
+                Row::MangoHud,
                 Row::Tools,
             ]
         );
@@ -2629,12 +3177,11 @@ mod tests {
                 Row::GpuClock,
                 Row::FanMode,
                 Row::SavePreset,
-                Row::AddPreset,
-                Row::DeletePreset,
+                Row::PresetActions,
             ]
         );
         app.handle_nav(NavAction::Up, false, now);
-        assert_eq!(app.current_row(), Row::DeletePreset);
+        assert_eq!(app.current_row(), Row::PresetActions);
 
         app.handle_nav(NavAction::NextTab, false, now);
         assert_eq!(app.tab, Tab::System);
@@ -2647,6 +3194,9 @@ mod tests {
                 Row::AcPreset,
                 Row::BatteryPreset,
                 Row::Screen,
+                Row::Rgb,
+                Row::BootSound,
+                Row::McuPowersave,
                 Row::Power,
             ]
         );
@@ -2713,7 +3263,7 @@ mod tests {
         app.selected_row = app
             .row_list()
             .iter()
-            .position(|row| *row == Row::DeletePreset)
+            .position(|row| *row == Row::PresetActions)
             .unwrap();
         let last = app.focus_fraction();
         assert!(last > system && last <= 1.0);
@@ -2731,8 +3281,11 @@ mod tests {
                 Row::MicMute,
                 Row::RefreshRate,
                 Row::Vrr,
+                Row::Rotation,
                 Row::Wifi,
                 Row::Bluetooth,
+                Row::InputMode,
+                Row::MangoHud,
                 Row::Tools,
             ]
         );
@@ -2760,6 +3313,7 @@ mod tests {
                 audio_outputs: test_audio_outputs(),
                 mic_muted: Some(false),
                 display: DisplayState::default(),
+                mangohud: MangoHudState::default(),
                 wifi: wifi_state(true),
                 bluetooth: bluetooth_state(false),
             },
@@ -2843,6 +3397,7 @@ mod tests {
                 audio_outputs: test_audio_outputs(),
                 mic_muted: Some(false),
                 display: DisplayState::default(),
+                mangohud: MangoHudState::default(),
                 wifi: wifi_state(true),
                 bluetooth: bluetooth_state(false),
             },
@@ -2866,6 +3421,7 @@ mod tests {
                 audio_outputs: test_audio_outputs(),
                 mic_muted: Some(false),
                 display: DisplayState::default(),
+                mangohud: MangoHudState::default(),
                 wifi: wifi_state(true),
                 bluetooth: bluetooth_state(false),
             },
@@ -2884,6 +3440,7 @@ mod tests {
                 audio_outputs: test_audio_outputs(),
                 mic_muted: Some(false),
                 display: DisplayState::default(),
+                mangohud: MangoHudState::default(),
                 wifi: wifi_state(true),
                 bluetooth: bluetooth_state(false),
             },
@@ -2908,6 +3465,7 @@ mod tests {
                 audio_outputs: test_audio_outputs(),
                 mic_muted: Some(false),
                 display: DisplayState::default(),
+                mangohud: MangoHudState::default(),
                 wifi: wifi_state(true),
                 bluetooth: bluetooth_state(false),
             },
@@ -2927,6 +3485,8 @@ mod tests {
             can_120: true,
             vrr_supported: true,
             vrr: Some(VrrPolicy::Automatic),
+            rotation: Some(crate::display::Rotation::Normal),
+            rotation_pending: false,
         }
     }
 
@@ -2938,6 +3498,7 @@ mod tests {
             audio_outputs: test_audio_outputs(),
             mic_muted: Some(false),
             display,
+            mangohud: MangoHudState::default(),
             wifi: wifi_state(true),
             bluetooth: bluetooth_state(false),
         }
@@ -3022,6 +3583,140 @@ mod tests {
     }
 
     #[test]
+    fn display_rotation_needs_confirmation_and_works_from_nav() {
+        let mut app = quick_ready();
+        let now = Instant::now();
+        app.apply_quick_state(snapshot_with_display(display_state(119.95)), now);
+        assert!(app.row_list().contains(&Row::Rotation));
+        assert!(!app.row_list().contains(&Row::RotationConfirm));
+        assert_eq!(
+            app.handle_ui(UiAction::SetRotation(Rotation::Left), now),
+            vec![IoCommand::Quick(QuickCommand::SetRotation(Rotation::Left))]
+        );
+        assert_eq!(app.display.rotation, Some(Rotation::Left));
+        assert!(app.display.rotation_pending);
+        assert!(app.row_list().contains(&Row::RotationConfirm));
+        // Lock blocks a second rotation during the modeset transition.
+        assert!(app
+            .handle_ui(UiAction::SetRotation(Rotation::Right), now)
+            .is_empty());
+        let after = now + DISPLAY_TRANSITION;
+        assert_eq!(
+            app.handle_ui(UiAction::ConfirmRotation, after),
+            vec![IoCommand::Quick(QuickCommand::ConfirmRotation)]
+        );
+        assert!(!app.display.rotation_pending);
+        assert!(!app.row_list().contains(&Row::RotationConfirm));
+        assert!(app.handle_ui(UiAction::ConfirmRotation, after).is_empty());
+
+        // Pending rotation can be confirmed with A on the confirmation row.
+        let mut snapshot = snapshot_with_display(display_state(119.95));
+        snapshot.display.rotation = Some(Rotation::Right);
+        snapshot.display.rotation_pending = true;
+        app.apply_quick_state(snapshot, after);
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::RotationConfirm)
+            .unwrap();
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, after),
+            vec![IoCommand::Quick(QuickCommand::ConfirmRotation)]
+        );
+
+        // External output never offers rotation.
+        let mut external = display_state(60.0);
+        external.output = "DP-2".into();
+        external.rotation = None;
+        app.apply_quick_state(snapshot_with_display(external), after + DISPLAY_TRANSITION);
+        let later = after + DISPLAY_TRANSITION * 2;
+        assert!(app
+            .handle_ui(UiAction::SetRotation(Rotation::Left), later)
+            .is_empty());
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn mangohud_toggle_is_sent_through_quick_worker_and_missing_file_is_ignored() {
+        let mut app = quick_ready();
+        let now = Instant::now();
+        // quick_ready's snapshot currently uses MangoHudState::default (unavailable).
+        assert!(!app.mangohud_available);
+        assert!(app.handle_ui(UiAction::SetMangoHudVisible(false), now).is_empty());
+        assert!(app.notice.is_some());
+
+        let mut snapshot = snapshot_with_display(display_state(119.95));
+        snapshot.mangohud = MangoHudState {
+            available: true,
+            visible: true,
+        };
+        app.apply_quick_state(snapshot.clone(), now);
+        assert_eq!(
+            app.handle_ui(UiAction::SetMangoHudVisible(false), now),
+            vec![IoCommand::Quick(QuickCommand::SetMangoHudVisible(false))]
+        );
+        assert!(!app.mangohud_visible);
+        // Left/right on the row: left hides, right shows; Enter toggles.
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::MangoHud)
+            .unwrap();
+        snapshot.mangohud.visible = false;
+        app.apply_quick_state(snapshot.clone(), now);
+        assert_eq!(
+            app.handle_nav(NavAction::Right, false, now),
+            vec![IoCommand::Quick(QuickCommand::SetMangoHudVisible(true))]
+        );
+        snapshot.mangohud.visible = true;
+        app.apply_quick_state(snapshot, now);
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, now),
+            vec![IoCommand::Quick(QuickCommand::SetMangoHudVisible(false))]
+        );
+    }
+
+    #[test]
+    fn input_mode_toggle_sends_commands_only_when_available() {
+        let mut app = online();
+        let now = Instant::now();
+        assert!(app.handle_ui(UiAction::SetInputMode(true), now).is_empty());
+        assert!(app.notice.is_some());
+
+        app.apply_input_mode(InputModeDto {
+            available: true,
+            mode: "gamepad".into(),
+        });
+        assert!(!app.input_mouse_mode);
+        assert_eq!(
+            app.handle_ui(UiAction::SetInputMode(true), now),
+            vec![IoCommand::SetInputMode(true)]
+        );
+        assert!(app.input_mouse_mode);
+        assert!(app.handle_ui(UiAction::SetInputMode(true), now).is_empty());
+
+        // Enter toggles back to gamepad; the daemon replaces the state with
+        // the real mode on refresh.
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::InputMode)
+            .unwrap();
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, now),
+            vec![IoCommand::SetInputMode(false)]
+        );
+        assert!(!app.input_mouse_mode);
+
+        app.apply_input_mode(InputModeDto {
+            available: false,
+            mode: "mouse".into(),
+        });
+        assert!(!app.input_mouse_mode);
+        assert!(app.handle_ui(UiAction::SetInputMode(true), now).is_empty());
+    }
+
+    #[test]
     fn tools_choose_and_close_with_post_close_action() {
         let mut app = quick_ready();
         let now = Instant::now();
@@ -3057,6 +3752,7 @@ mod tests {
             audio_outputs: test_audio_outputs(),
             mic_muted: Some(false),
             display: DisplayState::default(),
+            mangohud: MangoHudState::default(),
             wifi,
             bluetooth,
         }
@@ -3123,6 +3819,7 @@ mod tests {
                 }],
                 mic_muted: None,
                 display: DisplayState::default(),
+                mangohud: MangoHudState::default(),
                 wifi: wifi_state(true),
                 bluetooth: bluetooth_state(false),
             },
@@ -3155,8 +3852,8 @@ mod tests {
         app.apply_quick_state(snapshot.clone(), now);
 
         // Brightness(0) Volume(1) AudioOutput(2) MicMute(3) RefreshRate(4)
-        // Vrr(5) Wifi(6) Bluetooth(7) Tools(8).
-        for _ in 0..6 {
+        // Vrr(5) Rotation(6) Wifi(7) Bluetooth(8) Tools(9).
+        for _ in 0..7 {
             app.handle_nav(NavAction::Down, false, now);
         }
         assert_eq!(app.current_row(), Row::Wifi);

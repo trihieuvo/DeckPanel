@@ -21,11 +21,10 @@ use super::system::{
 };
 use super::worker::{LatestWrite, Worker};
 use super::{
-    AudioOutput, DisplayState, FakeBackend, QuickBackend, QuickCommand, QuickEvent, QuickSnapshot,
-    RadioState, TRANSITION_TIMEOUT, VOLUME_DEBOUNCE, VolumeSnapshot, VrrPolicy, WRITE_INTERVAL,
-    WorkerInput,
-    WpctlVolume, pactl_sink_event, parse_wpctl_status, parse_wpctl_volume, spawn_with_backend,
-    use_fake_backend,
+    AudioOutput, DisplayState, FakeBackend, MangoHudState, QuickBackend, QuickCommand, QuickEvent,
+    QuickSnapshot, ROTATION_CONFIRM_TIMEOUT, RadioState, Rotation, TRANSITION_TIMEOUT,
+    VOLUME_DEBOUNCE, VolumeSnapshot, VrrPolicy, WRITE_INTERVAL, WorkerInput, WpctlVolume,
+    pactl_sink_event, parse_wpctl_status, parse_wpctl_volume, spawn_with_backend, use_fake_backend,
 };
 
 fn fake_display() -> DisplayState {
@@ -310,6 +309,10 @@ fn worker_writes_latest_value_on_shutdown_and_acks() {
             audio_outputs: fake_audio_outputs(),
             mic_muted: Some(false),
             display: fake_display(),
+            mangohud: MangoHudState {
+                available: true,
+                visible: true,
+            },
             wifi: fake_wifi(true),
             bluetooth: fake_bluetooth(false),
         })
@@ -350,6 +353,10 @@ fn worker_polls_brightness_and_only_emits_changes() {
             audio_outputs: fake_audio_outputs(),
             mic_muted: Some(false),
             display: fake_display(),
+            mangohud: MangoHudState {
+                available: true,
+                visible: true,
+            },
             wifi: fake_wifi(true),
             bluetooth: fake_bluetooth(false),
         })
@@ -371,6 +378,10 @@ fn worker_polls_brightness_and_only_emits_changes() {
             audio_outputs: fake_audio_outputs(),
             mic_muted: Some(false),
             display: fake_display(),
+            mangohud: MangoHudState {
+                available: true,
+                visible: true,
+            },
             wifi: fake_wifi(true),
             bluetooth: fake_bluetooth(false),
         })
@@ -402,6 +413,10 @@ fn worker_ignores_commands_when_control_missing() {
             audio_outputs: Vec::new(),
             mic_muted: None,
             display: fake_display(),
+            mangohud: MangoHudState {
+                available: true,
+                visible: true,
+            },
             wifi: fake_wifi(true),
             bluetooth: fake_bluetooth(false),
         })
@@ -1268,6 +1283,15 @@ impl QuickBackend for SlowShutdown {
     fn set_vrr(&mut self, _policy: VrrPolicy) -> Result<(), String> {
         Ok(())
     }
+    fn set_rotation(&mut self, _rotation: Rotation) -> Result<(), String> {
+        Ok(())
+    }
+    fn mangohud(&mut self) -> super::MangoHudState {
+        Default::default()
+    }
+    fn set_mangohud_visible(&mut self, _visible: bool) -> Result<(), String> {
+        Ok(())
+    }
     fn wifi(&mut self) -> RadioState {
         RadioState::default()
     }
@@ -1324,4 +1348,173 @@ fn request_shutdown_does_not_block_surface_and_wait_finishes_cleanup() {
     }
     handle.wait_shutdown();
     assert!(finished.load(Ordering::SeqCst));
+}
+
+#[test]
+fn worker_requires_rotation_confirmation_and_reverts_on_timeout_or_close() {
+    let fake = FakeBackend::new();
+    let probe = fake.clone();
+    let display = probe.display_backend();
+    let (mut worker, _input_rx, events_rx) = started_worker(fake);
+    let QuickEvent::State(initial) = events_rx.recv_timeout(Duration::from_secs(1)).unwrap() else {
+        panic!("expected initial state");
+    };
+    assert_eq!(initial.display.rotation, Some(Rotation::Normal));
+    assert!(!initial.display.rotation_pending);
+
+    let t0 = Instant::now();
+    worker.handle_command(QuickCommand::SetRotation(Rotation::Left), t0);
+    let mut last = None;
+    while let Ok(event) = events_rx.try_recv() {
+        if let QuickEvent::State(snapshot) = event {
+            last = Some(snapshot);
+        }
+    }
+    let snapshot = last.expect("state after rotation");
+    assert_eq!(snapshot.display.rotation, Some(Rotation::Left));
+    assert!(snapshot.display.rotation_pending);
+    assert_eq!(display.writes(), vec!["rotation:left"]);
+
+    // Nothing happens before the 10 s deadline.
+    worker.process_due(t0 + ROTATION_CONFIRM_TIMEOUT - Duration::from_millis(1));
+    assert_eq!(display.snapshot().rotation, Some(Rotation::Left));
+    assert_eq!(display.writes().len(), 1);
+
+    // Confirming keeps the new orientation.
+    worker.handle_command(QuickCommand::ConfirmRotation, t0 + Duration::from_secs(1));
+    let mut last = None;
+    while let Ok(event) = events_rx.try_recv() {
+        if let QuickEvent::State(snapshot) = event {
+            last = Some(snapshot);
+        }
+    }
+    assert!(!last.expect("state after confirm").display.rotation_pending);
+    worker.process_due(t0 + ROTATION_CONFIRM_TIMEOUT + Duration::from_secs(1));
+    assert_eq!(display.snapshot().rotation, Some(Rotation::Left));
+    assert_eq!(display.writes(), vec!["rotation:left"]);
+
+    // Without confirming, the old orientation returns after 10 s.
+    let t1 = t0 + Duration::from_secs(20);
+    worker.handle_command(QuickCommand::SetRotation(Rotation::Right), t1);
+    assert_eq!(display.writes().last().map(String::as_str), Some("rotation:right"));
+    worker.process_due(t1 + ROTATION_CONFIRM_TIMEOUT);
+    assert_eq!(display.snapshot().rotation, Some(Rotation::Left));
+    assert_eq!(display.writes().last().map(String::as_str), Some("rotation:left"));
+    let mut notice = None;
+    let mut last = None;
+    while let Ok(event) = events_rx.try_recv() {
+        match event {
+            QuickEvent::Notice(message) => notice = Some(message),
+            QuickEvent::State(snapshot) => last = Some(snapshot),
+            QuickEvent::ShutdownComplete => {}
+        }
+    }
+    assert!(notice.as_deref().is_some_and(|m| m.contains("trả lại")));
+    assert!(!last.expect("state after revert").display.rotation_pending);
+
+    // Closing the panel while a rotation is unconfirmed also reverts it.
+    worker.handle_command(
+        QuickCommand::SetRotation(Rotation::Inverted),
+        t0 + Duration::from_secs(40),
+    );
+    assert_eq!(display.snapshot().rotation, Some(Rotation::Inverted));
+    worker.shutdown();
+    assert_eq!(display.snapshot().rotation, Some(Rotation::Left));
+    assert_eq!(display.writes().last().map(String::as_str), Some("rotation:left"));
+}
+
+#[test]
+fn worker_rotation_errors_restore_state_and_external_output_is_ignored() {
+    let fake = FakeBackend::new();
+    let probe = fake.clone();
+    let display = probe.display_backend();
+    let (mut worker, _input_rx, events_rx) = started_worker(fake);
+    let _initial = events_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    let t0 = Instant::now();
+    display.fail_rotation("xoay bận");
+    worker.handle_command(QuickCommand::SetRotation(Rotation::Left), t0);
+    let mut notice = None;
+    let mut last = None;
+    while let Ok(event) = events_rx.try_recv() {
+        match event {
+            QuickEvent::Notice(message) => notice = Some(message),
+            QuickEvent::State(snapshot) => last = Some(snapshot),
+            QuickEvent::ShutdownComplete => {}
+        }
+    }
+    assert!(notice.as_deref().is_some_and(|m| m.contains("xoay bận")));
+    let snapshot = last.expect("refreshed display");
+    assert_eq!(snapshot.display.rotation, Some(Rotation::Normal));
+    assert!(!snapshot.display.rotation_pending);
+
+    // External output: rotation is unavailable and no command is sent.
+    display.set_state(DisplayState {
+        available: true,
+        output: "DP-2".into(),
+        rotation: None,
+        ..DisplayState::default()
+    });
+    worker.process_due(t0);
+    let before = display.writes().len();
+    worker.handle_command(QuickCommand::SetRotation(Rotation::Left), t0 + Duration::from_secs(1));
+    assert_eq!(display.writes().len(), before);
+    assert!(worker.rotation_pending.is_none());
+}
+
+#[test]
+fn worker_toggles_mangohud_and_reports_write_errors_with_real_state() {
+    let fake = FakeBackend::new();
+    let probe = fake.clone();
+    let (mut worker, _input_rx, events_rx) = started_worker(fake);
+    let QuickEvent::State(initial) = events_rx.recv_timeout(Duration::from_secs(1)).unwrap() else {
+        panic!("expected initial state");
+    };
+    assert_eq!(
+        initial.mangohud,
+        MangoHudState {
+            available: true,
+            visible: true
+        }
+    );
+
+    worker.handle_command(QuickCommand::SetMangoHudVisible(false), Instant::now());
+    let mut last = None;
+    while let Ok(event) = events_rx.try_recv() {
+        if let QuickEvent::State(snapshot) = event {
+            last = Some(snapshot);
+        }
+    }
+    assert!(!last.expect("state after hide").mangohud.visible);
+    assert_eq!(probe.writes(), vec!["mangohud:false"]);
+
+    probe.fail_mangohud("không ghi được");
+    worker.handle_command(QuickCommand::SetMangoHudVisible(true), Instant::now());
+    let mut notice = None;
+    let mut last = None;
+    while let Ok(event) = events_rx.try_recv() {
+        match event {
+            QuickEvent::Notice(message) => notice = Some(message),
+            QuickEvent::State(snapshot) => last = Some(snapshot),
+            QuickEvent::ShutdownComplete => {}
+        }
+    }
+    assert!(notice.as_deref().is_some_and(|m| m.contains("MangoHud")));
+    assert!(!last.expect("real state after error").mangohud.visible);
+
+    // Missing MangoHud.conf: no command is sent.
+    let fake = FakeBackend::new();
+    fake.set_mangohud(MangoHudState {
+        available: false,
+        visible: true,
+    });
+    let probe = fake.clone();
+    let (mut worker, _input_rx, events_rx) = started_worker(fake);
+    let QuickEvent::State(initial) = events_rx.recv_timeout(Duration::from_secs(1)).unwrap() else {
+        panic!("expected initial state");
+    };
+    assert!(!initial.mangohud.available);
+    worker.handle_command(QuickCommand::SetMangoHudVisible(false), Instant::now());
+    assert!(probe.writes().is_empty());
+    worker.shutdown();
 }
