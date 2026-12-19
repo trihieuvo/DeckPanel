@@ -18,7 +18,9 @@ use crate::{
     quick::RadioState,
     runtime,
     screen::ScreenPref,
-    state::{App, GamepadStatus, IoCommand, MAX_PRESETS, NavAction, Row as StateRow, UiAction},
+    state::{
+        App, GamepadStatus, IoCommand, MAX_PRESETS, NavAction, Row as StateRow, Tab, UiAction,
+    },
 };
 
 const BG: Color = Color::from_rgb8(15, 17, 22);
@@ -110,6 +112,10 @@ fn map_key_event(
         Key::Named(Named::ArrowRight) => NavAction::Right,
         Key::Named(Named::Enter) => NavAction::Enter,
         Key::Named(Named::Escape) => NavAction::Close,
+        Key::Named(Named::PageUp) => NavAction::PrevTab,
+        Key::Named(Named::PageDown) | Key::Named(Named::Tab) => NavAction::NextTab,
+        Key::Character("[") => NavAction::PrevTab,
+        Key::Character("]") => NavAction::NextTab,
         _ => return None,
     };
     Some(Message::Key(action, repeat))
@@ -119,7 +125,10 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
     let now = Instant::now();
     match message {
         Message::Ui(action) => {
-            let rescroll = action == UiAction::ToggleExpand;
+            let rescroll = matches!(
+                action,
+                UiAction::ToggleExpand | UiAction::SelectTab(_)
+            );
             let commands = ui.app.handle_ui(action, now);
             let task = apply_commands(ui, commands);
             arm_tick(ui);
@@ -208,12 +217,21 @@ const SCROLL_ID: &str = "panel";
 
 fn navigate(ui: &mut Ui, action: NavAction, repeat: bool, now: Instant) -> Task<Message> {
     let rows = ui.app.row_list().len();
+    let tab = ui.app.tab;
     let commands = ui.app.handle_nav(action, repeat, now);
     let task = apply_commands(ui, commands);
     if matches!(action, NavAction::Left | NavAction::Right) {
         arm_tick(ui);
     }
-    if matches!(action, NavAction::Up | NavAction::Down) || rows != ui.app.row_list().len() {
+    if matches!(
+        action,
+        NavAction::Up
+            | NavAction::Down
+            | NavAction::PrevTab
+            | NavAction::NextTab
+    ) || rows != ui.app.row_list().len()
+        || tab != ui.app.tab
+    {
         Task::batch([task, scroll_to_focus(ui)])
     } else {
         task
@@ -1155,6 +1173,71 @@ fn status_banner<'a>(message: String, background: Color) -> El<'a> {
         .into()
 }
 
+fn summary_line(app: &App) -> String {
+    let battery = app
+        .telemetry
+        .battery_percent
+        .map_or_else(|| "—".to_owned(), |percent| format!("{percent}%"));
+    let watts = fmt_watts(app.telemetry.apu_watts);
+    let temp = fmt_temp(app.telemetry.temp_c);
+    let fan = if app.telemetry.fan_rpm.is_empty() {
+        "—".to_owned()
+    } else {
+        let rpms = app
+            .telemetry
+            .fan_rpm
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("{rpms} RPM")
+    };
+    format!("{battery} • {watts} • {temp} • {fan}")
+}
+
+fn summary_bar(app: &App) -> El<'_> {
+    container(
+        text(summary_line(app))
+            .size(14)
+            .color(TEXT_COLOR)
+            .wrapping(iced::widget::text::Wrapping::None),
+    )
+    .width(Length::Fill)
+    .padding([7, 12])
+    .style(|_theme| container::Style {
+        background: Some(CARD.into()),
+        border: Border {
+            color: BORDER_COLOR,
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+fn tab_bar(app: &App) -> El<'_> {
+    let buttons: Vec<El<'_>> = Tab::ALL
+        .into_iter()
+        .map(|tab| {
+            let kind = if app.tab == tab {
+                ButtonKind::Selected
+            } else {
+                ButtonKind::Secondary
+            };
+            action_button(
+                tab.label(),
+                Message::Ui(UiAction::SelectTab(tab)),
+                kind,
+                true,
+                Length::Fill,
+            )
+            .into()
+        })
+        .collect();
+    row(buttons).spacing(8).width(Length::Fill).into()
+}
+
 fn footer(app: &App) -> El<'_> {
     let gamepad = match &app.gamepad_status {
         GamepadStatus::Pending => "Tay cầm: đang dò".to_owned(),
@@ -1163,7 +1246,7 @@ fn footer(app: &App) -> El<'_> {
     };
     column![
         text(gamepad).size(13).color(MUTED_COLOR),
-        text("↑↓ chọn • ←→ chỉnh • Enter chọn • B/Esc đóng")
+        text("LB/RB đổi tab • ↑↓ chọn • ←→ chỉnh • A chọn • B/Esc đóng")
             .size(13)
             .color(MUTED_COLOR),
     ]
@@ -1174,7 +1257,6 @@ fn footer(app: &App) -> El<'_> {
 pub fn view(ui: &Ui) -> El<'_> {
     let app = &ui.app;
     let mut items: Vec<El<'_>> = Vec::new();
-    items.push(header(app));
 
     if let Some(error) = &app.daemon_error {
         items.push(status_banner(
@@ -1187,26 +1269,44 @@ pub fn view(ui: &Ui) -> El<'_> {
     if let Some(notice) = &app.notice {
         items.push(status_banner(notice.clone(), WARN_BG));
     }
-    items.push(brightness_section(app));
-    items.push(volume_section(app));
-    items.push(wifi_section(app));
-    items.push(bluetooth_section(app));
-    items.push(preset_section(app));
-    items.push(tdp_section(app));
-    items.push(profile_section(app));
-    items.push(charge_section(app));
-    items.push(actions_section(app));
-    items.push(screen_section(app));
-    items.push(power_section(app));
-    items.push(telemetry_section(app));
+    match app.tab {
+        Tab::Quick => {
+            items.push(brightness_section(app));
+            items.push(volume_section(app));
+            items.push(wifi_section(app));
+            items.push(bluetooth_section(app));
+        }
+        Tab::Performance => {
+            items.push(preset_section(app));
+            items.push(tdp_section(app));
+            items.push(profile_section(app));
+            items.push(actions_section(app));
+        }
+        Tab::System => {
+            items.push(charge_section(app));
+            items.push(screen_section(app));
+            items.push(power_section(app));
+            items.push(telemetry_section(app));
+        }
+    }
     items.push(footer(app));
 
-    let content = column(items).spacing(12).padding(16).width(Length::Fill);
+    let top = column![header(app), summary_bar(app), tab_bar(app)]
+        .spacing(10)
+        .padding([16, 16])
+        .width(Length::Fill);
+    let content = column(items)
+        .spacing(12)
+        .padding([0, 16])
+        .width(Length::Fill);
     let scrolling = scrollable(content)
         .id(SCROLL_ID)
         .width(Length::Fill)
         .height(Length::Fill);
-    container(scrolling)
+    let layout = column![top, scrolling]
+        .width(Length::Fill)
+        .height(Length::Fill);
+    container(layout)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_theme| container::Style {
@@ -1295,5 +1395,23 @@ mod tests {
         let mut ui = Ui::new();
         let _ = update(&mut ui, Message::SystemSleep);
         assert!(ui.app.closing);
+    }
+
+    #[test]
+    fn summary_line_shows_the_telemetry_on_one_line() {
+        let mut ui = Ui::new();
+        ui.app.apply_telemetry(deckpanel_core::Telemetry {
+            apu_watts: Some(9.3),
+            temp_c: Some(54.0),
+            battery_percent: Some(79),
+            fan_rpm: vec![3200],
+            ..deckpanel_core::Telemetry::default()
+        });
+        assert_eq!(
+            summary_line(&ui.app),
+            "79% • 9.3 W • 54 °C • 3200 RPM"
+        );
+        let empty = App::new();
+        assert_eq!(summary_line(&empty), "— • — • — • —");
     }
 }

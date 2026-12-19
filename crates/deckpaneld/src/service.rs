@@ -182,6 +182,7 @@ impl Service {
         let mut inner = self.inner.lock().await;
         let applied = self.sysfs.set_power_limits(watts).map_err(io_error)?;
         inner.config.active = None;
+        inner.config.last_watts = Some(applied);
         inner.config.save(&self.config_path).map_err(io_error)?;
         Ok((applied.spl, applied.sppt, applied.fppt))
     }
@@ -202,6 +203,7 @@ impl Service {
             self.sysfs.set_power_limits(limits).map_err(io_error)?;
         }
         inner.config.active = None;
+        inner.config.last_profile = Some(profile);
         inner.config.save(&self.config_path).map_err(io_error)?;
         Ok(())
     }
@@ -215,8 +217,11 @@ impl Service {
                 CHARGE_LIMIT_RANGE.end()
             )));
         }
-        let _inner = self.inner.lock().await;
-        self.sysfs.set_charge_limit(percent).map_err(io_error)
+        let mut inner = self.inner.lock().await;
+        self.sysfs.set_charge_limit(percent).map_err(io_error)?;
+        inner.config.charge_limit = Some(percent);
+        inner.config.save(&self.config_path).map_err(io_error)?;
+        Ok(())
     }
 
     pub async fn apply_preset(&self, sender: &str, name: &str) -> Result<(), ServiceError> {
@@ -227,13 +232,15 @@ impl Service {
             .preset(name)
             .cloned()
             .ok_or_else(|| ServiceError::InvalidInput(format!("unknown preset: {name}")))?;
-        self.apply_preset_locked(&preset).await?;
+        let applied = self.apply_preset_locked(&preset).await?;
         inner.config.active = Some(preset.name);
+        inner.config.last_watts = Some(applied);
+        inner.config.last_profile = Some(preset.profile);
         inner.config.save(&self.config_path).map_err(io_error)?;
         Ok(())
     }
 
-    async fn apply_preset_locked(&self, preset: &Preset) -> Result<(), ServiceError> {
+    async fn apply_preset_locked(&self, preset: &Preset) -> Result<Watts, ServiceError> {
         // Profile first: the firmware may reset limits when the profile changes.
         self.profile
             .set_profile(preset.profile)
@@ -242,8 +249,7 @@ impl Service {
         sleep(self.profile_settle).await;
         self.sysfs
             .set_power_limits(preset.watts)
-            .map_err(io_error)?;
-        Ok(())
+            .map_err(io_error)
     }
 
     pub async fn save_preset(&self, sender: &str, preset: PresetDto) -> Result<(), ServiceError> {
@@ -401,16 +407,50 @@ impl Service {
         self.power.power(action).await.map_err(io_error)
     }
 
-    /// Re-applies the active preset after boot or resume, without asking polkit.
-    pub async fn restore_active(&self) -> Result<(), ServiceError> {
-        let inner = self.inner.lock().await;
-        let Some(name) = inner.config.active.clone() else {
-            return Ok(());
+    /// Re-applies the active preset or the last manual settings after boot or
+    /// resume, without asking polkit. Each step is best-effort so one failure
+    /// does not skip the later ones.
+    pub async fn restore_all(&self) -> Result<(), ServiceError> {
+        let (preset, last_profile, last_watts, charge_limit) = {
+            let inner = self.inner.lock().await;
+            let preset = inner
+                .config
+                .active
+                .as_deref()
+                .and_then(|name| inner.config.preset(name).cloned());
+            (
+                preset,
+                inner.config.last_profile,
+                inner.config.last_watts,
+                inner.config.charge_limit,
+            )
         };
-        let Some(preset) = inner.config.preset(&name).cloned() else {
-            return Ok(());
-        };
-        self.apply_preset_locked(&preset).await
+
+        let target_profile = preset
+            .as_ref()
+            .map(|preset| preset.profile)
+            .or(last_profile);
+        let target_watts = preset.as_ref().map(|preset| preset.watts).or(last_watts);
+
+        if let Some(profile) = target_profile {
+            match self.profile.set_profile(profile).await {
+                Ok(()) => sleep(self.profile_settle).await,
+                Err(err) => {
+                    eprintln!("deckpaneld: restoring profile after startup/resume failed: {err}");
+                }
+            }
+        }
+        if let Some(watts) = target_watts
+            && let Err(err) = self.sysfs.set_power_limits(watts)
+        {
+            eprintln!("deckpaneld: restoring power limits after startup/resume failed: {err}");
+        }
+        if let Some(percent) = charge_limit
+            && let Err(err) = self.sysfs.set_charge_limit(percent)
+        {
+            eprintln!("deckpaneld: restoring charge limit after startup/resume failed: {err}");
+        }
+        Ok(())
     }
 
     /// Releases InputPlumber intercept mode on daemon shutdown.
@@ -900,12 +940,22 @@ mod tests {
     }
 
     #[test]
-    fn restore_active_reapplies_preset_after_startup_or_resume() {
+    fn restore_all_reapplies_preset_after_startup_or_resume() {
         let env = Env::new();
         {
             let service = env.service();
             zbus::block_on(service.save_preset(":1.1", test_preset())).unwrap();
             zbus::block_on(service.apply_preset(":1.1", "Test")).unwrap();
+            let config = Config::load(&env.config_path).unwrap();
+            assert_eq!(
+                config.last_watts,
+                Some(Watts {
+                    spl: 11,
+                    sppt: 12,
+                    fppt: 13
+                })
+            );
+            assert_eq!(config.last_profile, Some(Profile::Balanced));
         }
         // Simulate firmware resetting limits across a reboot/resume.
         env.sysfs.set_power_limits(Watts::flat(5)).unwrap();
@@ -913,7 +963,7 @@ mod tests {
         // A fresh daemon instance loads the persisted config and restores the active preset.
         env.profile_calls.lock().unwrap().clear();
         let restored = env.service();
-        zbus::block_on(restored.restore_active()).unwrap();
+        zbus::block_on(restored.restore_all()).unwrap();
         let state = zbus::block_on(restored.get_state()).unwrap();
         assert_eq!(state.active_preset, "Test");
         assert_eq!(
@@ -925,6 +975,67 @@ mod tests {
             (limits[0].current, limits[1].current, limits[2].current),
             (11, 12, 13)
         );
+    }
+
+    #[test]
+    fn restore_all_restores_manual_tdp_profile_and_charge_limit() {
+        let env = Env::new();
+        {
+            let service = env.service();
+            zbus::block_on(service.set_tdp(":1.1", 18)).unwrap();
+            zbus::block_on(service.set_profile(":1.1", "performance")).unwrap();
+            zbus::block_on(service.set_charge_limit(":1.1", 70)).unwrap();
+        }
+        let config = Config::load(&env.config_path).unwrap();
+        assert_eq!(config.active, None);
+        assert_eq!(config.last_watts, Some(Watts::flat(18)));
+        assert_eq!(config.last_profile, Some(Profile::Performance));
+        assert_eq!(config.charge_limit, Some(70));
+
+        env.sysfs.set_profile(Profile::LowPower).unwrap();
+        env.sysfs.set_power_limits(Watts::flat(5)).unwrap();
+        env.sysfs.set_charge_limit(100).unwrap();
+        env.profile_calls.lock().unwrap().clear();
+
+        let restored = env.service();
+        zbus::block_on(restored.restore_all()).unwrap();
+        assert_eq!(
+            env.profile_calls.lock().unwrap().as_slice(),
+            [Profile::Performance]
+        );
+        let limits = current_limits(&env.sysfs);
+        assert_eq!(
+            (limits[0].current, limits[1].current, limits[2].current),
+            (18, 18, 18)
+        );
+        assert_eq!(env.sysfs.charge_limit().unwrap(), 70);
+    }
+
+    #[test]
+    fn restore_all_continues_after_one_step_fails() {
+        let env = Env::new();
+        let config = Config {
+            last_watts: Some(Watts::flat(18)),
+            last_profile: Some(Profile::Performance),
+            charge_limit: Some(70),
+            ..Default::default()
+        };
+        config.save(&env.config_path).unwrap();
+        // Make power-limit writes fail while the charge threshold stays writable.
+        fs::remove_file(
+            env._dir
+                .path()
+                .join("class/firmware-attributes/asus-armoury/attributes/ppt_pl1_spl/max_value"),
+        )
+        .unwrap();
+
+        let service = env.service();
+        zbus::block_on(service.restore_all()).unwrap();
+        assert_eq!(
+            env.profile_calls.lock().unwrap().as_slice(),
+            [Profile::Performance]
+        );
+        assert_eq!(env.sysfs.charge_limit().unwrap(), 70);
     }
 
     #[test]
@@ -1016,7 +1127,7 @@ mod tests {
     fn restore_without_active_preset_does_nothing() {
         let env = Env::new();
         let service = env.service();
-        zbus::block_on(service.restore_active()).unwrap();
+        zbus::block_on(service.restore_all()).unwrap();
         assert!(env.profile_calls.lock().unwrap().is_empty());
         assert_eq!(current_limits(&env.sysfs)[0].current, 12);
     }

@@ -142,8 +142,8 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         power,
     )?);
 
-    if let Err(err) = service.restore_active().await {
-        eprintln!("deckpaneld: restoring active preset on startup failed: {err}");
+    if let Err(err) = service.restore_all().await {
+        eprintln!("deckpaneld: restoring settings on startup failed: {err}");
     }
 
     let existing = conn

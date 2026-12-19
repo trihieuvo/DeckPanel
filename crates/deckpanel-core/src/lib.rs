@@ -143,6 +143,15 @@ pub struct Config {
     pub presets: Vec<Preset>,
     /// Name of the preset to restore after boot or resume.
     pub active: Option<String>,
+    /// Wattages last applied by hand or by a preset.
+    #[serde(default)]
+    pub last_watts: Option<Watts>,
+    /// Platform profile last selected by hand or by a preset.
+    #[serde(default)]
+    pub last_profile: Option<Profile>,
+    /// Charge threshold last set by the user.
+    #[serde(default)]
+    pub charge_limit: Option<u8>,
 }
 
 const MAX_PRESET_NAME_CHARS: usize = 24;
@@ -175,6 +184,9 @@ impl Default for Config {
                 },
             ],
             active: None,
+            last_watts: None,
+            last_profile: None,
+            charge_limit: None,
         }
     }
 }
@@ -970,11 +982,41 @@ mod tests {
     }
 
     #[test]
+    fn config_loads_old_file_without_new_fields() {
+        let tmp = TempDir::new("config-old");
+        let path = tmp.path.join("config.toml");
+        write_file(
+            &path,
+            r#"
+active = "Turbo"
+
+[[presets]]
+name = "Turbo"
+watts = { spl = 25, sppt = 25, fppt = 25 }
+profile = "performance"
+"#,
+        );
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.active.as_deref(), Some("Turbo"));
+        assert_eq!(config.presets.len(), 1);
+        assert_eq!(config.last_watts, None);
+        assert_eq!(config.last_profile, None);
+        assert_eq!(config.charge_limit, None);
+    }
+
+    #[test]
     fn config_save_and_load_round_trip_creates_parent() {
         let tmp = TempDir::new("config-roundtrip");
         let path = tmp.path.join("nested/dir/config.toml");
         let mut config = Config {
             active: Some("Turbo".to_owned()),
+            last_watts: Some(Watts {
+                spl: 10,
+                sppt: 12,
+                fppt: 15,
+            }),
+            last_profile: Some(Profile::LowPower),
+            charge_limit: Some(80),
             ..Default::default()
         };
         config

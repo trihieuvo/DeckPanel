@@ -113,7 +113,7 @@ const INPUTPLUMBER_BUS: &str = "org.shadowblip.InputPlumber";
 const INPUTPLUMBER_SETTLE: Duration = Duration::from_secs(2);
 const RESUME_SETTLE: Duration = Duration::from_millis(1500);
 
-/// Re-applies the active preset when systemd-logind reports resume.
+/// Re-applies settings when systemd-logind reports resume.
 pub async fn watch_prepare_for_sleep(service: Arc<Service>, conn: Connection) {
     loop {
         if let Err(err) = watch_prepare_for_sleep_once(&service, &conn).await {
@@ -143,8 +143,8 @@ async fn watch_prepare_for_sleep_once(service: &Service, conn: &Connection) -> z
         }
         // Give the firmware and power-profiles-daemon time to finish resuming.
         sleep(RESUME_SETTLE).await;
-        if let Err(err) = service.restore_active().await {
-            eprintln!("deckpaneld: restoring active preset after resume failed: {err}");
+        if let Err(err) = service.restore_all().await {
+            eprintln!("deckpaneld: restoring settings after resume failed: {err}");
         }
         if let Err(err) = service.rearm_intercept().await {
             eprintln!("deckpaneld: restoring input intercept after resume failed: {err}");

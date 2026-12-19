@@ -44,6 +44,35 @@ pub enum IoCommand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Quick,
+    Performance,
+    System,
+}
+
+impl Tab {
+    pub const ALL: [Self; 3] = [Self::Quick, Self::Performance, Self::System];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Quick => "Nhanh",
+            Self::Performance => "Hiệu năng",
+            Self::System => "Hệ thống",
+        }
+    }
+
+    pub fn previous(self) -> Self {
+        let index = Self::ALL.iter().position(|tab| *tab == self).unwrap_or(0);
+        Self::ALL[(index + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    pub fn next(self) -> Self {
+        let index = Self::ALL.iter().position(|tab| *tab == self).unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavAction {
     Up,
     Down,
@@ -51,10 +80,13 @@ pub enum NavAction {
     Right,
     Enter,
     Close,
+    PrevTab,
+    NextTab,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
+    SelectTab(Tab),
     ApplyPreset(usize),
     ToggleExpand,
     SetFlat(u32),
@@ -163,6 +195,7 @@ pub struct App {
     pub charge_limit: u8,
     pub watts: Watts,
     pub tdp_expanded: bool,
+    pub tab: Tab,
     pub selected_row: usize,
     pending: Option<PendingState>,
     pub telemetry: Telemetry,
@@ -219,6 +252,7 @@ impl App {
             charge_limit: 0,
             watts: Watts::flat(15),
             tdp_expanded: false,
+            tab: Tab::Quick,
             selected_row: 0,
             pending: None,
             telemetry: Telemetry::default(),
@@ -245,32 +279,33 @@ impl App {
     }
 
     pub fn row_list(&self) -> Vec<Row> {
-        let mut rows = vec![
-            Row::Brightness,
-            Row::Volume,
-            Row::Wifi,
-            Row::Bluetooth,
-            Row::Preset,
-            Row::Tdp,
-        ];
-        if self.tdp_expanded {
-            rows.extend([Row::Spl, Row::Sppt, Row::Fppt]);
+        match self.tab {
+            Tab::Quick => vec![
+                Row::Brightness,
+                Row::Volume,
+                Row::Wifi,
+                Row::Bluetooth,
+            ],
+            Tab::Performance => {
+                let mut rows = vec![Row::Preset, Row::Tdp];
+                if self.tdp_expanded {
+                    rows.extend([Row::Spl, Row::Sppt, Row::Fppt]);
+                }
+                rows.extend([
+                    Row::Profile,
+                    Row::SavePreset,
+                    Row::AddPreset,
+                    Row::DeletePreset,
+                ]);
+                rows
+            }
+            Tab::System => vec![Row::Charge, Row::Screen, Row::Power],
         }
-        rows.extend([
-            Row::Profile,
-            Row::Charge,
-            Row::SavePreset,
-            Row::AddPreset,
-            Row::DeletePreset,
-            Row::Screen,
-            Row::Power,
-        ]);
-        rows
     }
 
     /// Scroll position (0..=1) that keeps the focused row on screen: with the
     /// offset at `top / (content - row height)` the row is fully visible in any
-    /// viewport at least as tall as itself.
+    /// viewport at least as tall as itself. Only the active tab's rows count.
     pub fn focus_fraction(&self) -> f32 {
         let preset_lines = self.presets.len().max(1).div_ceil(2) as f32;
         // Approximate heights in logical pixels, mirroring `ui.rs`.
@@ -286,15 +321,18 @@ impl App {
             Row::AddPreset => 0.0,
             Row::DeletePreset => 74.0,
         };
-        const HEADER: f32 = 70.0;
         const TELEMETRY: f32 = 230.0;
+        const FOOTER: f32 = 50.0;
         let rows = self.row_list();
         let selected = self.selected_row.min(rows.len() - 1);
         if selected == 0 {
             return 0.0;
         }
-        let top: f32 = HEADER + rows[..selected].iter().map(height).sum::<f32>();
-        let content: f32 = HEADER + TELEMETRY + rows.iter().map(height).sum::<f32>();
+        let top: f32 = rows[..selected].iter().map(height).sum::<f32>();
+        let mut content: f32 = rows.iter().map(height).sum::<f32>() + FOOTER;
+        if self.tab == Tab::System {
+            content += TELEMETRY;
+        }
         let row = height(&rows[selected]).max(74.0);
         (top / (content - row).max(1.0)).clamp(0.0, 1.0)
     }
@@ -547,9 +585,19 @@ impl App {
     }
 
     fn select_power_row(&mut self) {
+        self.tab = Tab::System;
         if let Some(index) = self.row_list().iter().position(|row| *row == Row::Power) {
             self.selected_row = index;
         }
+    }
+
+    fn switch_tab(&mut self, tab: Tab) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.selected_row = 0;
+        }
+        self.confirm_delete = None;
+        self.power_confirm = None;
     }
 
     fn start_power_confirmation(&mut self, action: PowerAction, now: Instant) -> Vec<IoCommand> {
@@ -732,6 +780,10 @@ impl App {
             self.power_confirm = None;
         }
         match action {
+            UiAction::SelectTab(tab) => {
+                self.switch_tab(tab);
+                Vec::new()
+            }
             UiAction::ApplyPreset(index) => {
                 if let Some(preset) = self.presets.get(index).cloned() {
                     self.selected_preset = index;
@@ -1067,6 +1119,18 @@ impl App {
                     return Vec::new();
                 }
                 self.request_close()
+            }
+            NavAction::PrevTab => {
+                if !repeat {
+                    self.switch_tab(self.tab.previous());
+                }
+                Vec::new()
+            }
+            NavAction::NextTab => {
+                if !repeat {
+                    self.switch_tab(self.tab.next());
+                }
+                Vec::new()
             }
         }
     }
@@ -1535,6 +1599,7 @@ mod tests {
     fn keyboard_navigation_moves_and_adjusts_rows() {
         let mut app = online();
         let t0 = Instant::now();
+        app.tab = Tab::Performance;
         app.selected_row = app
             .row_list()
             .iter()
@@ -1570,39 +1635,33 @@ mod tests {
     fn expanded_rows_respect_selection_and_activation() {
         let mut app = online();
         let now = Instant::now();
+        app.tab = Tab::Performance;
         app.handle_ui(UiAction::ToggleExpand, now);
         assert_eq!(
             app.row_list(),
             vec![
-                Row::Brightness,
-                Row::Volume,
-                Row::Wifi,
-                Row::Bluetooth,
                 Row::Preset,
                 Row::Tdp,
                 Row::Spl,
                 Row::Sppt,
                 Row::Fppt,
                 Row::Profile,
-                Row::Charge,
                 Row::SavePreset,
                 Row::AddPreset,
                 Row::DeletePreset,
-                Row::Screen,
-                Row::Power,
             ]
         );
-        // Navigate to Profile row: Brightness(0) Volume(1) Wifi(2) Bluetooth(3)
-        // Preset(4) Tdp(5) Spl(6) Sppt(7) Fppt(8) Profile(9)
-        for _ in 0..9 {
+        // Navigate to Profile row: Preset(0) Tdp(1) Spl(2) Sppt(3) Fppt(4) Profile(5)
+        for _ in 0..5 {
             app.handle_nav(NavAction::Down, false, now);
         }
         assert_eq!(app.current_row(), Row::Profile);
         let cmds = app.handle_nav(NavAction::Right, false, now);
         assert_eq!(cmds.len(), 1);
         assert_eq!(app.profile, Profile::Performance);
-        // Charge row toggles between 80 and 100.
-        app.handle_nav(NavAction::Down, false, now);
+        // The System tab has Charge; it toggles between 80 and 100.
+        app.handle_nav(NavAction::NextTab, false, now);
+        assert_eq!(app.tab, Tab::System);
         assert_eq!(app.current_row(), Row::Charge);
         assert_eq!(
             app.handle_nav(NavAction::Enter, false, now),
@@ -1626,6 +1685,7 @@ mod tests {
         let mut app = online();
         app.connectors = vec!["DP-2".into(), "eDP-1".into()];
         let now = Instant::now();
+        app.tab = Tab::System;
         app.selected_row = app
             .row_list()
             .iter()
@@ -1670,14 +1730,127 @@ mod tests {
     }
 
     #[test]
+    fn tabs_group_rows_and_up_down_stays_inside_the_active_tab() {
+        let mut app = online();
+        let now = Instant::now();
+        assert_eq!(app.tab, Tab::Quick);
+        assert_eq!(
+            app.row_list(),
+            vec![
+                Row::Brightness,
+                Row::Volume,
+                Row::Wifi,
+                Row::Bluetooth
+            ]
+        );
+        // Up from the first row wraps inside Nhanh, never into another tab.
+        app.handle_nav(NavAction::Up, false, now);
+        assert_eq!(app.current_row(), Row::Bluetooth);
+        app.handle_nav(NavAction::Down, false, now);
+        assert_eq!(app.current_row(), Row::Brightness);
+
+        app.handle_nav(NavAction::NextTab, false, now);
+        assert_eq!(app.tab, Tab::Performance);
+        assert_eq!(app.selected_row, 0);
+        assert_eq!(
+            app.row_list(),
+            vec![
+                Row::Preset,
+                Row::Tdp,
+                Row::Profile,
+                Row::SavePreset,
+                Row::AddPreset,
+                Row::DeletePreset,
+            ]
+        );
+        app.handle_nav(NavAction::Up, false, now);
+        assert_eq!(app.current_row(), Row::DeletePreset);
+
+        app.handle_nav(NavAction::NextTab, false, now);
+        assert_eq!(app.tab, Tab::System);
+        assert_eq!(app.selected_row, 0);
+        assert_eq!(app.row_list(), vec![Row::Charge, Row::Screen, Row::Power]);
+        app.handle_nav(NavAction::NextTab, false, now);
+        assert_eq!(app.tab, Tab::Quick);
+        app.handle_nav(NavAction::PrevTab, false, now);
+        assert_eq!(app.tab, Tab::System);
+
+        // Repeat tab events are ignored, like other edge-only buttons.
+        app.handle_nav(NavAction::PrevTab, true, now);
+        assert_eq!(app.tab, Tab::System);
+
+        // Tapping a tab switches directly and resets the row selection.
+        app.selected_row = 2;
+        assert!(app.handle_ui(UiAction::SelectTab(Tab::Performance), now).is_empty());
+        assert_eq!(app.tab, Tab::Performance);
+        assert_eq!(app.selected_row, 0);
+    }
+
+    #[test]
+    fn changing_tab_cancels_confirmations() {
+        let mut app = online();
+        let now = Instant::now();
+        // Power confirmation is cancelled by leaving the System tab.
+        select_power_row(&mut app);
+        app.handle_nav(NavAction::Enter, false, now);
+        assert!(app.power_confirmation(now).is_some());
+        app.handle_nav(NavAction::PrevTab, false, now);
+        assert_eq!(app.tab, Tab::Performance);
+        assert_eq!(app.power_confirmation(now), None);
+
+        // Delete confirmation is cancelled by switching tabs too.
+        app.handle_ui(UiAction::DeletePreset, now);
+        assert!(app.confirm_delete.is_some());
+        app.handle_nav(NavAction::NextTab, false, now);
+        assert_eq!(app.confirm_delete, None);
+
+        // Touch tab selection also cancels pending confirmations.
+        select_power_row(&mut app);
+        app.handle_nav(NavAction::Enter, false, now);
+        assert!(app.power_confirmation(now).is_some());
+        app.handle_ui(UiAction::SelectTab(Tab::Quick), now);
+        assert_eq!(app.power_confirmation(now), None);
+    }
+
+    #[test]
+    fn focus_fraction_tracks_only_the_active_tab() {
+        let mut app = online();
+        app.tab = Tab::Quick;
+        app.selected_row = 2;
+        let quick = app.focus_fraction();
+        assert!((0.0..=1.0).contains(&quick) && quick > 0.0);
+
+        app.tab = Tab::System;
+        app.selected_row = 2;
+        let system = app.focus_fraction();
+        assert!((0.0..=1.0).contains(&system) && system > 0.0);
+        assert_ne!(quick, system);
+
+        app.tab = Tab::Performance;
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::DeletePreset)
+            .unwrap();
+        let last = app.focus_fraction();
+        assert!(last > system && last <= 1.0);
+    }
+
+    #[test]
     fn quick_rows_are_first_and_missing_controls_are_ignored() {
         let mut app = App::new();
-        let rows = app.row_list();
         assert_eq!(
-            &rows[..4],
-            &[Row::Brightness, Row::Volume, Row::Wifi, Row::Bluetooth]
+            app.row_list(),
+            vec![
+                Row::Brightness,
+                Row::Volume,
+                Row::Wifi,
+                Row::Bluetooth,
+            ]
         );
-        assert_eq!(rows[4], Row::Preset);
+        app.tab = Tab::Performance;
+        assert_eq!(app.row_list()[0], Row::Preset);
+        app.tab = Tab::Quick;
         let now = Instant::now();
         assert_eq!(app.current_row(), Row::Brightness);
         assert!(app.handle_ui(UiAction::SetBrightness(40), now).is_empty());
@@ -2026,6 +2199,7 @@ mod tests {
     }
 
     fn select_power_row(app: &mut App) {
+        app.tab = Tab::System;
         app.selected_row = app
             .row_list()
             .iter()
@@ -2227,6 +2401,7 @@ mod tests {
             Some(PowerAction::PowerOff)
         );
         assert_eq!(app.current_row(), Row::Power);
+        assert_eq!(app.tab, Tab::System);
         assert_eq!(
             app.selected_row,
             app.row_list().iter().position(|row| *row == Row::Power).unwrap()
@@ -2343,6 +2518,7 @@ mod tests {
         let mut app = online();
         app.handle_ui(UiAction::PowerPress(PowerAction::Suspend), t0);
         assert!(app.power_confirmation(t0).is_some());
+        app.tab = Tab::Performance;
         app.selected_row = app
             .row_list()
             .iter()

@@ -42,6 +42,11 @@ pub fn map_inputplumber_event(event: &str, value: f64) -> Option<NavAction> {
         "ui_right" => Some(NavAction::Right),
         "ui_accept" => Some(NavAction::Enter),
         "ui_back" => Some(NavAction::Close),
+        // InputPlumber's D-Bus target names the shoulder buttons ui_l1/ui_r1
+        // (present in /usr/share/inputplumber/schema/capability_map_v1.json
+        // and the /usr/bin/inputplumber binary).
+        "ui_l1" => Some(NavAction::PrevTab),
+        "ui_r1" => Some(NavAction::NextTab),
         _ => None,
     }
 }
@@ -73,6 +78,24 @@ mod tests {
             map_inputplumber_event("ui_back", 1.0),
             Some(NavAction::Close)
         );
+        assert_eq!(
+            map_inputplumber_event("ui_l1", 1.0),
+            Some(NavAction::PrevTab)
+        );
+        assert_eq!(
+            map_inputplumber_event("ui_r1", 1.0),
+            Some(NavAction::NextTab)
+        );
+    }
+
+    #[test]
+    fn shoulder_buttons_fire_once_on_the_rising_edge() {
+        let mut tracker = InputTracker::default();
+        assert_eq!(tracker.map("ui_l1", 1.0), Some(NavAction::PrevTab));
+        assert_eq!(tracker.map("ui_l1", 1.0), None);
+        assert_eq!(tracker.map("ui_l1", 0.0), None);
+        assert_eq!(tracker.map("ui_r1", 1.0), Some(NavAction::NextTab));
+        assert_eq!(tracker.map("ui_r1", 0.75), None);
     }
 
     #[test]
