@@ -14,6 +14,9 @@ license=('custom')
 depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon')
 makedepends=('cargo')
 optdepends=(
+  'vulkan-icd-loader: GPU rendering via wgpu for true transparency and blur (falls back to tiny-skia)'
+  'vulkan-radeon: AMD Vulkan driver for ROG Ally'
+  'mesa: OpenGL/EGL fallback backend for wgpu'
   'wireplumber: volume, microphone and audio output via wpctl'
   'libpulse: audio change sync via pactl'
   'kscreen: refresh rate and VRR via kscreen-doctor'

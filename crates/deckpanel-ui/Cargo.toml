@@ -9,4 +9,12 @@ deckpanel-ipc.workspace = true
 zbus.workspace = true
 futures-util.workspace = true
 iced.workspace = true
-iced_layershell.workspace = true
+iced_core = "0.14"
+iced_futures = "0.14"
+iced_graphics = "0.14"
+iced_program = "0.14"
+iced_renderer = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia"] }
+iced_runtime = "0.14"
+layershellev = { version = "0.19", default-features = false }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging"] }

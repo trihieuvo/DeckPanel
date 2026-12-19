@@ -17,10 +17,16 @@ use iced::{
 
 /// Visual gap between the floating blades and top/right/bottom screen edges.
 pub const SCREEN_MARGIN: f32 = 24.0;
-/// No inner shadow apron on tiny-skia/softbuffer (Xrgb8888 renders transparent
-/// padding black and tiny-skia shadows ignore clip_mask across frames).
-pub const SHADOW_PAD: f32 = 0.0;
-/// Layer-shell compositor margin (top, right, bottom).
+/// Shadow apron padding inside the layer surface when running on `wgpu`.
+/// Top/right/bottom equal `SCREEN_MARGIN` so the compositor margin drops to 0
+/// while the visible blade edges stay **exactly 24 px** from screen edges.
+pub const SHADOW_PAD_TOP: f32 = SCREEN_MARGIN;
+pub const SHADOW_PAD_RIGHT: f32 = SCREEN_MARGIN;
+pub const SHADOW_PAD_BOTTOM: f32 = SCREEN_MARGIN;
+pub const SHADOW_PAD_LEFT: f32 = 36.0;
+/// Horizontal slide-in distance (px) used during the panel entrance spring.
+pub const SLIDE_OFFSET_MAX: f32 = 42.0;
+/// Layer-shell compositor margin (top, right, bottom) on CPU `tiny-skia` fallback.
 pub const LAYER_MARGIN: i32 = SCREEN_MARGIN as i32;
 
 /// Width of the detached vertical navigation rail.
@@ -31,8 +37,8 @@ pub const BLADE_GAP: f32 = 12.0;
 pub const SHEET_WIDTH: f32 = 486.0;
 /// Combined visual width of both detached capsules (excluding shadow apron).
 pub const PANEL_WIDTH: f32 = RAIL_WIDTH + BLADE_GAP + SHEET_WIDTH;
-/// Surface width requested from the layer-shell compositor (includes shadow apron).
-pub const LAYER_SURFACE_WIDTH: u32 = (PANEL_WIDTH + SHADOW_PAD * 2.0) as u32;
+/// Default floating window width (matches wgpu surface width).
+pub const LAYER_SURFACE_WIDTH: u32 = (PANEL_WIDTH + SHADOW_PAD_LEFT + SHADOW_PAD_RIGHT) as u32;
 
 pub const RAIL_PAD_V: f32 = 14.0;
 pub const RAIL_PAD_H: f32 = 7.0;
@@ -125,13 +131,21 @@ pub const ACCENT_CONTAINER_HOVER: Color = rgba(66, 146, 242, 0.42);
 pub const ACCENT_BORDER: Color = rgba(145, 195, 253, 0.78);
 pub const ON_ACCENT: Color = rgba(7, 19, 33, 1.0);
 
-// Glass surfaces (semi-transparent + layered depth, readable without blur)
+// Glass surfaces: semi-transparent (fallback when blur is unavailable).
 pub const SHELL_TOP: Color = rgba(28, 34, 48, 0.87);
 pub const SHELL_MID: Color = rgba(16, 20, 30, 0.91);
 pub const SHELL_BOT: Color = rgba(22, 27, 40, 0.87);
 
 pub const RAIL_TOP: Color = rgba(30, 36, 52, 0.88);
 pub const RAIL_BOT: Color = rgba(15, 19, 29, 0.92);
+
+// Draft A glass alpha values used when KWin blur is active.
+pub const SHELL_BLUR_TOP: Color = rgba(28, 34, 48, 0.72);
+pub const SHELL_BLUR_MID: Color = rgba(16, 20, 30, 0.78);
+pub const SHELL_BLUR_BOT: Color = rgba(22, 27, 40, 0.72);
+
+pub const RAIL_BLUR_TOP: Color = rgba(30, 36, 52, 0.74);
+pub const RAIL_BLUR_BOT: Color = rgba(15, 19, 29, 0.80);
 
 pub const CARD_TOP: Color = rgba(255, 255, 255, 0.095);
 pub const CARD_BOT: Color = rgba(255, 255, 255, 0.04);
@@ -147,10 +161,8 @@ pub const GLASS_PILL_PRESSED: Color = rgba(255, 255, 255, 0.055);
 pub const GLASS_PILL_DISABLED: Color = rgba(255, 255, 255, 0.04);
 pub const GLASS_TRACK: Color = rgba(255, 255, 255, 0.12);
 
-// Rim & divider highlights (top specular sheen)
-pub const RIM_SPECULAR_TOP: Color = rgba(255, 255, 255, 0.36);
-pub const RIM_SPECULAR_MID: Color = rgba(255, 255, 255, 0.15);
-pub const RIM_SPECULAR_BOT: Color = rgba(255, 255, 255, 0.09);
+// Rim & divider highlights (glass specular border)
+pub const RIM_SPECULAR_MID: Color = rgba(255, 255, 255, 0.22);
 pub const RIM_CARD: Color = rgba(255, 255, 255, 0.13);
 pub const DIVIDER: Color = rgba(255, 255, 255, 0.09);
 
@@ -176,15 +188,43 @@ pub const DANGER_BORDER: Color = rgba(255, 107, 122, 0.46);
 pub const SCROLL_THUMB: Color = rgba(255, 255, 255, 0.22);
 pub const SCROLL_THUMB_HOVER: Color = rgba(255, 255, 255, 0.34);
 
-// NOTE: iced_tiny_skia 0.14.1 draws quad shadows with `draw_pixmap(..., None)`
-// (ignoring clip_mask), so non-zero shadows darken undamaged regions on every
-// partial redraw and burn CPU with a per-pixel SDF loop. Keep shadows disabled
-// on the CPU renderer.
-pub const PANEL_SHADOW: Shadow = Shadow {
-    color: Color::TRANSPARENT,
-    offset: Vector::ZERO,
-    blur_radius: 0.0,
+// Shadows are enabled on `wgpu` where alpha blending and clipping work properly;
+// `iced_tiny_skia` 0.14.1 ignores clip_mask on quad shadows and burns CPU.
+pub const PANEL_SHADOW_GPU: Shadow = Shadow {
+    color: rgba(0, 0, 0, 0.44),
+    offset: Vector::new(0.0, 10.0),
+    blur_radius: 26.0,
 };
+
+pub const FOCUS_SHADOW_GPU: Shadow = Shadow {
+    color: rgba(78, 152, 247, 0.28),
+    offset: Vector::new(0.0, 6.0),
+    blur_radius: 16.0,
+};
+
+pub const fn panel_shadow(is_gpu: bool) -> Shadow {
+    if is_gpu {
+        PANEL_SHADOW_GPU
+    } else {
+        Shadow {
+            color: Color::TRANSPARENT,
+            offset: Vector::ZERO,
+            blur_radius: 0.0,
+        }
+    }
+}
+
+pub const fn focus_shadow(is_gpu: bool) -> Shadow {
+    if is_gpu {
+        FOCUS_SHADOW_GPU
+    } else {
+        Shadow {
+            color: Color::TRANSPARENT,
+            offset: Vector::ZERO,
+            blur_radius: 0.0,
+        }
+    }
+}
 
 pub const FOCUS_SHADOW: Shadow = Shadow {
     color: Color::TRANSPARENT,
@@ -204,33 +244,52 @@ fn linear(css_deg: f32, stops: &[(f32, Color)]) -> Background {
     Background::Gradient(Gradient::Linear(grad))
 }
 
-pub fn shell_bg() -> Background {
-    linear(
-        155.0,
-        &[(0.0, SHELL_TOP), (0.52, SHELL_MID), (1.0, SHELL_BOT)],
-    )
-}
-
-pub fn rail_bg() -> Background {
-    linear(175.0, &[(0.0, RAIL_TOP), (1.0, RAIL_BOT)])
-}
-
-pub fn specular_rim_bg() -> Background {
-    linear(
-        165.0,
-        &[
-            (0.0, RIM_SPECULAR_TOP),
-            (0.32, RIM_SPECULAR_MID),
-            (1.0, RIM_SPECULAR_BOT),
-        ],
-    )
-}
-
-pub fn card_bg(focused: bool) -> Background {
-    if focused {
-        linear(160.0, &[(0.0, CARD_FOCUS_TOP), (1.0, CARD_FOCUS_BOT)])
+pub fn shell_bg(blur_active: bool) -> Background {
+    if blur_active {
+        linear(
+            155.0,
+            &[
+                (0.0, SHELL_BLUR_TOP),
+                (0.52, SHELL_BLUR_MID),
+                (1.0, SHELL_BLUR_BOT),
+            ],
+        )
     } else {
-        linear(160.0, &[(0.0, CARD_TOP), (1.0, CARD_BOT)])
+        linear(
+            155.0,
+            &[(0.0, SHELL_TOP), (0.52, SHELL_MID), (1.0, SHELL_BOT)],
+        )
+    }
+}
+
+pub fn rail_bg(blur_active: bool) -> Background {
+    if blur_active {
+        linear(175.0, &[(0.0, RAIL_BLUR_TOP), (1.0, RAIL_BLUR_BOT)])
+    } else {
+        linear(175.0, &[(0.0, RAIL_TOP), (1.0, RAIL_BOT)])
+    }
+}
+
+pub fn card_bg_t(focus_t: f32) -> Background {
+    let t = focus_t.clamp(0.0, 1.0);
+    let top = crate::anim::lerp_color(CARD_TOP, CARD_FOCUS_TOP, t);
+    let bot = crate::anim::lerp_color(CARD_BOT, CARD_FOCUS_BOT, t);
+    linear(160.0, &[(0.0, top), (1.0, bot)])
+}
+
+pub fn edge_fade_style(top: bool, opacity: f32, blur_active: bool) -> impl Fn(&Theme) -> container::Style {
+    let a = opacity.clamp(0.0, 1.0) * if blur_active { 0.76 } else { 0.90 };
+    let base = if top { SHELL_TOP } else { SHELL_BOT };
+    let solid = Color::from_rgba(base.r, base.g, base.b, a);
+    let clear = Color::from_rgba(base.r, base.g, base.b, 0.0);
+    let bg = if top {
+        linear(180.0, &[(0.0, solid), (1.0, clear)])
+    } else {
+        linear(180.0, &[(0.0, clear), (1.0, solid)])
+    };
+    move |_theme| container::Style {
+        background: Some(bg),
+        ..container::Style::default()
     }
 }
 
@@ -238,54 +297,79 @@ pub fn card_bg(focused: bool) -> Background {
 // Container styles
 // ---------------------------------------------------------------------------
 
-pub fn rim_style(radius: f32) -> impl Fn(&Theme) -> container::Style {
+pub fn rim_style(radius: f32, is_gpu: bool) -> impl Fn(&Theme) -> container::Style {
+    // Transparent outer wrapper that casts the panel shadow without painting
+    // an opaque/milky backing layer behind the translucent glass inner fill.
+    let _ = radius;
     move |_theme| container::Style {
-        background: Some(specular_rim_bg()),
+        background: None,
         border: border::rounded(radius),
-        shadow: PANEL_SHADOW,
+        shadow: panel_shadow(is_gpu),
         ..container::Style::default()
     }
 }
 
-pub fn rail_inner_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(rail_bg()),
-        border: border::rounded(RADIUS_RAIL - 1.0),
-        text_color: Some(TEXT_PRIMARY),
-        ..container::Style::default()
-    }
-}
-
-pub fn sheet_inner_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(shell_bg()),
-        border: border::rounded(RADIUS_SHEET - 1.0),
-        text_color: Some(TEXT_PRIMARY),
-        ..container::Style::default()
-    }
-}
-
-pub fn card_style(focused: bool) -> impl Fn(&Theme) -> container::Style {
+pub fn rail_inner_style(blur_active: bool) -> impl Fn(&Theme) -> container::Style {
     move |_theme| container::Style {
-        background: Some(card_bg(focused)),
+        background: Some(rail_bg(blur_active)),
         border: Border {
-            color: if focused { ACCENT_BORDER } else { RIM_CARD },
+            color: RIM_SPECULAR_MID,
+            width: 1.0,
+            radius: RADIUS_RAIL.into(),
+        },
+        text_color: Some(TEXT_PRIMARY),
+        ..container::Style::default()
+    }
+}
+
+pub fn sheet_inner_style(blur_active: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(shell_bg(blur_active)),
+        border: Border {
+            color: RIM_SPECULAR_MID,
+            width: 1.0,
+            radius: RADIUS_SHEET.into(),
+        },
+        text_color: Some(TEXT_PRIMARY),
+        ..container::Style::default()
+    }
+}
+
+pub fn card_style_animated(focus_t: f32, is_gpu: bool) -> impl Fn(&Theme) -> container::Style {
+    let t = focus_t.clamp(0.0, 1.0);
+    let border_color = crate::anim::lerp_color(RIM_CARD, ACCENT_BORDER, t);
+    let shadow = if is_gpu && t > 0.02 {
+        Shadow {
+            color: Color::from_rgba(
+                FOCUS_SHADOW_GPU.color.r,
+                FOCUS_SHADOW_GPU.color.g,
+                FOCUS_SHADOW_GPU.color.b,
+                FOCUS_SHADOW_GPU.color.a * t,
+            ),
+            offset: Vector::new(0.0, FOCUS_SHADOW_GPU.offset.y * t),
+            blur_radius: FOCUS_SHADOW_GPU.blur_radius * t,
+        }
+    } else {
+        Shadow::default()
+    };
+    move |_theme| container::Style {
+        background: Some(card_bg_t(t)),
+        border: Border {
+            color: border_color,
             width: 1.5,
             radius: RADIUS_CARD.into(),
         },
-        shadow: if focused {
-            FOCUS_SHADOW
-        } else {
-            Shadow::default()
-        },
+        shadow,
         text_color: Some(TEXT_PRIMARY),
         ..container::Style::default()
     }
 }
 
-pub fn focus_bar_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(ACCENT_BRIGHT.into()),
+pub fn focus_bar_style_t(focus_t: f32) -> impl Fn(&Theme) -> container::Style {
+    let t = focus_t.clamp(0.0, 1.0);
+    let color = Color::from_rgba(ACCENT_BRIGHT.r, ACCENT_BRIGHT.g, ACCENT_BRIGHT.b, t);
+    move |_theme| container::Style {
+        background: Some(color.into()),
         border: border::rounded(RADIUS_FULL),
         shadow: Shadow::default(),
         ..container::Style::default()
@@ -332,7 +416,7 @@ pub fn bumper_hint_style(_theme: &Theme) -> container::Style {
 
 pub fn rail_battery_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(card_bg(false)),
+        background: Some(card_bg_t(0.0)),
         border: Border {
             color: RIM_CARD,
             width: 1.0,
@@ -377,7 +461,7 @@ pub fn swatch_style(color: Color) -> impl Fn(&Theme) -> container::Style {
 
 pub fn tele_chip_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(card_bg(false)),
+        background: Some(card_bg_t(0.0)),
         border: Border {
             color: RIM_CARD,
             width: 1.0,
@@ -575,39 +659,6 @@ pub fn fan_chip_style(
             } else {
                 Shadow::default()
             },
-            snap: true,
-        }
-    }
-}
-
-pub fn rail_tab_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let hovered = matches!(status, button::Status::Hovered);
-        let (bg, border_color, width, shadow) = if active {
-            (
-                ACCENT_CONTAINER,
-                ACCENT_BORDER,
-                1.5,
-                FOCUS_SHADOW,
-            )
-        } else if hovered {
-            (GLASS_PILL, RIM_CARD, 1.0, Shadow::default())
-        } else {
-            (Color::TRANSPARENT, Color::TRANSPARENT, 0.0, Shadow::default())
-        };
-        button::Style {
-            background: Some(bg.into()),
-            text_color: if active || hovered {
-                TEXT_PRIMARY
-            } else {
-                TEXT_SECONDARY
-            },
-            border: Border {
-                color: border_color,
-                width,
-                radius: RADIUS_RAIL_TAB.into(),
-            },
-            shadow,
             snap: true,
         }
     }

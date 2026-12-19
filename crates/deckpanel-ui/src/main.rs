@@ -1,3 +1,4 @@
+mod anim;
 mod cli;
 mod desktop;
 mod display;
@@ -5,6 +6,7 @@ mod i18n;
 mod icons;
 mod input;
 mod io;
+mod layer_host;
 mod mangohud;
 mod message;
 mod quick;

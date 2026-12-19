@@ -1,11 +1,13 @@
-//! UI messages, including variants injected by `iced_layershell`.
+//! UI messages exchanged between background I/O, animation loop, and the view.
+
+use std::time::Instant;
 
 use deckpanel_core::{BatteryReading, Telemetry};
 use deckpanel_ipc::{
     AcPolicyDto, FanStateDto, FirmwareStateDto, InhibitorDto, InputModeDto, RgbStateDto,
     State as DaemonState, TuningStateDto,
 };
-use iced_layershell::to_layer_message;
+use iced::widget::scrollable;
 
 use crate::{
     io::IoHandle,
@@ -13,14 +15,27 @@ use crate::{
     state::{NavAction, UiAction},
 };
 
-#[to_layer_message]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderCaps {
+    /// True when rendering with `wgpu` (supports real surface alpha & shadows).
+    pub is_gpu: bool,
+    /// True when the Wayland compositor advertises blur support.
+    pub blur_available: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Ui(UiAction),
     Key(NavAction, bool),
     Pad(NavAction),
     DebounceTick,
-    Redraw,
+    AnimTick(Instant),
+    Scrolled(scrollable::Viewport),
+    WheelScroll(f32),
+    TouchDown(f32, Instant),
+    TouchMove(f32, Instant),
+    TouchUp(Instant),
+    RenderCaps(RenderCaps),
     IoReady(IoHandle),
     DaemonState(DaemonState),
     FanState(FanStateDto),

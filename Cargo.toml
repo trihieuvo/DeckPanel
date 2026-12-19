@@ -20,8 +20,7 @@ serde = { version = "1", features = ["derive"] }
 toml = "1"
 zbus = "6"
 futures-util = "0.3"
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "wayland", "x11", "thread-pool", "canvas"] }
-iced_layershell = { version = "0.19", default-features = false }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "wayland", "x11", "thread-pool", "canvas"] }
 
 [profile.release]
 lto = true

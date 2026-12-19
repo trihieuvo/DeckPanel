@@ -8,15 +8,19 @@ use deckpanel_ipc::PowerAction;
 use iced::{
     Alignment, Color, Element, Font, Length, Padding, Task, Theme, font,
     widget::{
-        button, column, container, operation::snap_to, row, scrollable, slider, space, stack, text,
+        button, column, container,
+        operation::{scroll_to, snap_to},
+        row, scrollable, slider, space, stack, text,
     },
 };
 
 use crate::{
+    anim::{SmoothScroll, Spring, lerp_color},
     i18n::Lang,
     icons::{self, Icon},
     io::{self, IoHandle},
-    message::Message,
+    layer_host::{self, BladeRegions},
+    message::{Message, RenderCaps},
     quick::{RadioState, Rotation, VrrPolicy},
     runtime,
     screen::ScreenPref,
@@ -43,10 +47,188 @@ const FONT_EXTRABOLD: Font = Font {
     ..Font::DEFAULT
 };
 
+const SWITCH_COUNT: usize = 9;
+
+fn switch_index(icon: Icon) -> Option<usize> {
+    match icon {
+        Icon::Mic => Some(0),
+        Icon::Wifi => Some(1),
+        Icon::Bluetooth => Some(2),
+        Icon::Hud => Some(3),
+        Icon::Cpu => Some(4),
+        Icon::Bolt => Some(5),
+        Icon::Rgb => Some(6),
+        Icon::Volume => Some(7),
+        Icon::Battery => Some(8),
+        _ => None,
+    }
+}
+
+fn tab_index(tab: Tab) -> f32 {
+    match tab {
+        Tab::Quick => 0.0,
+        Tab::Performance => 1.0,
+        Tab::System => 2.0,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ViewFx {
+    is_gpu: bool,
+    blur_active: bool,
+    focus_t: f32,
+    switches: [f32; SWITCH_COUNT],
+}
+
+impl Default for ViewFx {
+    fn default() -> Self {
+        Self {
+            is_gpu: false,
+            blur_active: false,
+            focus_t: 1.0,
+            switches: [0.0; SWITCH_COUNT],
+        }
+    }
+}
+
+std::thread_local! {
+    static VIEW_FX: std::cell::Cell<ViewFx> = std::cell::Cell::new(ViewFx::default());
+}
+
+fn current_fx() -> ViewFx {
+    VIEW_FX.with(std::cell::Cell::get)
+}
+
+pub struct UiAnim {
+    pub is_gpu: bool,
+    pub blur_available: bool,
+    pub entrance: Spring,
+    pub tab_indicator: Spring,
+    pub tab_enter: Spring,
+    pub focus_pulse: Spring,
+    pub switches: [Spring; SWITCH_COUNT],
+    pub scroll: SmoothScroll,
+    last_frame: Option<Instant>,
+    initialized_switches: bool,
+}
+
+impl UiAnim {
+    fn new(is_gpu: bool) -> Self {
+        Self {
+            is_gpu,
+            blur_available: false,
+            // Slide/fade in on launch with a crisp ~230 ms spring.
+            entrance: Spring::blade(0.0),
+            tab_indicator: Spring::blade(0.0),
+            tab_enter: Spring::blade(1.0),
+            focus_pulse: Spring::snappy(1.0),
+            switches: [Spring::snappy(0.0); SWITCH_COUNT],
+            scroll: SmoothScroll::new(),
+            last_frame: None,
+            initialized_switches: false,
+        }
+    }
+
+    fn start_entrance(&mut self) {
+        self.entrance.set_target(1.0);
+    }
+
+    fn sync_switch_targets(&mut self, app: &App) {
+        let states = [
+            app.mic_muted == Some(false),
+            app.wifi.enabled,
+            app.bluetooth.enabled,
+            app.mangohud_visible,
+            app.cpu_boost,
+            app.ac_enabled,
+            app.rgb_enabled,
+            app.boot_sound,
+            app.mcu_powersave,
+        ];
+        if !self.initialized_switches {
+            for (spring, &on) in self.switches.iter_mut().zip(&states) {
+                spring.snap_to(if on { 1.0 } else { 0.0 });
+            }
+            self.initialized_switches = true;
+            return;
+        }
+        for (spring, &on) in self.switches.iter_mut().zip(&states) {
+            spring.set_target(if on { 1.0 } else { 0.0 });
+        }
+    }
+
+    fn on_tab_changed(&mut self, tab: Tab) {
+        self.tab_indicator.set_target(tab_index(tab));
+        self.tab_enter.snap_to(0.0);
+        self.tab_enter.set_target(1.0);
+    }
+
+    fn on_focus_changed(&mut self) {
+        self.focus_pulse.snap_to(0.25);
+        self.focus_pulse.set_target(1.0);
+    }
+
+    pub fn is_animating(&self) -> bool {
+        !self.entrance.is_settled()
+            || !self.tab_indicator.is_settled()
+            || !self.tab_enter.is_settled()
+            || !self.focus_pulse.is_settled()
+            || self.switches.iter().any(|s| !s.is_settled())
+            || self.scroll.is_animating()
+    }
+
+    fn step(&mut self, now: Instant) -> bool {
+        let dt = self
+            .last_frame
+            .map_or(1.0 / 60.0, |prev| now.saturating_duration_since(prev).as_secs_f32())
+            .clamp(0.0, 0.05);
+        self.last_frame = Some(now);
+
+        let mut active = false;
+        active |= self.entrance.step(dt);
+        active |= self.tab_indicator.step(dt);
+        active |= self.tab_enter.step(dt);
+        active |= self.focus_pulse.step(dt);
+        for sw in &mut self.switches {
+            active |= sw.step(dt);
+        }
+        let scroll_moved = self.scroll.step(dt);
+        if !active && !scroll_moved {
+            self.last_frame = None;
+        }
+        scroll_moved
+    }
+
+    fn fx(&self) -> ViewFx {
+        let mut switches = [0.0; SWITCH_COUNT];
+        for (dst, src) in switches.iter_mut().zip(&self.switches) {
+            *dst = src.value;
+        }
+        ViewFx {
+            is_gpu: self.is_gpu,
+            blur_active: self.blur_available,
+            focus_t: self.focus_pulse.value.clamp(0.0, 1.0),
+            switches,
+        }
+    }
+
+    fn slide_px(&self) -> f32 {
+        // Keep entrance slide within the right margin so the compositor never clips abruptly.
+        let max_slide = if self.is_gpu {
+            theme::SHADOW_PAD_RIGHT
+        } else {
+            theme::SLIDE_OFFSET_MAX * 0.5
+        };
+        ((1.0 - self.entrance.value.clamp(0.0, 1.12)) * max_slide).max(0.0)
+    }
+}
+
 pub struct Ui {
     pub app: App,
     pub io: Option<IoHandle>,
     pub shutdown_sent: bool,
+    pub anim: UiAnim,
+    pub layer_shell_mode: bool,
     daemon_shutdown_complete: bool,
     quick_shutdown_complete: bool,
 }
@@ -67,12 +249,32 @@ impl Ui {
             app.power_allowed =
                 runtime::power_actions_allowed(config.use_session_bus, &config.sysfs_root);
         }
+        let is_gpu = layer_host::prefers_gpu_backend();
+        let mut anim = UiAnim::new(is_gpu);
+        anim.start_entrance();
         Self {
             app,
             io: None,
             shutdown_sent: false,
+            anim,
+            layer_shell_mode: false,
             daemon_shutdown_complete: false,
             quick_shutdown_complete: false,
+        }
+    }
+
+    pub fn blade_regions(&self) -> BladeRegions {
+        let pad = if self.anim.is_gpu {
+            theme::SCREEN_MARGIN as i32
+        } else {
+            0
+        };
+        BladeRegions {
+            slide_x: self.anim.slide_px().round() as i32,
+            pad_top: pad,
+            pad_right: pad,
+            pad_bottom: pad,
+            is_gpu: self.anim.is_gpu,
         }
     }
 }
@@ -97,43 +299,73 @@ impl Drop for Ui {
     }
 }
 
-pub fn subscription(_ui: &Ui) -> iced::Subscription<Message> {
-    iced::Subscription::batch([
+pub fn subscription(ui: &Ui) -> iced::Subscription<Message> {
+    let mut subs = vec![
         io::subscription(),
-        iced::event::listen_with(map_key_event),
+        iced::event::listen_with(map_ui_event),
         iced::window::close_requests().map(|_| Message::RemoteClose),
-    ])
+    ];
+    // On floating mode (`winit`), use iced's frame subscription only while animating.
+    // On layer-shell mode, `layer_host` drives `AnimTick` directly on its refresh clock.
+    if ui.anim.is_animating() && !ui.layer_shell_mode {
+        subs.push(iced::window::frames().map(Message::AnimTick));
+    }
+    iced::Subscription::batch(subs)
 }
 
-fn map_key_event(
+fn map_ui_event(
     event: iced::Event,
     _status: iced::event::Status,
     _window: iced::window::Id,
 ) -> Option<Message> {
-    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, repeat, .. }) = event else {
-        return None;
-    };
-    use iced::keyboard::{Key, key::Named};
-    let action = match key.as_ref() {
-        Key::Named(Named::ArrowUp) => NavAction::Up,
-        Key::Named(Named::ArrowDown) => NavAction::Down,
-        Key::Named(Named::ArrowLeft) => NavAction::Left,
-        Key::Named(Named::ArrowRight) => NavAction::Right,
-        Key::Named(Named::Enter) => NavAction::Enter,
-        Key::Named(Named::Escape) => NavAction::Close,
-        Key::Named(Named::PageUp) => NavAction::PrevTab,
-        Key::Named(Named::PageDown) | Key::Named(Named::Tab) => NavAction::NextTab,
-        Key::Character("[") => NavAction::PrevTab,
-        Key::Character("]") => NavAction::NextTab,
-        _ => return None,
-    };
-    Some(Message::Key(action, repeat))
+    match event {
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, repeat, .. }) => {
+            use iced::keyboard::{Key, key::Named};
+            let action = match key.as_ref() {
+                Key::Named(Named::ArrowUp) => NavAction::Up,
+                Key::Named(Named::ArrowDown) => NavAction::Down,
+                Key::Named(Named::ArrowLeft) => NavAction::Left,
+                Key::Named(Named::ArrowRight) => NavAction::Right,
+                Key::Named(Named::Enter) => NavAction::Enter,
+                Key::Named(Named::Escape) => NavAction::Close,
+                Key::Named(Named::PageUp) => NavAction::PrevTab,
+                Key::Named(Named::PageDown) | Key::Named(Named::Tab) => NavAction::NextTab,
+                Key::Character("[") => NavAction::PrevTab,
+                Key::Character("]") => NavAction::NextTab,
+                _ => return None,
+            };
+            Some(Message::Key(action, repeat))
+        }
+        iced::Event::Mouse(iced::mouse::Event::WheelScrolled { delta }) => {
+            let dy = match delta {
+                iced::mouse::ScrollDelta::Lines { y, .. } => -y * 64.0,
+                iced::mouse::ScrollDelta::Pixels { y, .. } => -y,
+            };
+            if dy.abs() > 0.1 {
+                Some(Message::WheelScroll(dy))
+            } else {
+                None
+            }
+        }
+        iced::Event::Touch(iced::touch::Event::FingerPressed { position, .. }) => {
+            Some(Message::TouchDown(position.y, Instant::now()))
+        }
+        iced::Event::Touch(iced::touch::Event::FingerMoved { position, .. }) => {
+            Some(Message::TouchMove(position.y, Instant::now()))
+        }
+        iced::Event::Touch(iced::touch::Event::FingerLifted { .. })
+        | iced::Event::Touch(iced::touch::Event::FingerLost { .. }) => {
+            Some(Message::TouchUp(Instant::now()))
+        }
+        _ => None,
+    }
 }
 
 pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
     let now = Instant::now();
     match message {
         Message::Ui(action) => {
+            let prev_tab = ui.app.tab;
             let rescroll = matches!(
                 action,
                 UiAction::ToggleExpand
@@ -142,6 +374,10 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
                     | UiAction::SetGpuMode(_)
             );
             let commands = ui.app.handle_ui(action, now);
+            ui.anim.sync_switch_targets(&ui.app);
+            if ui.app.tab != prev_tab {
+                ui.anim.on_tab_changed(ui.app.tab);
+            }
             let task = apply_commands(ui, commands);
             arm_tick(ui);
             if rescroll {
@@ -152,6 +388,66 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
         }
         Message::Key(action, repeat) => navigate(ui, action, repeat, now),
         Message::Pad(action) => navigate(ui, action, false, now),
+        Message::AnimTick(frame_now) => {
+            let scroll_moved = ui.anim.step(frame_now);
+            if scroll_moved {
+                scroll_to(
+                    SCROLL_ID,
+                    scrollable::AbsoluteOffset {
+                        x: Some(0.0),
+                        y: Some(ui.anim.scroll.current),
+                    },
+                )
+            } else {
+                Task::none()
+            }
+        }
+        Message::Scrolled(viewport) => {
+            let offset = viewport.absolute_offset();
+            let content = viewport.content_bounds().height;
+            let bounds = viewport.bounds().height;
+            ui.anim.scroll.sync_viewport(offset.y, content, bounds);
+            Task::none()
+        }
+        Message::WheelScroll(dy) => {
+            ui.anim.scroll.wheel(dy);
+            scroll_to(
+                SCROLL_ID,
+                scrollable::AbsoluteOffset {
+                    x: Some(0.0),
+                    y: Some(ui.anim.scroll.current),
+                },
+            )
+        }
+        Message::TouchDown(y, at) => {
+            ui.anim.scroll.touch_down(y, at);
+            Task::none()
+        }
+        Message::TouchMove(y, at) => {
+            if ui.anim.scroll.touch_move(y, at) {
+                scroll_to(
+                    SCROLL_ID,
+                    scrollable::AbsoluteOffset {
+                        x: Some(0.0),
+                        y: Some(ui.anim.scroll.current),
+                    },
+                )
+            } else {
+                Task::none()
+            }
+        }
+        Message::TouchUp(at) => {
+            ui.anim.scroll.touch_up(at);
+            Task::none()
+        }
+        Message::RenderCaps(RenderCaps {
+            is_gpu,
+            blur_available,
+        }) => {
+            ui.anim.is_gpu = is_gpu;
+            ui.anim.blur_available = blur_available;
+            Task::none()
+        }
         Message::DebounceTick => {
             let commands = ui.app.tick(now);
             apply_commands(ui, commands)
@@ -173,18 +469,22 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
         }
         Message::AcPolicy(policy) => {
             ui.app.apply_ac_policy(policy);
+            ui.anim.sync_switch_targets(&ui.app);
             Task::none()
         }
         Message::TuningState(state) => {
             ui.app.apply_tuning_state(state);
+            ui.anim.sync_switch_targets(&ui.app);
             Task::none()
         }
         Message::RgbState(state) => {
             ui.app.apply_rgb_state(state);
+            ui.anim.sync_switch_targets(&ui.app);
             Task::none()
         }
         Message::FirmwareState(state) => {
             ui.app.apply_firmware_state(state);
+            ui.anim.sync_switch_targets(&ui.app);
             Task::none()
         }
         Message::InputMode(mode) => {
@@ -209,6 +509,7 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
         }
         Message::QuickState(state) => {
             ui.app.apply_quick_state(state, now);
+            ui.anim.sync_switch_targets(&ui.app);
             Task::none()
         }
         Message::QuickNotice(notice) => {
@@ -253,7 +554,6 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
             ui.daemon_shutdown_complete = true;
             maybe_exit(ui)
         }
-        _ => Task::none(),
     }
 }
 
@@ -261,8 +561,15 @@ const SCROLL_ID: &str = "panel";
 
 fn navigate(ui: &mut Ui, action: NavAction, repeat: bool, now: Instant) -> Task<Message> {
     let rows = ui.app.row_list().len();
+    let prev_row = ui.app.selected_row;
     let tab = ui.app.tab;
     let commands = ui.app.handle_nav(action, repeat, now);
+    ui.anim.sync_switch_targets(&ui.app);
+    if tab != ui.app.tab {
+        ui.anim.on_tab_changed(ui.app.tab);
+    } else if prev_row != ui.app.selected_row {
+        ui.anim.on_focus_changed();
+    }
     let task = apply_commands(ui, commands);
     if matches!(action, NavAction::Left | NavAction::Right) {
         arm_tick(ui);
@@ -287,13 +594,20 @@ fn arm_tick(ui: &Ui) {
     }
 }
 
-fn scroll_to_focus(ui: &Ui) -> Task<Message> {
-    let offset = scrollable::RelativeOffset {
-        x: 0.0,
-        y: ui.app.focus_fraction(),
-    };
-    // The no-op message makes the new offset get drawn right away.
-    snap_to(SCROLL_ID, offset).chain(Task::done(Message::Redraw))
+fn scroll_to_focus(ui: &mut Ui) -> Task<Message> {
+    let max_y = ui.anim.scroll.max_offset();
+    if max_y > 1.0 {
+        let target_y = (ui.app.focus_fraction() * max_y).clamp(0.0, max_y);
+        ui.anim.scroll.scroll_to(target_y);
+        Task::none()
+    } else {
+        // Viewport bounds not yet reported; fall back to a relative snap once.
+        let offset = scrollable::RelativeOffset {
+            x: 0.0,
+            y: ui.app.focus_fraction(),
+        };
+        snap_to(SCROLL_ID, offset)
+    }
 }
 
 fn maybe_exit(ui: &Ui) -> Task<Message> {
@@ -389,17 +703,19 @@ fn card_head<'a>(kind: Icon, icon_color: Color, title: &'a str, trailing: Option
 }
 
 fn card<'a>(content: impl Into<El<'a>>, focused: bool) -> El<'a> {
+    let fx = current_fx();
+    let t = if focused { fx.focus_t } else { 0.0 };
     let base: El<'a> = container(content)
         .width(Length::Fill)
         .padding(theme::CARD_PAD)
-        .style(theme::card_style(focused))
+        .style(theme::card_style_animated(t, fx.is_gpu))
         .into();
     if focused {
         let bar: El<'a> = container(
             container(space())
                 .width(Length::Fixed(4.0))
                 .height(Length::Fill)
-                .style(theme::focus_bar_style),
+                .style(theme::focus_bar_style_t(t)),
         )
         .padding(Padding {
             top: 17.0,
@@ -479,30 +795,39 @@ fn pill_button_sized<'a>(
 }
 
 fn m3_switch<'a>(
-    toggled: bool,
+    t: f32,
     enabled: bool,
     on_press: Option<Message>,
 ) -> El<'a> {
+    let fx = current_fx();
+    let t = t.clamp(0.0, 1.0);
     let track_bg = if !enabled {
         theme::rgba(255, 255, 255, 0.06)
-    } else if toggled {
-        theme::ACCENT
     } else {
-        theme::GLASS_TRACK
+        lerp_color(theme::GLASS_TRACK, theme::ACCENT, t)
     };
     let track_border = if !enabled {
         theme::rgba(255, 255, 255, 0.08)
-    } else if toggled {
-        theme::ACCENT_BRIGHT
     } else {
-        theme::RIM_CARD
+        lerp_color(theme::RIM_CARD, theme::ACCENT_BRIGHT, t)
     };
     let knob_color = if !enabled {
         theme::TEXT_MUTED
-    } else if toggled {
-        theme::ON_ACCENT
     } else {
-        theme::TEXT_SECONDARY
+        lerp_color(theme::TEXT_SECONDARY, theme::ON_ACCENT, t)
+    };
+    let travel = (theme::SWITCH_TRACK_W - 8.0 - theme::SWITCH_KNOB_SIZE).max(0.0);
+    let knob_left = 4.0 + travel * t;
+    let knob_top = ((theme::SWITCH_TRACK_H - theme::SWITCH_KNOB_SIZE) * 0.5).max(0.0);
+    let shadow = if fx.is_gpu && enabled && t > 0.05 {
+        let base = theme::FOCUS_SHADOW_GPU;
+        iced::Shadow {
+            color: Color::from_rgba(base.color.r, base.color.g, base.color.b, base.color.a * t),
+            offset: iced::Vector::new(0.0, base.offset.y * t),
+            blur_radius: base.blur_radius * t,
+        }
+    } else {
+        iced::Shadow::default()
     };
     let knob = container(space())
         .width(Length::Fixed(theme::SWITCH_KNOB_SIZE))
@@ -513,30 +838,26 @@ fn m3_switch<'a>(
             shadow: iced::Shadow::default(),
             ..container::Style::default()
         });
-    let track = container(knob)
-        .width(Length::Fixed(theme::SWITCH_TRACK_W))
-        .height(Length::Fixed(theme::SWITCH_TRACK_H))
-        .padding(Padding::from(4.0))
-        .align_y(Alignment::Center)
-        .align_x(if toggled {
-            Alignment::End
-        } else {
-            Alignment::Start
-        })
-        .style(move |_theme| container::Style {
-            background: Some(track_bg.into()),
-            border: iced::Border {
-                color: track_border,
-                width: 1.5,
-                radius: theme::RADIUS_FULL.into(),
-            },
-            shadow: if toggled && enabled {
-                theme::FOCUS_SHADOW
-            } else {
-                iced::Shadow::default()
-            },
-            ..container::Style::default()
-        });
+    let track = container(
+        container(knob).padding(Padding {
+            top: knob_top,
+            right: 0.0,
+            bottom: 0.0,
+            left: knob_left,
+        }),
+    )
+    .width(Length::Fixed(theme::SWITCH_TRACK_W))
+    .height(Length::Fixed(theme::SWITCH_TRACK_H))
+    .style(move |_theme| container::Style {
+        background: Some(track_bg.into()),
+        border: iced::Border {
+            color: track_border,
+            width: 1.5,
+            radius: theme::RADIUS_FULL.into(),
+        },
+        shadow,
+        ..container::Style::default()
+    });
     let mut btn = button(
         container(track)
             .width(Length::Fixed(theme::SWITCH_TRACK_W))
@@ -712,7 +1033,8 @@ fn rail_tab_icon(tab: Tab) -> Icon {
     }
 }
 
-fn nav_rail(app: &App) -> El<'_> {
+fn nav_rail(app: &App, tab_indicator_pos: f32) -> El<'_> {
+    let fx = current_fx();
     let tab_buttons: Vec<El<'_>> = Tab::ALL
         .into_iter()
         .map(|tab| {
@@ -733,6 +1055,7 @@ fn nav_rail(app: &App) -> El<'_> {
             ]
             .spacing(5)
             .align_x(Alignment::Center);
+            // Active highlight pill is rendered in the sliding indicator layer below.
             button(
                 container(content)
                     .width(Length::Fill)
@@ -743,11 +1066,64 @@ fn nav_rail(app: &App) -> El<'_> {
             .width(Length::Fill)
             .height(Length::Fixed(theme::RAIL_TAB_HEIGHT))
             .padding([4.0, 2.0])
-            .style(theme::rail_tab_style(active))
+            .style(move |_theme, status| {
+                let hovered = matches!(status, button::Status::Hovered);
+                let (bg, border_color, width) = if !active && hovered {
+                    (theme::GLASS_PILL, theme::RIM_CARD, 1.0)
+                } else {
+                    (Color::TRANSPARENT, Color::TRANSPARENT, 0.0)
+                };
+                button::Style {
+                    background: Some(bg.into()),
+                    text_color: if active || hovered {
+                        theme::TEXT_PRIMARY
+                    } else {
+                        theme::TEXT_SECONDARY
+                    },
+                    border: iced::Border {
+                        color: border_color,
+                        width,
+                        radius: theme::RADIUS_RAIL_TAB.into(),
+                    },
+                    shadow: iced::Shadow::default(),
+                    snap: true,
+                }
+            })
             .on_press(Message::Ui(UiAction::SelectTab(tab)))
             .into()
         })
         .collect();
+
+    let indicator_top =
+        (tab_indicator_pos.clamp(0.0, 2.0)) * (theme::RAIL_TAB_HEIGHT + theme::RAIL_GAP);
+    let indicator_shadow = theme::focus_shadow(fx.is_gpu);
+    let indicator_layer: El<'_> = container(
+        container(space())
+            .width(Length::Fill)
+            .height(Length::Fixed(theme::RAIL_TAB_HEIGHT))
+            .style(move |_theme| container::Style {
+                background: Some(theme::ACCENT_CONTAINER.into()),
+                border: iced::Border {
+                    color: theme::ACCENT_BORDER,
+                    width: 1.5,
+                    radius: theme::RADIUS_RAIL_TAB.into(),
+                },
+                shadow: indicator_shadow,
+                ..container::Style::default()
+            }),
+    )
+    .width(Length::Fill)
+    .padding(Padding {
+        top: indicator_top,
+        right: 0.0,
+        bottom: 0.0,
+        left: 0.0,
+    })
+    .into();
+    let tab_stack = stack![
+        indicator_layer,
+        column(tab_buttons).spacing(theme::RAIL_GAP).width(Length::Fill),
+    ];
 
     let bat_pct = app
         .telemetry
@@ -808,7 +1184,7 @@ fn nav_rail(app: &App) -> El<'_> {
     let rail_inner = container(
         column![
             bumper_hint("LB"),
-            column(tab_buttons).spacing(theme::RAIL_GAP).width(Length::Fill),
+            tab_stack,
             bumper_hint("RB"),
             space().height(Length::Fill),
             bat_pill,
@@ -823,13 +1199,12 @@ fn nav_rail(app: &App) -> El<'_> {
     )
     .width(Length::Fill)
     .height(Length::Fill)
-    .style(theme::rail_inner_style);
+    .style(theme::rail_inner_style(fx.blur_active));
 
     container(rail_inner)
         .width(Length::Fixed(theme::RAIL_WIDTH))
         .height(Length::Fill)
-        .padding(1.0)
-        .style(theme::rim_style(theme::RADIUS_RAIL))
+        .style(theme::rim_style(theme::RADIUS_RAIL, fx.is_gpu))
         .into()
 }
 
@@ -1113,7 +1488,14 @@ fn toggle_card(spec: ToggleCard<'_>) -> El<'_> {
         ]
         .spacing(2)
         .width(Length::Fill),
-        m3_switch(spec.toggled, spec.enabled, spec.on_press),
+        m3_switch(
+            match switch_index(spec.icon) {
+                Some(idx) => current_fx().switches[idx],
+                None => if spec.toggled { 1.0 } else { 0.0 },
+            },
+            spec.enabled,
+            spec.on_press,
+        ),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
@@ -2826,6 +3208,9 @@ fn blade_footer(app: &App) -> El<'_> {
 // ---------------------------------------------------------------------------
 
 pub fn view(ui: &Ui) -> El<'_> {
+    let fx = ui.anim.fx();
+    VIEW_FX.with(|cell| cell.set(fx));
+
     let app = &ui.app;
     let s = app.lang.strings();
     let mut items: Vec<El<'_>> = Vec::new();
@@ -2910,25 +3295,65 @@ pub fn view(ui: &Ui) -> El<'_> {
         }
     }
 
+    let tab_enter_offset = ((1.0 - ui.anim.tab_enter.value.clamp(0.0, 1.05)) * 12.0).max(0.0);
+    let scroll_pad = Padding {
+        top: theme::SCROLL_PAD.top + tab_enter_offset,
+        right: theme::SCROLL_PAD.right,
+        bottom: theme::SCROLL_PAD.bottom,
+        left: theme::SCROLL_PAD.left,
+    };
+
     let scroll_content = column(items)
         .spacing(theme::CARD_GAP)
-        .padding(theme::SCROLL_PAD)
+        .padding(scroll_pad)
         .width(Length::Fill);
 
     let scrolling = scrollable(scroll_content)
         .id(SCROLL_ID)
         .width(Length::Fill)
         .height(Length::Fill)
+        .on_scroll(Message::Scrolled)
         .style(theme::scrollable_style)
         .direction(scrollable::Direction::Vertical(
             scrollable::Scrollbar::new().width(5.0).scroller_width(5.0),
         ));
 
+    // Soft top/bottom edge fades when scrolled content overflows.
+    let top_fade = ui.anim.scroll.top_fade();
+    let bot_fade = ui.anim.scroll.bottom_fade();
+    let fade_stack: El<'_> = {
+        let mut layers: Vec<El<'_>> = vec![scrolling.into()];
+        if top_fade > 0.02 {
+            layers.push(
+                container(space())
+                    .width(Length::Fill)
+                    .height(Length::Fixed(18.0))
+                    .style(theme::edge_fade_style(true, top_fade, fx.blur_active))
+                    .into(),
+            );
+        }
+        if bot_fade > 0.02 {
+            layers.push(
+                container(
+                    container(space())
+                        .width(Length::Fill)
+                        .height(Length::Fixed(22.0))
+                        .style(theme::edge_fade_style(false, bot_fade, fx.blur_active)),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(Alignment::End)
+                .into(),
+            );
+        }
+        stack(layers).width(Length::Fill).height(Length::Fill).into()
+    };
+
     let sheet_inner = container(
         column![
             blade_header(app),
             horizontal_divider(),
-            scrolling,
+            fade_stack,
             horizontal_divider(),
             blade_footer(app),
         ]
@@ -2937,24 +3362,43 @@ pub fn view(ui: &Ui) -> El<'_> {
     )
     .width(Length::Fill)
     .height(Length::Fill)
-    .style(theme::sheet_inner_style);
+    .style(theme::sheet_inner_style(fx.blur_active));
 
     let sheet = container(sheet_inner)
         .width(Length::Fill)
         .max_width(theme::SHEET_WIDTH)
         .height(Length::Fill)
-        .padding(1.0)
-        .style(theme::rim_style(theme::RADIUS_SHEET));
+        .style(theme::rim_style(theme::RADIUS_SHEET, fx.is_gpu));
 
-    let dock = row![nav_rail(app), sheet]
+    let rail = nav_rail(app, ui.anim.tab_indicator.value);
+    VIEW_FX.with(|cell| cell.set(ViewFx::default()));
+
+    let dock = row![rail, sheet]
         .spacing(theme::BLADE_GAP)
-        .width(Length::Fill)
+        .width(Length::Fixed(theme::PANEL_WIDTH))
         .height(Length::Fill);
+
+    let slide_px = ui.anim.slide_px();
+    let outer_pad = if fx.is_gpu {
+        Padding {
+            top: theme::SHADOW_PAD_TOP,
+            right: (theme::SHADOW_PAD_RIGHT - slide_px).max(0.0),
+            bottom: theme::SHADOW_PAD_BOTTOM,
+            left: (theme::SHADOW_PAD_LEFT + slide_px).max(0.0),
+        }
+    } else {
+        Padding {
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: slide_px,
+        }
+    };
 
     container(dock)
         .width(Length::Fill)
         .height(Length::Fill)
-        .padding(theme::SHADOW_PAD)
+        .padding(outer_pad)
         .align_x(Alignment::End)
         .style(|_theme| container::Style {
             background: None,
@@ -2980,7 +3424,7 @@ pub fn run_floating() -> Result<(), String> {
         .style(layer_style)
         .subscription(subscription)
         .window(iced::window::Settings {
-            size: iced::Size::new(theme::LAYER_SURFACE_WIDTH as f32, 672.0),
+            size: iced::Size::new(theme::LAYER_SURFACE_WIDTH as f32, 720.0),
             resizable: true,
             decorations: true,
             transparent: true,
@@ -2993,29 +3437,21 @@ pub fn run_floating() -> Result<(), String> {
 
 /// Layer-shell entry point for Wayland compositors other than GNOME.
 pub fn run_layer_shell(target: Option<String>) -> Result<(), String> {
-    use iced_layershell::{
-        reexport::{Anchor, KeyboardInteractivity, Layer},
-        settings::{LayerShellSettings, Settings, StartMode},
-    };
-
-    iced_layershell::application(Ui::new, "deckpanel-ui", update, view)
-        .style(layer_style)
-        .subscription(subscription)
-        .settings(Settings {
-            layer_settings: LayerShellSettings {
-                anchor: Anchor::Right | Anchor::Top | Anchor::Bottom,
-                layer: Layer::Overlay,
-                exclusive_zone: 0,
-                size: Some((theme::LAYER_SURFACE_WIDTH, 0)),
-                margin: (theme::LAYER_MARGIN, theme::LAYER_MARGIN, theme::LAYER_MARGIN, 0),
-                keyboard_interactivity: KeyboardInteractivity::Exclusive,
-                start_mode: target.map_or(StartMode::Active, StartMode::TargetScreen),
-                events_transparent: false,
-            },
-            ..Settings::default()
-        })
-        .run()
-        .map_err(|error| error.to_string())
+    layer_host::run(layer_host::HostConfig {
+        namespace: "deckpanel-ui",
+        target_screen: target,
+        boot: || {
+            let mut ui = Ui::new();
+            ui.layer_shell_mode = true;
+            ui
+        },
+        update,
+        view,
+        subscription,
+        style: layer_style,
+        regions: Ui::blade_regions,
+        is_animating: |ui: &Ui| ui.anim.is_animating(),
+    })
 }
 
 #[cfg(test)]
