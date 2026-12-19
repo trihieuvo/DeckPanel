@@ -4,8 +4,8 @@
 use std::time::{Duration, Instant};
 
 use deckpanel_core::{
-    FanMode, PowerLimit, Profile, Telemetry, Watts, default_fan_custom_points, enforce_fan_safety,
-    fan_safety_floor,
+    BatteryReading, BatteryStatus, FanMode, PowerLimit, Profile, Telemetry, Watts,
+    default_fan_custom_points, enforce_fan_safety, fan_safety_floor, valid_battery_time_secs,
 };
 use deckpanel_ipc::{
     AcPolicyDto, FanStateDto, InhibitorDto, PowerAction, PresetDto, State as DaemonState,
@@ -13,7 +13,11 @@ use deckpanel_ipc::{
 };
 
 use crate::{
-    quick::{ADJUST_SUPPRESS, QuickCommand, QuickSnapshot, RadioState},
+    quick::{
+        ADJUST_SUPPRESS, AudioOutput, DisplayState, QuickCommand, QuickSnapshot, RadioState,
+        VrrPolicy,
+    },
+    runtime::PostCloseAction,
     screen::{ScreenPref, is_builtin},
 };
 
@@ -28,6 +32,8 @@ pub const POWER_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 /// Wait at most this long for the inhibitor list before cancelling.
 pub const POWER_INHIBITOR_WAIT: Duration = Duration::from_secs(2);
 pub const POWER_INHIBITOR_LINES: usize = 3;
+/// Display mode/VRR changes are locked for this long to avoid double modesets.
+pub const DISPLAY_TRANSITION: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum IoCommand {
@@ -115,6 +121,10 @@ pub enum UiAction {
     SetBrightness(u8),
     SetVolume(u8),
     ToggleMute,
+    CycleAudioOutput(i32),
+    SetMicMute(bool),
+    SetRefreshRate(u32),
+    SetVrr(VrrPolicy),
     SetWifi(bool),
     SetBluetooth(bool),
     SetFanMode(FanMode),
@@ -126,6 +136,8 @@ pub enum UiAction {
     NudgeGpuClock(i32),
     SetAcEnabled(bool),
     CycleAcPreset(bool, i32),
+    OpenVirtualKeyboard,
+    TakeScreenshot,
     PowerPress(PowerAction),
     Refresh,
 }
@@ -134,6 +146,10 @@ pub enum UiAction {
 pub enum Row {
     Brightness,
     Volume,
+    AudioOutput,
+    MicMute,
+    RefreshRate,
+    Vrr,
     Wifi,
     Bluetooth,
     Preset,
@@ -156,6 +172,7 @@ pub enum Row {
     DeletePreset,
     Screen,
     Power,
+    Tools,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,6 +259,7 @@ pub struct App {
     pending: Option<PendingState>,
     pub telemetry: Telemetry,
     pub telemetry_seen: bool,
+    pub upower_battery: Option<BatteryReading>,
     pub gamepad_status: GamepadStatus,
     /// Monitors connected at launch.
     pub connectors: Vec<String>,
@@ -251,6 +269,11 @@ pub struct App {
     /// `None` when there is no audio sink / `wpctl`.
     pub volume: Option<u8>,
     pub volume_muted: bool,
+    pub audio_outputs: Vec<AudioOutput>,
+    /// `None` when there is no microphone/source.
+    pub mic_muted: Option<bool>,
+    pub display: DisplayState,
+    display_busy_until: Option<Instant>,
     pub wifi: RadioState,
     pub bluetooth: RadioState,
     pub fan_available: bool,
@@ -281,6 +304,8 @@ pub struct App {
     pub power_error: Option<String>,
     /// False when running with a fake sysfs root without `--session-bus`.
     pub power_allowed: bool,
+    pub tool_selected: usize,
+    pub post_close_action: Option<PostCloseAction>,
     last_brightness_adjust: Option<Instant>,
     last_volume_adjust: Option<Instant>,
     pub notice: Option<String>,
@@ -319,12 +344,17 @@ impl App {
             pending: None,
             telemetry: Telemetry::default(),
             telemetry_seen: false,
+            upower_battery: None,
             gamepad_status: GamepadStatus::Pending,
             connectors: Vec::new(),
             screen: ScreenPref::default(),
             brightness: None,
             volume: None,
             volume_muted: false,
+            audio_outputs: Vec::new(),
+            mic_muted: None,
+            display: DisplayState::default(),
+            display_busy_until: None,
             wifi: RadioState::default(),
             bluetooth: RadioState::default(),
             fan_available: false,
@@ -352,6 +382,8 @@ impl App {
             power_busy: false,
             power_error: None,
             power_allowed: true,
+            tool_selected: 0,
+            post_close_action: None,
             last_brightness_adjust: None,
             last_volume_adjust: None,
             notice: None,
@@ -361,7 +393,17 @@ impl App {
 
     pub fn row_list(&self) -> Vec<Row> {
         match self.tab {
-            Tab::Quick => vec![Row::Brightness, Row::Volume, Row::Wifi, Row::Bluetooth],
+            Tab::Quick => vec![
+                Row::Brightness,
+                Row::Volume,
+                Row::AudioOutput,
+                Row::MicMute,
+                Row::RefreshRate,
+                Row::Vrr,
+                Row::Wifi,
+                Row::Bluetooth,
+                Row::Tools,
+            ],
             Tab::Performance => {
                 let mut rows = vec![Row::Preset, Row::Tdp];
                 if self.tdp_expanded {
@@ -397,6 +439,8 @@ impl App {
         // Approximate heights in logical pixels, mirroring `ui.rs`.
         let height = |row: &Row| match row {
             Row::Brightness | Row::Volume => 100.0,
+            Row::AudioOutput | Row::MicMute | Row::Tools => 88.0,
+            Row::RefreshRate | Row::Vrr => 100.0,
             Row::Wifi | Row::Bluetooth => 88.0,
             Row::Preset => 44.0 + 56.0 * preset_lines,
             Row::Tdp => 170.0,
@@ -549,6 +593,46 @@ impl App {
         self.telemetry_seen = true;
     }
 
+    pub fn apply_upower_battery(&mut self, reading: Option<BatteryReading>) {
+        self.upower_battery = reading;
+    }
+
+    fn battery_source(&self) -> BatteryReading {
+        if let Some(reading) = self.upower_battery {
+            reading
+        } else {
+            BatteryReading {
+                status: self.telemetry.battery_status,
+                time_secs: self.telemetry.battery_time_secs,
+                watts: self.telemetry.battery_watts,
+            }
+        }
+    }
+
+    pub fn battery_status(&self) -> Option<BatteryStatus> {
+        self.battery_source().status
+    }
+
+    pub fn battery_time_secs(&self) -> Option<u64> {
+        let reading = self.battery_source();
+        valid_battery_time_secs(reading.time_secs?, reading.watts)
+    }
+
+    /// Low-battery banner level while discharging: `(percent, critical)`.
+    pub fn weak_battery(&self) -> Option<(u8, bool)> {
+        let percent = self.telemetry.battery_percent?;
+        if self.battery_status() != Some(BatteryStatus::Discharging) {
+            return None;
+        }
+        if percent <= 10 {
+            Some((percent, true))
+        } else if percent <= 20 {
+            Some((percent, false))
+        } else {
+            None
+        }
+    }
+
     /// Applies brightness/volume read from outside. A value arriving within
     /// [`ADJUST_SUPPRESS`] of the user's last adjustment does not overwrite the
     /// slider being dragged; availability changes still apply immediately.
@@ -573,8 +657,18 @@ impl App {
             self.volume_muted = state.volume_muted;
         }
 
+        self.audio_outputs = state.audio_outputs;
+        self.mic_muted = state.mic_muted;
+        self.display = state.display;
         self.wifi = state.wifi;
         self.bluetooth = state.bluetooth;
+    }
+
+    pub fn current_audio_output(&self) -> Option<&AudioOutput> {
+        self.audio_outputs
+            .iter()
+            .find(|output| output.is_default)
+            .or_else(|| self.audio_outputs.first())
     }
 
     pub fn apply_fan_state(&mut self, state: FanStateDto) {
@@ -1082,6 +1176,78 @@ impl App {
         vec![IoCommand::Quick(QuickCommand::SetMute(muted))]
     }
 
+    fn cycle_audio_output(&mut self, delta: i32) -> Vec<IoCommand> {
+        if self.audio_outputs.len() <= 1 {
+            return Vec::new();
+        }
+        let len = self.audio_outputs.len() as i32;
+        let current = self
+            .audio_outputs
+            .iter()
+            .position(|output| output.is_default)
+            .unwrap_or(0) as i32;
+        let next = (current + delta).rem_euclid(len) as usize;
+        let id = self.audio_outputs[next].id;
+        for (index, output) in self.audio_outputs.iter_mut().enumerate() {
+            output.is_default = index == next;
+        }
+        vec![IoCommand::Quick(QuickCommand::SetAudioOutput(id))]
+    }
+
+    fn set_mic_muted(&mut self, muted: bool) -> Vec<IoCommand> {
+        if self.mic_muted.is_none() || self.mic_muted == Some(muted) {
+            return Vec::new();
+        }
+        self.mic_muted = Some(muted);
+        vec![IoCommand::Quick(QuickCommand::SetMicMute(muted))]
+    }
+
+    pub fn display_busy(&self, now: Instant) -> bool {
+        self.display_busy_until
+            .is_some_and(|until| now < until)
+    }
+
+    fn set_refresh_rate(&mut self, hz: u32, now: Instant) -> Vec<IoCommand> {
+        if !self.display.available
+            || !self.display.hz_available(hz)
+            || self.display_busy(now)
+            || self.display.is_current_hz(hz)
+        {
+            return Vec::new();
+        }
+        self.display_busy_until = Some(now + DISPLAY_TRANSITION);
+        vec![IoCommand::Quick(QuickCommand::SetRefreshRate(hz))]
+    }
+
+    fn toggle_refresh_rate(&mut self, now: Instant) -> Vec<IoCommand> {
+        let target = if self.display.is_current_hz(60) { 120 } else { 60 };
+        self.set_refresh_rate(target, now)
+    }
+
+    fn set_vrr(&mut self, policy: VrrPolicy, now: Instant) -> Vec<IoCommand> {
+        if !self.display.available
+            || !self.display.vrr_supported
+            || self.display_busy(now)
+            || self.display.vrr == Some(policy)
+        {
+            return Vec::new();
+        }
+        self.display.vrr = Some(policy);
+        self.display_busy_until = Some(now + DISPLAY_TRANSITION);
+        vec![IoCommand::Quick(QuickCommand::SetVrr(policy))]
+    }
+
+    fn cycle_vrr(&mut self, delta: i32, now: Instant) -> Vec<IoCommand> {
+        let current = self
+            .display
+            .vrr
+            .and_then(|policy| VrrPolicy::ALL.iter().position(|p| *p == policy))
+            .unwrap_or(0) as i32;
+        let len = VrrPolicy::ALL.len() as i32;
+        let next = (current + delta).rem_euclid(len) as usize;
+        self.set_vrr(VrrPolicy::ALL[next], now)
+    }
+
     fn set_wifi(&mut self, enabled: bool) -> Vec<IoCommand> {
         if !self.wifi.available {
             return Vec::new();
@@ -1140,6 +1306,14 @@ impl App {
         let mut commands = self.flush_pending();
         commands.push(IoCommand::Shutdown);
         commands
+    }
+
+    fn request_close_with(&mut self, action: PostCloseAction) -> Vec<IoCommand> {
+        if self.closing {
+            return Vec::new();
+        }
+        self.post_close_action = Some(action);
+        self.request_close()
     }
 
     fn warn(&mut self, message: impl Into<String>) {
@@ -1214,6 +1388,14 @@ impl App {
             UiAction::SetBrightness(percent) => self.set_brightness(percent, now),
             UiAction::SetVolume(percent) => self.set_volume(percent, now),
             UiAction::ToggleMute => self.toggle_mute(now),
+            UiAction::CycleAudioOutput(delta) => self.cycle_audio_output(delta),
+            UiAction::SetMicMute(muted) => self.set_mic_muted(muted),
+            UiAction::SetRefreshRate(hz) => self.set_refresh_rate(hz, now),
+            UiAction::SetVrr(policy) => self.set_vrr(policy, now),
+            UiAction::OpenVirtualKeyboard => {
+                self.request_close_with(PostCloseAction::VirtualKeyboard)
+            }
+            UiAction::TakeScreenshot => self.request_close_with(PostCloseAction::Screenshot),
             UiAction::SetWifi(enabled) => self.set_wifi(enabled),
             UiAction::SetBluetooth(enabled) => self.set_bluetooth(enabled),
             UiAction::SetFanMode(mode) => self.set_fan_mode(mode),
@@ -1555,6 +1737,13 @@ impl App {
         match self.current_row() {
             Row::Brightness => self.nudge_brightness(delta * 5, now),
             Row::Volume => self.nudge_volume(delta * 5, now),
+            Row::AudioOutput => self.cycle_audio_output(delta),
+            Row::MicMute => self.set_mic_muted(delta < 0),
+            Row::RefreshRate => {
+                let hz = if delta < 0 { 60 } else { 120 };
+                self.set_refresh_rate(hz, now)
+            }
+            Row::Vrr => self.cycle_vrr(delta, now),
             Row::Wifi => self.set_wifi(delta > 0),
             Row::Bluetooth => self.set_bluetooth(delta > 0),
             Row::Preset => {
@@ -1598,6 +1787,10 @@ impl App {
                 self.cycle_power_choice(delta);
                 Vec::new()
             }
+            Row::Tools => {
+                self.tool_selected = if delta < 0 { 0 } else { 1 };
+                Vec::new()
+            }
         }
     }
 
@@ -1613,6 +1806,13 @@ impl App {
         match self.current_row() {
             Row::Brightness => Vec::new(),
             Row::Volume => self.toggle_mute(now),
+            Row::AudioOutput => self.cycle_audio_output(1),
+            Row::MicMute => match self.mic_muted {
+                Some(muted) => self.set_mic_muted(!muted),
+                None => Vec::new(),
+            },
+            Row::RefreshRate => self.toggle_refresh_rate(now),
+            Row::Vrr => self.cycle_vrr(1, now),
             Row::Wifi => self.set_wifi(!self.wifi.enabled),
             Row::Bluetooth => self.set_bluetooth(!self.bluetooth.enabled),
             Row::Preset => self.handle_ui(UiAction::ApplyPreset(self.selected_preset), now),
@@ -1644,6 +1844,14 @@ impl App {
             Row::DeletePreset => self.delete_selected_preset(),
             Row::Screen => self.cycle_screen(1),
             Row::Power => self.press_power(self.power_choice, now),
+            Row::Tools => {
+                let action = if self.tool_selected == 0 {
+                    PostCloseAction::VirtualKeyboard
+                } else {
+                    PostCloseAction::Screenshot
+                };
+                self.request_close_with(action)
+            }
         }
     }
 }
@@ -1677,6 +1885,18 @@ fn fan_points_array(points: &[(u8, u8)]) -> [(u8, u8); 8] {
         std::array::from_fn(|i| points[i])
     } else {
         default_fan_custom_points()
+    }
+}
+
+/// Human format for a battery estimate, e.g. `~2g15p` or `~45p`.
+pub fn format_battery_time(secs: u64) -> String {
+    let minutes = secs / 60;
+    let hours = minutes / 60;
+    let rem = minutes % 60;
+    if hours > 0 {
+        format!("~{hours}g{rem}p")
+    } else {
+        format!("~{rem}p")
     }
 }
 
@@ -2136,6 +2356,83 @@ mod tests {
     }
 
     #[test]
+    fn battery_time_prefers_upower_and_filters_bogus_values() {
+        let mut app = App::new();
+        app.apply_telemetry(Telemetry {
+            battery_percent: Some(18),
+            battery_watts: Some(2.0),
+            battery_status: Some(BatteryStatus::Discharging),
+            battery_time_secs: Some(5400),
+            ..Telemetry::default()
+        });
+        assert_eq!(app.battery_time_secs(), Some(5400));
+        assert_eq!(app.weak_battery(), Some((18, false)));
+
+        // Sysfs bogus values (0.015 W, 61 days) are filtered out.
+        app.apply_telemetry(Telemetry {
+            battery_percent: Some(8),
+            battery_watts: Some(0.015),
+            battery_status: Some(BatteryStatus::Discharging),
+            battery_time_secs: Some(5_332_560),
+            ..Telemetry::default()
+        });
+        assert_eq!(app.battery_time_secs(), None);
+        assert_eq!(app.weak_battery(), Some((8, true)));
+
+        // UPower takes priority over sysfs while present.
+        app.apply_upower_battery(Some(BatteryReading {
+            status: Some(BatteryStatus::Charging),
+            time_secs: Some(2700),
+            watts: Some(12.0),
+        }));
+        assert_eq!(app.battery_time_secs(), Some(2700));
+        assert_eq!(app.weak_battery(), None);
+
+        app.apply_upower_battery(Some(BatteryReading {
+            status: Some(BatteryStatus::Discharging),
+            time_secs: Some(5_332_560),
+            watts: Some(0.015),
+        }));
+        assert_eq!(app.battery_time_secs(), None);
+
+        // Without a battery there is no warning or time.
+        let empty = App::new();
+        assert_eq!(empty.battery_time_secs(), None);
+        assert_eq!(empty.weak_battery(), None);
+    }
+
+    #[test]
+    fn battery_time_formats_hours_and_minutes() {
+        assert_eq!(format_battery_time(8100), "~2g15p");
+        assert_eq!(format_battery_time(2700), "~45p");
+        assert_eq!(format_battery_time(7200), "~2g0p");
+        assert_eq!(format_battery_time(60), "~1p");
+    }
+
+    #[test]
+    fn weak_battery_warning_only_while_discharging() {
+        let mut app = App::new();
+        app.apply_telemetry(Telemetry {
+            battery_percent: Some(20),
+            battery_status: Some(BatteryStatus::Charging),
+            ..Telemetry::default()
+        });
+        assert_eq!(app.weak_battery(), None);
+        app.apply_telemetry(Telemetry {
+            battery_percent: Some(20),
+            battery_status: Some(BatteryStatus::Discharging),
+            ..Telemetry::default()
+        });
+        assert_eq!(app.weak_battery(), Some((20, false)));
+        app.apply_telemetry(Telemetry {
+            battery_percent: Some(21),
+            battery_status: Some(BatteryStatus::Discharging),
+            ..Telemetry::default()
+        });
+        assert_eq!(app.weak_battery(), None);
+    }
+
+    #[test]
     fn input_ready_only_enables_intercept_after_success() {
         let mut app = App::new();
         let cmds = app.handle_input_ready(Err("no InputPlumber".into()));
@@ -2180,6 +2477,21 @@ mod tests {
         assert_eq!(app.confirm_delete, None);
     }
 
+    fn test_audio_outputs() -> Vec<AudioOutput> {
+        vec![
+            AudioOutput {
+                id: 52,
+                name: "Ryzen HD Audio Controller Analog Stereo".into(),
+                is_default: true,
+            },
+            AudioOutput {
+                id: 89,
+                name: "Radeon High Definition Audio Controller Digital Stereo (HDMI)".into(),
+                is_default: false,
+            },
+        ]
+    }
+
     fn quick_ready() -> App {
         let mut app = online();
         app.apply_quick_state(
@@ -2187,6 +2499,9 @@ mod tests {
                 brightness: Some(50),
                 volume: Some(50),
                 volume_muted: false,
+                audio_outputs: test_audio_outputs(),
+                mic_muted: Some(false),
+                display: DisplayState::default(),
                 wifi: wifi_state(true),
                 bluetooth: bluetooth_state(false),
             },
@@ -2202,11 +2517,21 @@ mod tests {
         assert_eq!(app.tab, Tab::Quick);
         assert_eq!(
             app.row_list(),
-            vec![Row::Brightness, Row::Volume, Row::Wifi, Row::Bluetooth]
+            vec![
+                Row::Brightness,
+                Row::Volume,
+                Row::AudioOutput,
+                Row::MicMute,
+                Row::RefreshRate,
+                Row::Vrr,
+                Row::Wifi,
+                Row::Bluetooth,
+                Row::Tools,
+            ]
         );
         // Up from the first row wraps inside Nhanh, never into another tab.
         app.handle_nav(NavAction::Up, false, now);
-        assert_eq!(app.current_row(), Row::Bluetooth);
+        assert_eq!(app.current_row(), Row::Tools);
         app.handle_nav(NavAction::Down, false, now);
         assert_eq!(app.current_row(), Row::Brightness);
 
@@ -2318,7 +2643,17 @@ mod tests {
         let mut app = App::new();
         assert_eq!(
             app.row_list(),
-            vec![Row::Brightness, Row::Volume, Row::Wifi, Row::Bluetooth,]
+            vec![
+                Row::Brightness,
+                Row::Volume,
+                Row::AudioOutput,
+                Row::MicMute,
+                Row::RefreshRate,
+                Row::Vrr,
+                Row::Wifi,
+                Row::Bluetooth,
+                Row::Tools,
+            ]
         );
         app.tab = Tab::Performance;
         assert_eq!(app.row_list()[0], Row::Preset);
@@ -2341,6 +2676,9 @@ mod tests {
                 brightness: None,
                 volume: Some(50),
                 volume_muted: false,
+                audio_outputs: test_audio_outputs(),
+                mic_muted: Some(false),
+                display: DisplayState::default(),
                 wifi: wifi_state(true),
                 bluetooth: bluetooth_state(false),
             },
@@ -2421,6 +2759,9 @@ mod tests {
                 brightness: Some(20),
                 volume: Some(20),
                 volume_muted: true,
+                audio_outputs: test_audio_outputs(),
+                mic_muted: Some(false),
+                display: DisplayState::default(),
                 wifi: wifi_state(true),
                 bluetooth: bluetooth_state(false),
             },
@@ -2441,6 +2782,9 @@ mod tests {
                 brightness: Some(25),
                 volume: Some(30),
                 volume_muted: false,
+                audio_outputs: test_audio_outputs(),
+                mic_muted: Some(false),
+                display: DisplayState::default(),
                 wifi: wifi_state(true),
                 bluetooth: bluetooth_state(false),
             },
@@ -2456,6 +2800,9 @@ mod tests {
                 brightness: Some(25),
                 volume: Some(30),
                 volume_muted: false,
+                audio_outputs: test_audio_outputs(),
+                mic_muted: Some(false),
+                display: DisplayState::default(),
                 wifi: wifi_state(true),
                 bluetooth: bluetooth_state(false),
             },
@@ -2477,6 +2824,9 @@ mod tests {
                 brightness: Some(50),
                 volume: Some(50),
                 volume_muted: false,
+                audio_outputs: test_audio_outputs(),
+                mic_muted: Some(false),
+                display: DisplayState::default(),
                 wifi: wifi_state(true),
                 bluetooth: bluetooth_state(false),
             },
@@ -2486,14 +2836,234 @@ mod tests {
         assert_eq!(app.volume, Some(50));
     }
 
+    fn display_state(current_hz: f32) -> DisplayState {
+        DisplayState {
+            available: true,
+            output: "eDP-1".into(),
+            resolution: "1600x900".into(),
+            current_hz: Some(current_hz),
+            can_60: true,
+            can_120: true,
+            vrr_supported: true,
+            vrr: Some(VrrPolicy::Automatic),
+        }
+    }
+
+    fn snapshot_with_display(display: DisplayState) -> QuickSnapshot {
+        QuickSnapshot {
+            brightness: Some(50),
+            volume: Some(50),
+            volume_muted: false,
+            audio_outputs: test_audio_outputs(),
+            mic_muted: Some(false),
+            display,
+            wifi: wifi_state(true),
+            bluetooth: bluetooth_state(false),
+        }
+    }
+
+    #[test]
+    fn refresh_rate_and_vrr_lock_duplicate_changes() {
+        let mut app = quick_ready();
+        let now = Instant::now();
+        app.apply_quick_state(snapshot_with_display(display_state(59.95)), now);
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::RefreshRate)
+            .unwrap();
+        assert_eq!(
+            app.handle_nav(NavAction::Right, false, now),
+            vec![IoCommand::Quick(QuickCommand::SetRefreshRate(120))]
+        );
+        // The backend now reports the requested mode; the lock still blocks.
+        app.apply_quick_state(snapshot_with_display(display_state(120.0)), now);
+        assert!(app.handle_nav(NavAction::Left, false, now).is_empty());
+        assert!(
+            app.handle_ui(UiAction::SetRefreshRate(60), now)
+                .is_empty()
+        );
+        let after_lock = now + DISPLAY_TRANSITION;
+        assert_eq!(
+            app.handle_ui(UiAction::SetRefreshRate(60), after_lock),
+            vec![IoCommand::Quick(QuickCommand::SetRefreshRate(60))]
+        );
+
+        let mut snapshot = snapshot_with_display(display_state(60.0));
+        snapshot.display.vrr = Some(VrrPolicy::Automatic);
+        let vrr_now = after_lock + DISPLAY_TRANSITION;
+        app.apply_quick_state(snapshot.clone(), vrr_now);
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::Vrr)
+            .unwrap();
+        assert_eq!(
+            app.handle_nav(NavAction::Right, false, vrr_now),
+            vec![IoCommand::Quick(QuickCommand::SetVrr(VrrPolicy::Always))]
+        );
+        assert!(app.handle_nav(NavAction::Left, false, vrr_now).is_empty());
+        snapshot.display.vrr = Some(VrrPolicy::Always);
+        app.apply_quick_state(snapshot.clone(), vrr_now);
+        assert!(
+            app.handle_ui(UiAction::SetVrr(VrrPolicy::Never), vrr_now)
+                .is_empty()
+        );
+        let vrr_after = vrr_now + DISPLAY_TRANSITION;
+        assert_eq!(
+            app.handle_ui(UiAction::SetVrr(VrrPolicy::Never), vrr_after),
+            vec![IoCommand::Quick(QuickCommand::SetVrr(VrrPolicy::Never))]
+        );
+
+        // Unsupported modes or incapable VRR send nothing.
+        let mut unsupported = display_state(60.0);
+        unsupported.can_120 = false;
+        unsupported.vrr_supported = false;
+        unsupported.vrr = None;
+        app.apply_quick_state(snapshot_with_display(unsupported), vrr_after);
+        let later = vrr_after + DISPLAY_TRANSITION * 2;
+        assert!(
+            app.handle_ui(UiAction::SetRefreshRate(120), later)
+                .is_empty()
+        );
+        assert_eq!(
+            app.handle_ui(UiAction::SetRefreshRate(120), later),
+            Vec::new()
+        );
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::Vrr)
+            .unwrap();
+        for action in [NavAction::Left, NavAction::Right, NavAction::Enter] {
+            assert!(app.handle_nav(action, false, later).is_empty());
+        }
+    }
+
+    #[test]
+    fn tools_choose_and_close_with_post_close_action() {
+        let mut app = quick_ready();
+        let now = Instant::now();
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::Tools)
+            .unwrap();
+        assert_eq!(app.tool_selected, 0);
+        app.handle_nav(NavAction::Right, false, now);
+        assert_eq!(app.tool_selected, 1);
+        app.handle_nav(NavAction::Left, false, now);
+        assert_eq!(app.tool_selected, 0);
+        let commands = app.handle_nav(NavAction::Enter, false, now);
+        assert!(commands.contains(&IoCommand::Shutdown));
+        assert_eq!(app.post_close_action, Some(PostCloseAction::VirtualKeyboard));
+        assert!(app.closing);
+
+        let mut app = quick_ready();
+        let commands = app.handle_ui(UiAction::TakeScreenshot, now);
+        assert!(commands.contains(&IoCommand::Shutdown));
+        assert_eq!(app.post_close_action, Some(PostCloseAction::Screenshot));
+        // Once closing, a second action is ignored and does not overwrite.
+        assert!(app.handle_ui(UiAction::OpenVirtualKeyboard, now).is_empty());
+        assert_eq!(app.post_close_action, Some(PostCloseAction::Screenshot));
+    }
+
     fn radio_snapshot(wifi: RadioState, bluetooth: RadioState) -> QuickSnapshot {
         QuickSnapshot {
             brightness: Some(50),
             volume: Some(50),
             volume_muted: false,
+            audio_outputs: test_audio_outputs(),
+            mic_muted: Some(false),
+            display: DisplayState::default(),
             wifi,
             bluetooth,
         }
+    }
+
+    #[test]
+    fn audio_output_and_mic_navigation_and_touch() {
+        let mut app = quick_ready();
+        let now = Instant::now();
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::AudioOutput)
+            .unwrap();
+        assert_eq!(
+            app.handle_nav(NavAction::Right, false, now),
+            vec![IoCommand::Quick(QuickCommand::SetAudioOutput(89))]
+        );
+        assert!(app.audio_outputs[1].is_default);
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, now),
+            vec![IoCommand::Quick(QuickCommand::SetAudioOutput(52))]
+        );
+        assert!(app.audio_outputs[0].is_default);
+        assert_eq!(
+            app.handle_ui(UiAction::CycleAudioOutput(-1), now),
+            vec![IoCommand::Quick(QuickCommand::SetAudioOutput(89))]
+        );
+
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::MicMute)
+            .unwrap();
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, now),
+            vec![IoCommand::Quick(QuickCommand::SetMicMute(true))]
+        );
+        assert_eq!(app.mic_muted, Some(true));
+        assert_eq!(
+            app.handle_nav(NavAction::Right, false, now),
+            vec![IoCommand::Quick(QuickCommand::SetMicMute(false))]
+        );
+        assert_eq!(app.mic_muted, Some(false));
+        assert_eq!(
+            app.handle_nav(NavAction::Left, false, now),
+            vec![IoCommand::Quick(QuickCommand::SetMicMute(true))]
+        );
+        assert_eq!(
+            app.handle_ui(UiAction::SetMicMute(false), now),
+            vec![IoCommand::Quick(QuickCommand::SetMicMute(false))]
+        );
+
+        // One sink disables switching; a missing source disables the mic.
+        app.apply_quick_state(
+            QuickSnapshot {
+                brightness: Some(50),
+                volume: Some(50),
+                volume_muted: false,
+                audio_outputs: vec![AudioOutput {
+                    id: 52,
+                    name: "Chỉ một đầu ra".into(),
+                    is_default: true,
+                }],
+                mic_muted: None,
+                display: DisplayState::default(),
+                wifi: wifi_state(true),
+                bluetooth: bluetooth_state(false),
+            },
+            now,
+        );
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::AudioOutput)
+            .unwrap();
+        for action in [NavAction::Left, NavAction::Right, NavAction::Enter] {
+            assert!(app.handle_nav(action, false, now).is_empty());
+        }
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::MicMute)
+            .unwrap();
+        for action in [NavAction::Left, NavAction::Right, NavAction::Enter] {
+            assert!(app.handle_nav(action, false, now).is_empty());
+        }
+        assert!(app.handle_ui(UiAction::SetMicMute(true), now).is_empty());
     }
 
     #[test]
@@ -2501,11 +3071,13 @@ mod tests {
         let mut app = quick_ready();
         let now = Instant::now();
         let mut snapshot = radio_snapshot(wifi_state(false), bluetooth_state(false));
-        app.apply_quick_state(snapshot, now);
+        app.apply_quick_state(snapshot.clone(), now);
 
-        // Brightness(0) Volume(1) Wifi(2) Bluetooth(3).
-        app.handle_nav(NavAction::Down, false, now);
-        app.handle_nav(NavAction::Down, false, now);
+        // Brightness(0) Volume(1) AudioOutput(2) MicMute(3) RefreshRate(4)
+        // Vrr(5) Wifi(6) Bluetooth(7) Tools(8).
+        for _ in 0..6 {
+            app.handle_nav(NavAction::Down, false, now);
+        }
         assert_eq!(app.current_row(), Row::Wifi);
 
         // Right turns on, left turns off.
@@ -2514,13 +3086,13 @@ mod tests {
             vec![IoCommand::Quick(QuickCommand::SetWifi(true))]
         );
         snapshot.wifi = wifi_state(true);
-        app.apply_quick_state(snapshot, now);
+        app.apply_quick_state(snapshot.clone(), now);
         assert_eq!(
             app.handle_nav(NavAction::Left, false, now),
             vec![IoCommand::Quick(QuickCommand::SetWifi(false))]
         );
         snapshot.wifi = wifi_state(false);
-        app.apply_quick_state(snapshot, now);
+        app.apply_quick_state(snapshot.clone(), now);
 
         // A (Enter) toggles both ways.
         assert_eq!(
@@ -2528,13 +3100,13 @@ mod tests {
             vec![IoCommand::Quick(QuickCommand::SetWifi(true))]
         );
         snapshot.wifi = wifi_state(true);
-        app.apply_quick_state(snapshot, now);
+        app.apply_quick_state(snapshot.clone(), now);
         assert_eq!(
             app.handle_nav(NavAction::Enter, false, now),
             vec![IoCommand::Quick(QuickCommand::SetWifi(false))]
         );
         snapshot.wifi = wifi_state(false);
-        app.apply_quick_state(snapshot, now);
+        app.apply_quick_state(snapshot.clone(), now);
 
         app.handle_nav(NavAction::Down, false, now);
         assert_eq!(app.current_row(), Row::Bluetooth);
@@ -2543,19 +3115,19 @@ mod tests {
             vec![IoCommand::Quick(QuickCommand::SetBluetooth(true))]
         );
         snapshot.bluetooth = bluetooth_state(true);
-        app.apply_quick_state(snapshot, now);
+        app.apply_quick_state(snapshot.clone(), now);
         assert_eq!(
             app.handle_nav(NavAction::Left, false, now),
             vec![IoCommand::Quick(QuickCommand::SetBluetooth(false))]
         );
         snapshot.bluetooth = bluetooth_state(false);
-        app.apply_quick_state(snapshot, now);
+        app.apply_quick_state(snapshot.clone(), now);
         assert_eq!(
             app.handle_nav(NavAction::Enter, false, now),
             vec![IoCommand::Quick(QuickCommand::SetBluetooth(true))]
         );
         snapshot.bluetooth = bluetooth_state(true);
-        app.apply_quick_state(snapshot, now);
+        app.apply_quick_state(snapshot.clone(), now);
         assert_eq!(
             app.handle_nav(NavAction::Enter, false, now),
             vec![IoCommand::Quick(QuickCommand::SetBluetooth(false))]
@@ -2567,7 +3139,7 @@ mod tests {
         let mut app = quick_ready();
         let now = Instant::now();
         let snapshot = radio_snapshot(wifi_state(false), bluetooth_state(false));
-        app.apply_quick_state(snapshot, now);
+        app.apply_quick_state(snapshot.clone(), now);
         assert_eq!(
             app.handle_ui(UiAction::SetWifi(true), now),
             vec![IoCommand::Quick(QuickCommand::SetWifi(true))]

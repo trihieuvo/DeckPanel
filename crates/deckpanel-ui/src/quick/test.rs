@@ -21,10 +21,30 @@ use super::system::{
 };
 use super::worker::{LatestWrite, Worker};
 use super::{
-    FakeBackend, QuickBackend, QuickCommand, QuickEvent, QuickSnapshot, RadioState,
-    TRANSITION_TIMEOUT, VolumeSnapshot, WRITE_INTERVAL, WorkerInput, WpctlVolume, pactl_sink_event,
-    parse_wpctl_volume, spawn_with_backend, use_fake_backend,
+    AudioOutput, DisplayState, FakeBackend, QuickBackend, QuickCommand, QuickEvent, QuickSnapshot,
+    RadioState, TRANSITION_TIMEOUT, VolumeSnapshot, VrrPolicy, WRITE_INTERVAL, WorkerInput,
+    WpctlVolume, pactl_sink_event, parse_wpctl_status, parse_wpctl_volume, spawn_with_backend,
+    use_fake_backend,
 };
+
+fn fake_display() -> DisplayState {
+    crate::display::FakeDisplayBackend::new().snapshot()
+}
+
+fn fake_audio_outputs() -> Vec<AudioOutput> {
+    vec![
+        AudioOutput {
+            id: 52,
+            name: "Ryzen HD Audio Controller Analog Stereo".into(),
+            is_default: true,
+        },
+        AudioOutput {
+            id: 89,
+            name: "Radeon High Definition Audio Controller Digital Stereo (HDMI)".into(),
+            is_default: false,
+        },
+    ]
+}
 
 fn fake_wifi(enabled: bool) -> RadioState {
     RadioState {
@@ -82,19 +102,76 @@ fn parses_wpctl_volume_variants() {
 }
 
 #[test]
-fn filters_pactl_events_for_sink_and_server_only() {
+fn filters_pactl_events_for_sink_source_and_server_only() {
     assert!(pactl_sink_event("Event 'change' on sink #52"));
     assert!(pactl_sink_event("Event 'new' on sink #1"));
     assert!(pactl_sink_event("Event 'remove' on sink #3"));
+    assert!(pactl_sink_event("Event 'change' on source #53"));
     assert!(pactl_sink_event("Event 'change' on server #1"));
     assert!(pactl_sink_event("Event 'new' on server #1"));
 
     assert!(!pactl_sink_event("Event 'change' on sink-input #252"));
-    assert!(!pactl_sink_event("Event 'change' on source #52"));
     assert!(!pactl_sink_event("Event 'change' on source-output #7"));
     assert!(!pactl_sink_event("Event 'change' on card #44"));
     assert!(!pactl_sink_event(""));
     assert!(!pactl_sink_event("garbage"));
+}
+
+#[test]
+fn parses_wpctl_status_audio_sinks_only() {
+    let sample = r#"PipeWire 'pipewire-0' [1.6.12, trihieuvo@HowardVoHandheld, cookie:2442218351]
+ └─ Clients:
+        32. kwin_wayland                        [1.6.12, trihieuvo@HowardVoHandheld, pid:1525]
+
+Audio
+ ├─ Devices:
+ │      43. Radeon High Definition Audio Controller [alsa]
+ │      44. Ryzen HD Audio Controller           [alsa]
+ │  
+ ├─ Sinks:
+ │  *   52. Ryzen HD Audio Controller Analog Stereo [vol: 0.95]
+ │      89. Radeon High Definition Audio Controller Digital Stereo (HDMI) [vol: 0.02]
+ │  
+ ├─ Sources:
+ │  *   53. Ryzen HD Audio Controller Analog Stereo [vol: 0.13]
+ │  
+ ├─ Filters:
+ │  
+ └─ Streams:
+       119. Brave                                                       
+
+Video
+ ├─ Devices:
+ │  
+ ├─ Sinks:
+ │      120. Fake Video Sink [vol: 0.50]
+ │  
+ ├─ Sources:
+ │  
+ └─ Streams:
+
+Settings
+ └─ Default Configured Devices:
+         0. Audio/Sink    bluez_output.25_05_13_B6_3A_E2.1
+"#;
+    let outputs = parse_wpctl_status(sample);
+    assert_eq!(
+        outputs,
+        vec![
+            AudioOutput {
+                id: 52,
+                name: "Ryzen HD Audio Controller Analog Stereo".into(),
+                is_default: true,
+            },
+            AudioOutput {
+                id: 89,
+                name: "Radeon High Definition Audio Controller Digital Stereo (HDMI)".into(),
+                is_default: false,
+            },
+        ]
+    );
+    assert!(parse_wpctl_status("").is_empty());
+    assert!(parse_wpctl_status("Video\n ├─ Sinks:\n │ * 1. Nope\n").is_empty());
 }
 
 #[test]
@@ -229,6 +306,9 @@ fn worker_writes_latest_value_on_shutdown_and_acks() {
             brightness: Some(50),
             volume: Some(50),
             volume_muted: false,
+            audio_outputs: fake_audio_outputs(),
+            mic_muted: Some(false),
+            display: fake_display(),
             wifi: fake_wifi(true),
             bluetooth: fake_bluetooth(false),
         })
@@ -266,6 +346,9 @@ fn worker_polls_brightness_and_only_emits_changes() {
             brightness: Some(50),
             volume: Some(50),
             volume_muted: false,
+            audio_outputs: fake_audio_outputs(),
+            mic_muted: Some(false),
+            display: fake_display(),
             wifi: fake_wifi(true),
             bluetooth: fake_bluetooth(false),
         })
@@ -284,6 +367,9 @@ fn worker_polls_brightness_and_only_emits_changes() {
             brightness: Some(30),
             volume: Some(50),
             volume_muted: false,
+            audio_outputs: fake_audio_outputs(),
+            mic_muted: Some(false),
+            display: fake_display(),
             wifi: fake_wifi(true),
             bluetooth: fake_bluetooth(false),
         })
@@ -312,12 +398,17 @@ fn worker_ignores_commands_when_control_missing() {
             brightness: Some(50),
             volume: None,
             volume_muted: false,
+            audio_outputs: Vec::new(),
+            mic_muted: None,
+            display: fake_display(),
             wifi: fake_wifi(true),
             bluetooth: fake_bluetooth(false),
         })
     );
     handle.send(QuickCommand::SetVolume(80));
     handle.send(QuickCommand::SetMute(true));
+    handle.send(QuickCommand::SetAudioOutput(52));
+    handle.send(QuickCommand::SetMicMute(true));
     handle.shutdown();
     loop {
         let event = events_rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -582,6 +673,194 @@ fn wait_for_file(path: &Path) -> String {
         assert!(Instant::now() < deadline, "timeout waiting for {path:?}");
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn fake_backend_handles_audio_outputs_and_mic() {
+    let mut fake = FakeBackend::new();
+    assert_eq!(fake.audio_outputs(), fake_audio_outputs());
+    assert_eq!(fake.mic_muted(), Some(false));
+    fake.set_audio_output(89).unwrap();
+    let outputs = fake.audio_outputs();
+    assert!(!outputs[0].is_default);
+    assert!(outputs[1].is_default);
+    assert!(fake.set_audio_output(999).is_err());
+    fake.set_mic_mute(true).unwrap();
+    assert_eq!(fake.mic_muted(), Some(true));
+    assert_eq!(fake.writes(), vec!["audio-output:89", "mic-mute:true"]);
+
+    let mut missing = FakeBackend::without_audio();
+    assert!(missing.audio_outputs().is_empty());
+    assert_eq!(missing.mic_muted(), None);
+    assert!(missing.set_audio_output(52).is_err());
+    assert!(missing.set_mic_mute(true).is_err());
+    assert!(missing.writes().is_empty());
+}
+
+#[test]
+fn worker_changes_audio_output_and_mic_and_reports_errors() {
+    let fake = FakeBackend::new();
+    let probe = fake.clone();
+    let (mut worker, _input_rx, events_rx) = started_worker(fake);
+    let _initial = events_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    let t0 = Instant::now();
+    worker.handle_command(QuickCommand::SetAudioOutput(89), t0);
+    let mut last = None;
+    while let Ok(event) = events_rx.try_recv() {
+        if let QuickEvent::State(snapshot) = event {
+            last = Some(snapshot);
+        }
+    }
+    let snapshot = last.expect("state after changing output");
+    assert!(snapshot.audio_outputs[1].is_default);
+    assert_eq!(probe.writes(), vec!["audio-output:89"]);
+
+    worker.handle_command(QuickCommand::SetMicMute(true), t0);
+    let mut last = None;
+    while let Ok(event) = events_rx.try_recv() {
+        if let QuickEvent::State(snapshot) = event {
+            last = Some(snapshot);
+        }
+    }
+    assert_eq!(last.expect("state after mic toggle").mic_muted, Some(true));
+    assert_eq!(probe.writes().last().map(String::as_str), Some("mic-mute:true"));
+
+    // A failed change reports a notice and keeps the real backend state.
+    probe.fail_audio_output("sink đã rút");
+    worker.handle_command(QuickCommand::SetAudioOutput(52), t0);
+    let mut notice = None;
+    let mut last = None;
+    while let Ok(event) = events_rx.try_recv() {
+        match event {
+            QuickEvent::Notice(message) => notice = Some(message),
+            QuickEvent::State(snapshot) => last = Some(snapshot),
+            QuickEvent::ShutdownComplete => {}
+        }
+    }
+    assert!(notice.as_deref().is_some_and(|m| m.contains("sink đã rút")));
+    assert!(last.expect("refreshed state").audio_outputs[1].is_default);
+
+    probe.fail_mic_mute("micro bận");
+    worker.handle_command(QuickCommand::SetMicMute(false), t0);
+    let mut notice = None;
+    let mut last = None;
+    while let Ok(event) = events_rx.try_recv() {
+        match event {
+            QuickEvent::Notice(message) => notice = Some(message),
+            QuickEvent::State(snapshot) => last = Some(snapshot),
+            QuickEvent::ShutdownComplete => {}
+        }
+    }
+    assert!(notice.as_deref().is_some_and(|m| m.contains("micro bận")));
+    assert_eq!(last.expect("refreshed state").mic_muted, Some(true));
+}
+
+#[test]
+fn worker_refreshes_audio_list_and_mic_after_pactl_event() {
+    let fake = FakeBackend::new();
+    let probe = fake.clone();
+    let (mut worker, input_rx, events_rx) = started_worker(fake);
+    let _initial = events_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    let mut state = probe.state();
+    state.audio_outputs = vec![AudioOutput {
+        id: 90,
+        name: "Tai nghe USB".into(),
+        is_default: true,
+    }];
+    state.mic_muted = Some(true);
+    probe.set_state(state);
+    probe.notify_volume();
+    let notify = input_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let t0 = Instant::now();
+    worker.handle_input(notify, t0);
+    worker.process_due(t0 + super::VOLUME_DEBOUNCE);
+    let mut last = None;
+    while let Ok(event) = events_rx.try_recv() {
+        if let QuickEvent::State(snapshot) = event {
+            last = Some(snapshot);
+        }
+    }
+    let snapshot = last.expect("audio refresh");
+    assert_eq!(snapshot.audio_outputs.len(), 1);
+    assert_eq!(snapshot.audio_outputs[0].name, "Tai nghe USB");
+    assert_eq!(snapshot.mic_muted, Some(true));
+}
+
+#[test]
+fn worker_changes_display_modes_and_reports_errors() {
+    let fake = FakeBackend::new();
+    let probe = fake.clone();
+    let display = probe.display_backend();
+    let (mut worker, _input_rx, events_rx) = started_worker(fake);
+    let initial = events_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let QuickEvent::State(initial) = initial else {
+        panic!("expected initial state");
+    };
+    assert_eq!(initial.display, fake_display());
+    assert_eq!(initial.display.resolution, "1600x900");
+
+    let t0 = Instant::now();
+    worker.handle_command(QuickCommand::SetRefreshRate(60), t0);
+    let mut last = None;
+    while let Ok(event) = events_rx.try_recv() {
+        if let QuickEvent::State(snapshot) = event {
+            last = Some(snapshot);
+        }
+    }
+    let snapshot = last.expect("state after refresh change");
+    assert_eq!(snapshot.display.resolution, "1600x900");
+    assert!(snapshot.display.is_current_hz(60));
+    assert_eq!(display.writes(), vec!["refresh:60"]);
+
+    worker.handle_command(QuickCommand::SetVrr(VrrPolicy::Always), t0);
+    let mut last = None;
+    while let Ok(event) = events_rx.try_recv() {
+        if let QuickEvent::State(snapshot) = event {
+            last = Some(snapshot);
+        }
+    }
+    assert_eq!(
+        last.expect("state after VRR change").display.vrr,
+        Some(VrrPolicy::Always)
+    );
+    assert_eq!(display.writes().last().map(String::as_str), Some("vrr:always"));
+
+    display.fail_refresh("mode bận");
+    worker.handle_command(QuickCommand::SetRefreshRate(120), t0);
+    let mut notice = None;
+    let mut last = None;
+    while let Ok(event) = events_rx.try_recv() {
+        match event {
+            QuickEvent::Notice(message) => notice = Some(message),
+            QuickEvent::State(snapshot) => last = Some(snapshot),
+            QuickEvent::ShutdownComplete => {}
+        }
+    }
+    assert!(notice.as_deref().is_some_and(|m| m.contains("mode bận")));
+    assert!(
+        last.expect("refreshed display")
+            .display
+            .is_current_hz(60)
+    );
+
+    display.fail_vrr("VRR bận");
+    worker.handle_command(QuickCommand::SetVrr(VrrPolicy::Never), t0);
+    let mut notice = None;
+    let mut last = None;
+    while let Ok(event) = events_rx.try_recv() {
+        match event {
+            QuickEvent::Notice(message) => notice = Some(message),
+            QuickEvent::State(snapshot) => last = Some(snapshot),
+            QuickEvent::ShutdownComplete => {}
+        }
+    }
+    assert!(notice.as_deref().is_some_and(|m| m.contains("VRR bận")));
+    assert_eq!(
+        last.expect("refreshed display").display.vrr,
+        Some(VrrPolicy::Always)
+    );
 }
 
 #[test]
@@ -919,6 +1198,27 @@ impl QuickBackend for SlowShutdown {
         Ok(())
     }
     fn set_mute(&mut self, _muted: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn audio_outputs(&mut self) -> Vec<AudioOutput> {
+        Vec::new()
+    }
+    fn set_audio_output(&mut self, _id: u32) -> Result<(), String> {
+        Ok(())
+    }
+    fn mic_muted(&mut self) -> Option<bool> {
+        None
+    }
+    fn set_mic_mute(&mut self, _muted: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn display(&mut self) -> DisplayState {
+        DisplayState::default()
+    }
+    fn set_refresh_rate(&mut self, _hz: u32) -> Result<(), String> {
+        Ok(())
+    }
+    fn set_vrr(&mut self, _policy: VrrPolicy) -> Result<(), String> {
         Ok(())
     }
     fn wifi(&mut self) -> RadioState {

@@ -8,6 +8,23 @@ use std::{
 
 use crate::{quick::QuickHandle, screen::ScreenPref};
 
+/// Action performed after the panel surface has completely closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostCloseAction {
+    VirtualKeyboard,
+    Screenshot,
+}
+
+impl PostCloseAction {
+    /// Short settle time so the compositor finishes unmapping the panel.
+    pub fn settle(self) -> std::time::Duration {
+        match self {
+            Self::VirtualKeyboard => std::time::Duration::from_millis(50),
+            Self::Screenshot => std::time::Duration::from_millis(150),
+        }
+    }
+}
+
 pub struct RunConfig {
     pub use_session_bus: bool,
     pub sysfs_root: PathBuf,
@@ -41,6 +58,18 @@ pub fn try_get() -> Option<&'static RunConfig> {
 }
 
 static CONFIG: OnceLock<RunConfig> = OnceLock::new();
+
+static POST_CLOSE: Mutex<Option<PostCloseAction>> = Mutex::new(None);
+
+pub fn set_post_close_action(action: PostCloseAction) {
+    if let Ok(mut slot) = POST_CLOSE.lock() {
+        *slot = Some(action);
+    }
+}
+
+pub fn take_post_close_action() -> Option<PostCloseAction> {
+    POST_CLOSE.lock().ok().and_then(|mut slot| slot.take())
+}
 
 pub fn install(config: RunConfig) -> Result<(), RunConfig> {
     CONFIG.set(config)

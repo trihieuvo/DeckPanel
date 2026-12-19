@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use deckpanel_core::{Sysfs, Telemetry};
+use deckpanel_core::{BatteryReading, BatteryStatus, Sysfs, Telemetry};
 use deckpanel_ipc::{DaemonProxy, PowerAction};
 use futures_util::{
     StreamExt,
@@ -76,6 +76,7 @@ struct QuickSubscription {
     rx: iced::futures::channel::mpsc::UnboundedReceiver<Message>,
     quick: QuickHandle,
     sleep: Option<SleepWatcher>,
+    battery: Option<BatteryWatcher>,
 }
 
 impl Stream for QuickSubscription {
@@ -89,6 +90,7 @@ impl Stream for QuickSubscription {
 impl Drop for QuickSubscription {
     fn drop(&mut self) {
         self.sleep.take();
+        self.battery.take();
         self.quick.request_shutdown();
     }
 }
@@ -110,7 +112,10 @@ fn stream() -> impl Stream<Item = Message> {
 
     let quick = {
         let out = out.clone();
-        quick::spawn_with_backend(quick::backend_for(use_session, &sysfs_root), move |event| {
+        let preferred_output = config.screen.target(&config.connectors);
+        quick::spawn_with_backend(
+            quick::backend_for(use_session, &sysfs_root, preferred_output),
+            move |event| {
             match event {
                 QuickEvent::State(state) => {
                     let _ = out.unbounded_send(Message::QuickState(state));
@@ -148,12 +153,19 @@ fn stream() -> impl Stream<Item = Message> {
     );
     spawn_ticker(out.clone(), tick_rx);
     spawn_input_listener(out.clone(), use_session);
-    let sleep = spawn_sleep_watcher(out.clone(), sleep::should_watch(use_session, &sysfs_root));
+    let watch_system = sleep::should_watch(use_session, &sysfs_root);
+    let sleep = spawn_sleep_watcher(out.clone(), watch_system);
+    let battery = spawn_upower_battery(out.clone(), watch_system);
     if let Some(listener) = listener {
         spawn_socket_listener(out, listener);
     }
 
-    QuickSubscription { rx, quick, sleep }
+    QuickSubscription {
+        rx,
+        quick,
+        sleep,
+        battery,
+    }
 }
 
 struct SleepWatcher {
@@ -209,6 +221,190 @@ fn spawn_sleep_watcher(out: UnboundedSender<Message>, enabled: bool) -> Option<S
         })
         .ok()?;
     Some(SleepWatcher {
+        stop: Some(stop_tx),
+        join: Some(join),
+    })
+}
+
+struct BatteryWatcher {
+    stop: Option<oneshot::Sender<()>>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for BatteryWatcher {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+const UPOWER_DEVICE_INTERFACE: &str = "org.freedesktop.UPower.Device";
+const UPOWER_DISPLAY_PATH: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
+const UPOWER_BATTERY_PATH: &str = "/org/freedesktop/UPower/devices/battery_BAT0";
+
+#[zbus::proxy(
+    interface = "org.freedesktop.UPower.Device",
+    default_service = "org.freedesktop.UPower",
+    default_path = "/org/freedesktop/UPower/devices/DisplayDevice"
+)]
+trait UPowerDevice {
+    #[zbus(property)]
+    fn time_to_empty(&self) -> zbus::Result<i64>;
+    #[zbus(property)]
+    fn time_to_full(&self) -> zbus::Result<i64>;
+    #[zbus(property)]
+    fn energy_rate(&self) -> zbus::Result<f64>;
+    #[zbus(property)]
+    fn state(&self) -> zbus::Result<u32>;
+}
+
+fn upower_battery(
+    state: u32,
+    time_to_empty: i64,
+    time_to_full: i64,
+    energy_rate: f64,
+) -> BatteryReading {
+    let status = match state {
+        1 => Some(BatteryStatus::Charging),
+        2 | 3 => Some(BatteryStatus::Discharging),
+        4 => Some(BatteryStatus::Full),
+        5 | 6 => Some(BatteryStatus::NotCharging),
+        _ => None,
+    };
+    let time_secs = match status {
+        Some(BatteryStatus::Discharging) => u64::try_from(time_to_empty).ok(),
+        Some(BatteryStatus::Charging) => u64::try_from(time_to_full).ok(),
+        _ => None,
+    }
+    .filter(|secs| *secs > 0);
+    let watts = energy_rate
+        .is_finite()
+        .then(|| energy_rate.abs() as f32);
+    BatteryReading {
+        status,
+        time_secs,
+        watts,
+    }
+}
+
+async fn read_upower_device(
+    proxy: &UPowerDeviceProxy<'_>,
+) -> zbus::Result<BatteryReading> {
+    let state = proxy.state().await?;
+    let time_to_empty = proxy.time_to_empty().await?;
+    let time_to_full = proxy.time_to_full().await?;
+    let energy_rate = proxy.energy_rate().await?;
+    Ok(upower_battery(
+        state,
+        time_to_empty,
+        time_to_full,
+        energy_rate,
+    ))
+}
+
+async fn upower_proxy<'a>(
+    conn: &'a zbus::Connection,
+    path: &str,
+) -> zbus::Result<UPowerDeviceProxy<'a>> {
+    UPowerDeviceProxy::builder(conn)
+        .destination("org.freedesktop.UPower")
+        .path(path.to_owned())
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+}
+
+async fn find_upower_path(conn: &zbus::Connection) -> zbus::Result<(String, UPowerDeviceProxy<'_>)> {
+    let display = upower_proxy(conn, UPOWER_DISPLAY_PATH).await?;
+    if display.state().await.is_ok() {
+        return Ok((UPOWER_DISPLAY_PATH.to_owned(), display));
+    }
+    let battery = upower_proxy(conn, UPOWER_BATTERY_PATH).await?;
+    battery.state().await?;
+    Ok((UPOWER_BATTERY_PATH.to_owned(), battery))
+}
+
+fn upower_rule(path: &str) -> zbus::Result<zbus::MatchRule<'static>> {
+    zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.freedesktop.UPower")
+        .interface("org.freedesktop.DBus.Properties")
+        .member("PropertiesChanged")
+        .path(path.to_owned())
+        .build()
+}
+
+fn upower_properties_relevant(message: &zbus::Message, path: &str) -> bool {
+    if message.header().path().map(|p| p.as_str()) != Some(path) {
+        return false;
+    }
+    let Some(signal) = zbus::fdo::PropertiesChanged::from_message(message.clone()) else {
+        return false;
+    };
+    let Ok(args) = signal.args() else {
+        return false;
+    };
+    if args.interface_name.as_str() != UPOWER_DEVICE_INTERFACE {
+        return false;
+    }
+    const KEYS: [&str; 4] = ["TimeToEmpty", "TimeToFull", "EnergyRate", "State"];
+    args.changed_properties
+        .keys()
+        .chain(args.invalidated_properties.iter())
+        .any(|key| KEYS.contains(key))
+}
+
+fn spawn_upower_battery(out: UnboundedSender<Message>, enabled: bool) -> Option<BatteryWatcher> {
+    if !enabled {
+        return None;
+    }
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let join = thread::Builder::new()
+        .name("deckpanel-upower".into())
+        .spawn(move || {
+            let result = zbus::block_on(async move {
+                let conn = zbus::connection::Builder::system()
+                    .method_timeout(quick::COMMAND_TIMEOUT)
+                    .build()
+                    .await?;
+                let (path, proxy) = find_upower_path(&conn).await?;
+                if let Ok(reading) = read_upower_device(&proxy).await {
+                    let _ = out.unbounded_send(Message::UPowerBattery(Some(reading)));
+                }
+                let rule = upower_rule(&path)?;
+                let mut events = zbus::MessageStream::for_match_rule(rule, &conn, None).await?;
+                let mut stop = std::pin::pin!(stop_rx);
+                loop {
+                    match select(events.next(), stop.as_mut()).await {
+                        Either::Left((Some(Ok(message)), _)) => {
+                            if upower_properties_relevant(&message, &path)
+                                && let Ok(reading) = read_upower_device(&proxy).await
+                                && out
+                                    .unbounded_send(Message::UPowerBattery(Some(reading)))
+                                    .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Either::Left((Some(Err(error)), _)) => {
+                            eprintln!("deckpanel-ui: UPower watcher: {error}");
+                            break;
+                        }
+                        Either::Left((None, _)) | Either::Right(_) => break,
+                    }
+                }
+                Ok::<(), zbus::Error>(())
+            });
+            if let Err(error) = result {
+                eprintln!("deckpanel-ui: UPower watcher: {error}");
+            }
+        })
+        .ok()?;
+    Some(BatteryWatcher {
         stop: Some(stop_tx),
         join: Some(join),
     })
@@ -649,6 +845,30 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn maps_upower_device_properties_and_filters_estimates() {
+        let discharging = upower_battery(2, 5340, 0, 0.82);
+        assert_eq!(discharging.status, Some(BatteryStatus::Discharging));
+        assert_eq!(discharging.time_secs, Some(5340));
+        assert_eq!(discharging.watts, Some(0.82));
+        assert!(deckpanel_core::valid_battery_time_secs(5340, discharging.watts).is_some());
+
+        // UPower's absurd estimate is rejected by the same filter as sysfs.
+        let bogus = upower_battery(2, 5_332_560, 0, 0.015);
+        assert_eq!(bogus.time_secs, Some(5_332_560));
+        assert_eq!(
+            deckpanel_core::valid_battery_time_secs(bogus.time_secs.unwrap(), bogus.watts),
+            None
+        );
+
+        let charging = upower_battery(1, 0, 2700, 12.5);
+        assert_eq!(charging.status, Some(BatteryStatus::Charging));
+        assert_eq!(charging.time_secs, Some(2700));
+        let full = upower_battery(4, 0, 0, 0.0);
+        assert_eq!(full.status, Some(BatteryStatus::Full));
+        assert_eq!(full.time_secs, None);
+    }
 
     #[test]
     fn transport_and_missing_daemon_errors_are_not_business_failures() {

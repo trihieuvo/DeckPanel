@@ -3,12 +3,18 @@ use std::sync::{Arc, Mutex};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{NotifySlot, QuickBackend, RadioKind, RadioState, VolumeSnapshot};
+use crate::display::{DisplayBackend, DisplayState, FakeDisplayBackend, VrrPolicy};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use super::{
+    AudioOutput, NotifySlot, QuickBackend, RadioKind, RadioState, VolumeSnapshot,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeState {
     pub brightness: Option<u8>,
     pub volume: Option<VolumeSnapshot>,
+    pub audio_outputs: Vec<AudioOutput>,
+    pub mic_muted: Option<bool>,
     pub wifi: RadioState,
     pub bluetooth: RadioState,
 }
@@ -21,6 +27,20 @@ impl Default for FakeState {
                 percent: 50,
                 muted: false,
             }),
+            audio_outputs: vec![
+                AudioOutput {
+                    id: 52,
+                    name: "Ryzen HD Audio Controller Analog Stereo".to_owned(),
+                    is_default: true,
+                },
+                AudioOutput {
+                    id: 89,
+                    name: "Radeon High Definition Audio Controller Digital Stereo (HDMI)"
+                        .to_owned(),
+                    is_default: false,
+                },
+            ],
+            mic_muted: Some(false),
             wifi: RadioState {
                 available: true,
                 enabled: true,
@@ -47,10 +67,14 @@ pub(super) struct PendingRadio {
 pub struct FakeBackend {
     state: Arc<Mutex<FakeState>>,
     writes: Arc<Mutex<Vec<String>>>,
+    volume_notify: NotifySlot,
+    display: FakeDisplayBackend,
     wireless_notify: NotifySlot,
     fail_brightness: Arc<Mutex<Option<String>>>,
     fail_volume: Arc<Mutex<Option<String>>>,
     fail_mute: Arc<Mutex<Option<String>>>,
+    fail_audio_output: Arc<Mutex<Option<String>>>,
+    fail_mic_mute: Arc<Mutex<Option<String>>>,
     fail_wifi: Arc<Mutex<Option<String>>>,
     fail_bluetooth: Arc<Mutex<Option<String>>>,
     #[cfg(test)]
@@ -79,13 +103,20 @@ impl FakeBackend {
         let backend = Self::new();
         backend.set_state(FakeState {
             volume: None,
+            audio_outputs: Vec::new(),
+            mic_muted: None,
             ..FakeState::default()
         });
         backend
     }
 
     pub fn state(&self) -> FakeState {
-        *self.state.lock().expect("fake state poisoned")
+        self.state.lock().expect("fake state poisoned").clone()
+    }
+
+    #[cfg(test)]
+    pub fn display_backend(&self) -> FakeDisplayBackend {
+        self.display.clone()
     }
 
     #[cfg(test)]
@@ -124,6 +155,16 @@ impl FakeBackend {
     }
 
     #[cfg(test)]
+    pub fn fail_audio_output(&self, error: &str) {
+        *self.fail_audio_output.lock().expect("fake fail poisoned") = Some(error.to_owned());
+    }
+
+    #[cfg(test)]
+    pub fn fail_mic_mute(&self, error: &str) {
+        *self.fail_mic_mute.lock().expect("fake fail poisoned") = Some(error.to_owned());
+    }
+
+    #[cfg(test)]
     pub fn fail_wifi(&self, error: &str) {
         *self.fail_wifi.lock().expect("fake fail poisoned") = Some(error.to_owned());
     }
@@ -131,6 +172,15 @@ impl FakeBackend {
     #[cfg(test)]
     pub fn fail_bluetooth(&self, error: &str) {
         *self.fail_bluetooth.lock().expect("fake fail poisoned") = Some(error.to_owned());
+    }
+
+    #[cfg(test)]
+    pub fn notify_volume(&self) {
+        if let Ok(callback) = self.volume_notify.lock()
+            && let Some(callback) = callback.as_ref()
+        {
+            callback();
+        }
     }
 
     #[cfg(test)]
@@ -289,6 +339,52 @@ impl QuickBackend for FakeBackend {
         Ok(())
     }
 
+    fn audio_outputs(&mut self) -> Vec<AudioOutput> {
+        self.state().audio_outputs
+    }
+
+    fn set_audio_output(&mut self, id: u32) -> Result<(), String> {
+        Self::failure(&self.fail_audio_output)?;
+        let mut state = self.state.lock().expect("fake state poisoned");
+        if !state.audio_outputs.iter().any(|output| output.id == id) {
+            return Err("không có đầu ra âm thanh".into());
+        }
+        for output in &mut state.audio_outputs {
+            output.is_default = output.id == id;
+        }
+        drop(state);
+        self.record(format!("audio-output:{id}"));
+        Ok(())
+    }
+
+    fn mic_muted(&mut self) -> Option<bool> {
+        self.state().mic_muted
+    }
+
+    fn set_mic_mute(&mut self, muted: bool) -> Result<(), String> {
+        Self::failure(&self.fail_mic_mute)?;
+        let mut state = self.state.lock().expect("fake state poisoned");
+        if state.mic_muted.is_none() {
+            return Err("không có micro".into());
+        }
+        state.mic_muted = Some(muted);
+        drop(state);
+        self.record(format!("mic-mute:{muted}"));
+        Ok(())
+    }
+
+    fn display(&mut self) -> DisplayState {
+        self.display.snapshot()
+    }
+
+    fn set_refresh_rate(&mut self, hz: u32) -> Result<(), String> {
+        self.display.set_refresh_rate(hz)
+    }
+
+    fn set_vrr(&mut self, policy: VrrPolicy) -> Result<(), String> {
+        self.display.set_vrr(policy)
+    }
+
     fn wifi(&mut self) -> RadioState {
         self.state().wifi
     }
@@ -303,6 +399,10 @@ impl QuickBackend for FakeBackend {
 
     fn set_bluetooth(&mut self, enabled: bool, done: Box<dyn FnOnce(Result<(), String>) + Send>) {
         self.start_radio(RadioKind::Bluetooth, enabled, done);
+    }
+
+    fn watch_volume(&mut self, notify: Box<dyn Fn() + Send>) {
+        *self.volume_notify.lock().expect("fake notify poisoned") = Some(notify);
     }
 
     fn watch_wireless(&mut self, notify: Box<dyn Fn() + Send>) {

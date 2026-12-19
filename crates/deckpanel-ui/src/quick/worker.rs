@@ -5,7 +5,8 @@ use std::{
 
 use super::{
     ADJUST_SUPPRESS, COMMAND_TIMEOUT, QuickBackend, QuickCommand, QuickEvent, QuickSnapshot,
-    RadioKind, TRANSITION_TIMEOUT, VOLUME_DEBOUNCE, WRITE_INTERVAL, WorkerInput,
+    RadioKind, RadioState, TRANSITION_TIMEOUT, VOLUME_DEBOUNCE, VrrPolicy, WRITE_INTERVAL,
+    WorkerInput,
 };
 
 /// Folds rapid edits down to the latest value and spaces writes by [`WRITE_INTERVAL`].
@@ -76,12 +77,18 @@ impl Worker {
     ) -> Self {
         let brightness = backend.brightness();
         let volume = backend.volume();
+        let audio_outputs = backend.audio_outputs();
+        let mic_muted = backend.mic_muted();
+        let display = backend.display();
         let wifi = backend.wifi();
         let bluetooth = backend.bluetooth();
         let snapshot = QuickSnapshot {
             brightness,
             volume: volume.map(|volume| volume.percent),
             volume_muted: volume.is_some_and(|volume| volume.muted),
+            audio_outputs,
+            mic_muted,
+            display,
             wifi,
             bluetooth,
         };
@@ -105,7 +112,7 @@ impl Worker {
     }
 
     pub(super) fn start(&mut self) {
-        if let Some(snapshot) = self.snapshot {
+        if let Some(snapshot) = self.snapshot.clone() {
             self.emit(QuickEvent::State(snapshot));
         }
         let volume_tx = self.tx.clone();
@@ -123,21 +130,21 @@ impl Worker {
     }
 
     fn set_snapshot(&mut self, next: QuickSnapshot, force: bool) {
-        let before = self.snapshot.unwrap_or_default();
-        self.snapshot = Some(next);
-        if force || next != before {
+        let changed = force || self.snapshot.as_ref() != Some(&next);
+        self.snapshot = Some(next.clone());
+        if changed {
             self.emit(QuickEvent::State(next));
         }
     }
 
     fn update_snapshot(&mut self, update: impl FnOnce(&mut QuickSnapshot)) {
-        let mut next = self.snapshot.unwrap_or_default();
+        let mut next = self.snapshot.clone().unwrap_or_default();
         update(&mut next);
         self.set_snapshot(next, false);
     }
 
     fn bytes_available(&self, brightness: bool) -> bool {
-        match self.snapshot {
+        match &self.snapshot {
             Some(snapshot) if brightness => snapshot.brightness.is_some(),
             Some(snapshot) => snapshot.volume.is_some(),
             None => false,
@@ -150,16 +157,67 @@ impl Worker {
 
     fn refresh_brightness(&mut self, force: bool) {
         let brightness = self.backend.brightness();
-        let mut next = self.snapshot.unwrap_or_default();
+        let mut next = self.snapshot.clone().unwrap_or_default();
         next.brightness = brightness;
         self.set_snapshot(next, force);
     }
 
-    fn refresh_volume(&mut self, force: bool) {
-        let volume = self.backend.volume();
-        let mut next = self.snapshot.unwrap_or_default();
+    fn apply_volume(next: &mut QuickSnapshot, volume: Option<super::VolumeSnapshot>) {
         next.volume = volume.map(|volume| volume.percent);
         next.volume_muted = volume.is_some_and(|volume| volume.muted);
+    }
+
+    fn refresh_volume(&mut self, force: bool) {
+        let volume = self.backend.volume();
+        let mut next = self.snapshot.clone().unwrap_or_default();
+        Self::apply_volume(&mut next, volume);
+        self.set_snapshot(next, force);
+    }
+
+    fn refresh_audio_meta(&mut self, force: bool) {
+        let audio_outputs = self.backend.audio_outputs();
+        let mic_muted = self.backend.mic_muted();
+        let mut next = self.snapshot.clone().unwrap_or_default();
+        next.audio_outputs = audio_outputs;
+        next.mic_muted = mic_muted;
+        self.set_snapshot(next, force);
+    }
+
+    fn refresh_display(&mut self, force: bool) {
+        let display = self.backend.display();
+        let mut next = self.snapshot.clone().unwrap_or_default();
+        next.display = display;
+        self.set_snapshot(next, force);
+    }
+
+    fn set_refresh_rate(&mut self, hz: u32) {
+        match self.backend.set_refresh_rate(hz) {
+            Ok(()) => self.refresh_display(false),
+            Err(error) => {
+                self.emit(QuickEvent::Notice(format!("Tần số quét: {error}")));
+                self.refresh_display(true);
+            }
+        }
+    }
+
+    fn set_vrr(&mut self, policy: VrrPolicy) {
+        match self.backend.set_vrr(policy) {
+            Ok(()) => self.refresh_display(false),
+            Err(error) => {
+                self.emit(QuickEvent::Notice(format!("VRR: {error}")));
+                self.refresh_display(true);
+            }
+        }
+    }
+
+    fn refresh_audio(&mut self, force: bool) {
+        let volume = self.backend.volume();
+        let audio_outputs = self.backend.audio_outputs();
+        let mic_muted = self.backend.mic_muted();
+        let mut next = self.snapshot.clone().unwrap_or_default();
+        Self::apply_volume(&mut next, volume);
+        next.audio_outputs = audio_outputs;
+        next.mic_muted = mic_muted;
         self.set_snapshot(next, force);
     }
 
@@ -197,6 +255,10 @@ impl Worker {
                 self.mute_write.submit(muted);
                 self.suppress_volume_until = Some(now + ADJUST_SUPPRESS);
             }
+            QuickCommand::SetAudioOutput(id) => self.set_audio_output(id),
+            QuickCommand::SetMicMute(muted) => self.set_mic_mute(muted),
+            QuickCommand::SetRefreshRate(hz) => self.set_refresh_rate(hz),
+            QuickCommand::SetVrr(policy) => self.set_vrr(policy),
             QuickCommand::SetWifi(enabled) => self.request_radio(RadioKind::Wifi, enabled, now),
             QuickCommand::SetBluetooth(enabled) => {
                 self.request_radio(RadioKind::Bluetooth, enabled, now)
@@ -211,11 +273,54 @@ impl Worker {
         }
     }
 
+    fn set_audio_output(&mut self, id: u32) {
+        let valid = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.audio_outputs.iter().any(|output| output.id == id));
+        if !valid {
+            return;
+        }
+        match self.backend.set_audio_output(id) {
+            Ok(()) => {
+                let audio_outputs = self.backend.audio_outputs();
+                self.update_snapshot(|snapshot| snapshot.audio_outputs = audio_outputs);
+            }
+            Err(error) => {
+                self.emit(QuickEvent::Notice(format!("Đầu ra âm thanh: {error}")));
+                self.refresh_audio_meta(true);
+            }
+        }
+    }
+
+    fn set_mic_mute(&mut self, muted: bool) {
+        if self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.mic_muted)
+            .is_none()
+        {
+            return;
+        }
+        match self.backend.set_mic_mute(muted) {
+            Ok(()) => {
+                let mic_muted = self.backend.mic_muted();
+                self.update_snapshot(|snapshot| snapshot.mic_muted = mic_muted);
+            }
+            Err(error) => {
+                self.emit(QuickEvent::Notice(format!("Micro: {error}")));
+                self.refresh_audio_meta(true);
+            }
+        }
+    }
+
     fn radio_state(&self, kind: RadioKind) -> super::RadioState {
-        let snapshot = self.snapshot.unwrap_or_default();
+        let snapshot = self.snapshot.as_ref();
         match kind {
-            RadioKind::Wifi => snapshot.wifi,
-            RadioKind::Bluetooth => snapshot.bluetooth,
+            RadioKind::Wifi => snapshot.map_or(RadioState::default(), |snapshot| snapshot.wifi),
+            RadioKind::Bluetooth => {
+                snapshot.map_or(RadioState::default(), |snapshot| snapshot.bluetooth)
+            }
         }
     }
 
@@ -372,11 +477,12 @@ impl Worker {
             if let Some(until) = self.suppress_volume_until
                 && now < until
             {
+                self.refresh_audio_meta(false);
                 self.volume_read_due = Some(until);
             } else {
                 self.volume_read_due = None;
                 self.suppress_volume_until = None;
-                self.refresh_volume(false);
+                self.refresh_audio(false);
             }
         }
     }

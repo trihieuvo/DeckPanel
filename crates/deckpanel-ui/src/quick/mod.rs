@@ -7,7 +7,7 @@
 //! for `--session-bus`, a non-`/sys` `--sysfs-root`, and tests.
 
 mod fake;
-mod system;
+pub(crate) mod system;
 #[cfg(test)]
 mod test;
 mod worker;
@@ -26,6 +26,7 @@ use std::{
 use deckpanel_core::Sysfs;
 
 pub use fake::FakeBackend;
+pub use crate::display::{DisplayState, VrrPolicy};
 use system::SystemBackend;
 use worker::Worker;
 
@@ -72,13 +73,24 @@ impl RadioKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AudioOutput {
+    pub id: u32,
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct QuickSnapshot {
     /// `None` when there is no backlight.
     pub brightness: Option<u8>,
     /// `None` when there is no default audio sink / `wpctl`.
     pub volume: Option<u8>,
     pub volume_muted: bool,
+    pub audio_outputs: Vec<AudioOutput>,
+    /// `None` when there is no default audio source (microphone).
+    pub mic_muted: Option<bool>,
+    pub display: DisplayState,
     pub wifi: RadioState,
     pub bluetooth: RadioState,
 }
@@ -121,13 +133,75 @@ pub fn parse_wpctl_volume(output: &str) -> Option<WpctlVolume> {
     })
 }
 
-/// A `pactl subscribe` line matters when it is for a sink or the server,
-/// never for a `sink-input`/`source`/`card`.
+/// Parses the `Audio` -> `Sinks:` block of `LC_ALL=C wpctl status`.
+///
+/// Only the default marker, numeric id and display name are kept; the
+/// `Video` block has its own `Sinks:` and is ignored.
+pub fn parse_wpctl_status(output: &str) -> Vec<AudioOutput> {
+    let mut in_audio = false;
+    let mut in_sinks = false;
+    let mut outputs = Vec::new();
+    for raw in output.lines() {
+        let line = raw.trim_end().trim();
+        if line == "Audio" {
+            in_audio = true;
+            in_sinks = false;
+            continue;
+        }
+        if line == "Video" || line == "Settings" {
+            in_audio = false;
+            in_sinks = false;
+            continue;
+        }
+        if !in_audio {
+            continue;
+        }
+        if line.starts_with('├') || line.starts_with('└') {
+            in_sinks = line.ends_with("Sinks:");
+            continue;
+        }
+        if !in_sinks {
+            continue;
+        }
+        let content = line
+            .trim_start_matches(|c: char| c == '│' || c.is_whitespace());
+        let (is_default, rest) = match content.strip_prefix('*') {
+            Some(rest) => (true, rest.trim_start()),
+            None => (false, content),
+        };
+        let Some(dot) = rest.find('.') else {
+            continue;
+        };
+        let Ok(id) = rest[..dot].trim().parse::<u32>() else {
+            continue;
+        };
+        let after = rest[dot + 1..].trim();
+        if after.is_empty() {
+            continue;
+        }
+        let name = match after.rfind("[vol:") {
+            Some(index) => after[..index].trim_end(),
+            None => after,
+        };
+        if name.is_empty() {
+            continue;
+        }
+        outputs.push(AudioOutput {
+            id,
+            name: name.to_owned(),
+            is_default,
+        });
+    }
+    outputs
+}
+
+/// A `pactl subscribe` line matters when it is for a sink, source or the
+/// server; `sink-input`, `source-output` and `card` events are ignored.
 pub fn pactl_sink_event(line: &str) -> bool {
     let mut words = line.split_whitespace();
     while let Some(word) = words.next() {
         if word == "on" {
-            return matches!(words.next(), Some("sink" | "server"));
+            return matches!(words.next(), Some("sink" | "source" | "server"));
         }
     }
     false
@@ -138,13 +212,17 @@ pub enum QuickCommand {
     SetBrightness(u8),
     SetVolume(u8),
     SetMute(bool),
+    SetAudioOutput(u32),
+    SetMicMute(bool),
+    SetRefreshRate(u32),
+    SetVrr(VrrPolicy),
     SetWifi(bool),
     SetBluetooth(bool),
     PollBrightness,
     Shutdown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum QuickEvent {
     State(QuickSnapshot),
     Notice(String),
@@ -258,6 +336,14 @@ pub trait QuickBackend: Send + 'static {
     fn volume(&mut self) -> Option<VolumeSnapshot>;
     fn set_volume(&mut self, percent: u8) -> Result<(), String>;
     fn set_mute(&mut self, muted: bool) -> Result<(), String>;
+    fn audio_outputs(&mut self) -> Vec<AudioOutput>;
+    fn set_audio_output(&mut self, id: u32) -> Result<(), String>;
+    /// `None` when there is no default audio source (microphone).
+    fn mic_muted(&mut self) -> Option<bool>;
+    fn set_mic_mute(&mut self, muted: bool) -> Result<(), String>;
+    fn display(&mut self) -> DisplayState;
+    fn set_refresh_rate(&mut self, hz: u32) -> Result<(), String>;
+    fn set_vrr(&mut self, policy: VrrPolicy) -> Result<(), String>;
     fn wifi(&mut self) -> RadioState;
     fn bluetooth(&mut self) -> RadioState;
     /// Starts a Wi-Fi transition. `done` must be called exactly once when the
@@ -278,11 +364,15 @@ pub fn use_fake_backend(use_session_bus: bool, sysfs_root: &Path) -> bool {
     use_session_bus || sysfs_root != Path::new(crate::runtime::DEFAULT_SYSFS_ROOT)
 }
 
-pub fn backend_for(use_session_bus: bool, sysfs_root: &Path) -> Box<dyn QuickBackend> {
+pub fn backend_for(
+    use_session_bus: bool,
+    sysfs_root: &Path,
+    preferred_output: Option<String>,
+) -> Box<dyn QuickBackend> {
     if use_fake_backend(use_session_bus, sysfs_root) {
         Box::new(FakeBackend::new())
     } else {
-        Box::new(SystemBackend::new(Sysfs::new(sysfs_root)))
+        Box::new(SystemBackend::new(Sysfs::new(sysfs_root), preferred_output))
     }
 }
 

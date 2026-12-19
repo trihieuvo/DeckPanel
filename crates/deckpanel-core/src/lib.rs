@@ -85,6 +85,26 @@ impl FromStr for Profile {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryStatus {
+    Charging,
+    Discharging,
+    Full,
+    NotCharging,
+}
+
+impl BatteryStatus {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "charging" => Some(Self::Charging),
+            "discharging" => Some(Self::Discharging),
+            "full" => Some(Self::Full),
+            "not charging" | "not-charging" => Some(Self::NotCharging),
+            _ => None,
+        }
+    }
+}
+
 /// A missing sensor is `None`, never an error.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Telemetry {
@@ -92,8 +112,33 @@ pub struct Telemetry {
     pub temp_c: Option<f32>,
     pub battery_percent: Option<u8>,
     pub battery_watts: Option<f32>,
+    pub battery_status: Option<BatteryStatus>,
+    /// Seconds until empty (discharging) or full (charging), before filtering.
+    pub battery_time_secs: Option<u64>,
     pub on_ac: Option<bool>,
     pub fan_rpm: Vec<u32>,
+}
+
+/// Battery values read from UPower (preferred by the UI) or sysfs telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BatteryReading {
+    pub status: Option<BatteryStatus>,
+    pub time_secs: Option<u64>,
+    pub watts: Option<f32>,
+}
+
+pub const MIN_BATTERY_TIME_SECS: u64 = 60;
+pub const MAX_BATTERY_TIME_SECS: u64 = 48 * 3600;
+pub const MIN_BATTERY_POWER_W: f32 = 0.5;
+
+/// Drops nonsensical battery estimates (0 or seconds outside 1 minute..48 hours,
+/// or a battery power below 0.5 W) instead of showing numbers like "61 days".
+pub fn valid_battery_time_secs(secs: u64, battery_watts: Option<f32>) -> Option<u64> {
+    if !(MIN_BATTERY_TIME_SECS..=MAX_BATTERY_TIME_SECS).contains(&secs) {
+        return None;
+    }
+    let watts = battery_watts.filter(|watts| watts.is_finite())?;
+    (watts.abs() >= MIN_BATTERY_POWER_W).then_some(secs)
 }
 
 /// Backlight device under `class/backlight`, with its current raw value.
@@ -655,10 +700,37 @@ impl Sysfs {
                         .map(|v| v.round().clamp(0.0, 100.0) as u8)
                 });
             }
+            if telemetry.battery_status.is_none()
+                && let Some(status) = read_trimmed(&dir.join("status"))
+                    .as_deref()
+                    .and_then(BatteryStatus::parse)
+            {
+                telemetry.battery_status = Some(status);
+            }
             if telemetry.battery_watts.is_none()
                 && let Some(uw) = read_f32(&dir.join("power_now"))
             {
                 telemetry.battery_watts = Some(uw / 1_000_000.0);
+            }
+            if telemetry.battery_time_secs.is_none() {
+                let direct = match telemetry.battery_status {
+                    Some(BatteryStatus::Charging) => {
+                        read_u64(&dir.join("time_to_full_now"))
+                    }
+                    Some(BatteryStatus::Discharging) => {
+                        read_u64(&dir.join("time_to_empty_now"))
+                    }
+                    _ => read_u64(&dir.join("time_to_empty_now"))
+                        .or_else(|| read_u64(&dir.join("time_to_full_now"))),
+                }
+                .filter(|secs| *secs > 0);
+                let estimated = match telemetry.battery_status {
+                    Some(BatteryStatus::Charging | BatteryStatus::Discharging) | None => {
+                        estimate_battery_time(&dir)
+                    }
+                    Some(BatteryStatus::Full | BatteryStatus::NotCharging) => None,
+                };
+                telemetry.battery_time_secs = direct.or(estimated);
             }
         }
 
@@ -684,6 +756,21 @@ fn read_f32(path: &Path) -> Option<f32> {
 
 fn read_u32(path: &Path) -> Option<u32> {
     read_trimmed(path)?.parse::<u32>().ok()
+}
+
+fn read_u64(path: &Path) -> Option<u64> {
+    read_trimmed(path)?.parse::<u64>().ok()
+}
+
+/// Only trusts `power_now` once it reaches 0.5 W; the EC can report 0 or 15 mW.
+fn estimate_battery_time(dir: &Path) -> Option<u64> {
+    let power_uw = read_u64(&dir.join("power_now"))?;
+    if power_uw < 500_000 {
+        return None;
+    }
+    let energy_uwh = read_u64(&dir.join("energy_now"))?;
+    let secs = u128::from(energy_uwh) * 3600 / u128::from(power_uw);
+    u64::try_from(secs).ok()
 }
 
 /// Whether the backlight belongs to a built-in display connector.
@@ -1312,6 +1399,55 @@ custom = [[20, 0], [70, 0], [75, 0], [80, 0], [85, 0], [90, 0], [96, 0], [99, 0]
         assert_eq!(telemetry.battery_watts, None);
         assert_eq!(telemetry.on_ac, Some(false));
         assert!(telemetry.fan_rpm.is_empty());
+    }
+
+    #[test]
+    fn telemetry_reads_battery_status_and_calculates_time() {
+        let tmp = TempDir::new("telemetry-battery-time");
+        let root = &tmp.path;
+        let bat = root.join("class/power_supply/BAT0");
+        write_file(&bat.join("capacity"), "55\n");
+        write_file(&bat.join("status"), "Discharging\n");
+        write_file(&bat.join("power_now"), "2000000\n");
+        write_file(&bat.join("energy_now"), "5000000\n");
+        let telemetry = Sysfs::new(root).telemetry();
+        assert_eq!(telemetry.battery_status, Some(BatteryStatus::Discharging));
+        assert_eq!(telemetry.battery_watts, Some(2.0));
+        assert_eq!(telemetry.battery_time_secs, Some(9000));
+
+        // A direct kernel estimate wins over the energy/power calculation.
+        write_file(&bat.join("time_to_empty_now"), "4200\n");
+        let telemetry = Sysfs::new(root).telemetry();
+        assert_eq!(telemetry.battery_time_secs, Some(4200));
+
+        // Charging uses time_to_full_now.
+        write_file(&bat.join("status"), "Charging\n");
+        write_file(&bat.join("time_to_full_now"), "1800\n");
+        write_file(&bat.join("time_to_empty_now"), "0\n");
+        let telemetry = Sysfs::new(root).telemetry();
+        assert_eq!(telemetry.battery_status, Some(BatteryStatus::Charging));
+        assert_eq!(telemetry.battery_time_secs, Some(1800));
+
+        // Low EC power reports are not used for an estimate.
+        write_file(&bat.join("status"), "Discharging\n");
+        fs::remove_file(bat.join("time_to_empty_now")).unwrap();
+        write_file(&bat.join("power_now"), "15000\n");
+        let telemetry = Sysfs::new(root).telemetry();
+        assert_eq!(telemetry.battery_time_secs, None);
+    }
+
+    #[test]
+    fn battery_time_filter_rejects_bogus_values() {
+        assert_eq!(valid_battery_time_secs(5332560, Some(0.015)), None);
+        assert_eq!(valid_battery_time_secs(0, Some(8.0)), None);
+        assert_eq!(valid_battery_time_secs(59, Some(8.0)), None);
+        assert_eq!(valid_battery_time_secs(60, Some(8.0)), Some(60));
+        assert_eq!(valid_battery_time_secs(48 * 3600, Some(8.0)), Some(48 * 3600));
+        assert_eq!(valid_battery_time_secs(48 * 3600 + 1, Some(8.0)), None);
+        assert_eq!(valid_battery_time_secs(3600, Some(0.49)), None);
+        assert_eq!(valid_battery_time_secs(3600, None), None);
+        assert_eq!(valid_battery_time_secs(3600, Some(0.5)), Some(3600));
+        assert_eq!(valid_battery_time_secs(3600, Some(2.5)), Some(3600));
     }
 
     #[test]

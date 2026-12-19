@@ -1,6 +1,6 @@
 //! UI messages, including variants injected by `iced_layershell`.
 
-use deckpanel_core::Telemetry;
+use deckpanel_core::{BatteryReading, Telemetry};
 use deckpanel_ipc::{AcPolicyDto, FanStateDto, InhibitorDto, State as DaemonState, TuningStateDto};
 use iced_layershell::to_layer_message;
 
@@ -25,6 +25,7 @@ pub enum Message {
     TuningState(TuningStateDto),
     DaemonError(String),
     Telemetry(Telemetry),
+    UPowerBattery(Option<BatteryReading>),
     QuickState(QuickSnapshot),
     QuickNotice(String),
     QuickShutdownComplete,

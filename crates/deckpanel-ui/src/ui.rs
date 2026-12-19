@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use deckpanel_core::{FanMode, Profile};
+use deckpanel_core::{BatteryStatus, FanMode, Profile};
 use deckpanel_ipc::PowerAction;
 use iced::{
     Alignment, Border, Color, Element, Length, Shadow, Task, Theme,
@@ -15,11 +15,12 @@ use iced::{
 use crate::{
     io::{self, IoHandle},
     message::Message,
-    quick::RadioState,
+    quick::{RadioState, VrrPolicy},
     runtime,
     screen::ScreenPref,
     state::{
         App, GamepadStatus, IoCommand, MAX_PRESETS, NavAction, Row as StateRow, Tab, UiAction,
+        format_battery_time,
     },
 };
 
@@ -178,6 +179,10 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
             ui.app.apply_telemetry(telemetry);
             Task::none()
         }
+        Message::UPowerBattery(reading) => {
+            ui.app.apply_upower_battery(reading);
+            Task::none()
+        }
         Message::QuickState(state) => {
             ui.app.apply_quick_state(state, now);
             Task::none()
@@ -293,6 +298,9 @@ fn apply_commands(ui: &mut Ui, commands: Vec<IoCommand>) -> Task<Message> {
                 }
             }
             IoCommand::Shutdown => {
+                if let Some(action) = ui.app.post_close_action.take() {
+                    runtime::set_post_close_action(action);
+                }
                 if ui.shutdown_sent {
                     continue;
                 }
@@ -541,6 +549,208 @@ fn volume_section(app: &App) -> El<'_> {
         .into(),
     };
     card(content, highlighted)
+}
+
+fn truncate_label(name: &str, max_chars: usize) -> String {
+    if name.chars().count() <= max_chars {
+        name.to_owned()
+    } else {
+        let mut short: String = name.chars().take(max_chars.saturating_sub(1)).collect();
+        short.push('…');
+        short
+    }
+}
+
+fn audio_output_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::AudioOutput;
+    let content: El<'_> = match app.current_audio_output() {
+        Some(output) => {
+            let switchable = app.audio_outputs.len() > 1;
+            let label = truncate_label(&output.name, 30);
+            column![
+                text("Đầu ra âm thanh").size(16).color(MUTED_COLOR),
+                row![
+                    action_button(
+                        "<",
+                        Message::Ui(UiAction::CycleAudioOutput(-1)),
+                        ButtonKind::Secondary,
+                        switchable,
+                        Length::Fixed(48.0),
+                    ),
+                    action_button(
+                        label,
+                        Message::Ui(UiAction::CycleAudioOutput(1)),
+                        ButtonKind::Secondary,
+                        switchable,
+                        Length::Fill,
+                    ),
+                    action_button(
+                        ">",
+                        Message::Ui(UiAction::CycleAudioOutput(1)),
+                        ButtonKind::Secondary,
+                        switchable,
+                        Length::Fixed(48.0),
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8)
+            .into()
+        }
+        None => column![
+            text("Đầu ra âm thanh").size(16).color(MUTED_COLOR),
+            text("Không có âm thanh").size(14).color(MUTED_COLOR),
+        ]
+        .spacing(6)
+        .into(),
+    };
+    card(content, highlighted)
+}
+
+fn mic_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::MicMute;
+    let (status, color, enabled, toggled) = match app.mic_muted {
+        None => ("Không có micro", MUTED_COLOR, false, false),
+        Some(true) => ("Đã tắt tiếng", MUTED_COLOR, true, false),
+        Some(false) => ("Đang bật", OK, true, true),
+    };
+    let switch = toggler(toggled)
+        .size(30)
+        .on_toggle_maybe(enabled.then_some(move |value: bool| {
+            Message::Ui(UiAction::SetMicMute(!value))
+        }))
+        .style(toggler_style);
+    let content: El<'_> = row![
+        column![
+            text("Micro").size(16).color(MUTED_COLOR),
+            text(status).size(14).color(color),
+        ]
+        .spacing(4),
+        space().width(Length::Fill),
+        switch,
+    ]
+    .align_y(Alignment::Center)
+    .into();
+    card(content, highlighted)
+}
+
+fn refresh_rate_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::RefreshRate;
+    let locked = app.display_busy(Instant::now());
+    let content: El<'_> = if app.display.available {
+        let output = if app.display.output.is_empty() {
+            "Không rõ màn hình".to_owned()
+        } else {
+            format!("Màn hình ({})", app.display.output)
+        };
+        let buttons: Vec<El<'_>> = [60u32, 120]
+            .into_iter()
+            .map(|hz| {
+                let selected = app.display.is_current_hz(hz);
+                let enabled = app.display.hz_available(hz) && !locked;
+                action_button(
+                    format!("{hz} Hz"),
+                    Message::Ui(UiAction::SetRefreshRate(hz)),
+                    if selected {
+                        ButtonKind::Selected
+                    } else {
+                        ButtonKind::Secondary
+                    },
+                    enabled,
+                    Length::Fill,
+                )
+                .into()
+            })
+            .collect();
+        column![
+            text(format!("Tần số quét • {output}"))
+                .size(16)
+                .color(MUTED_COLOR),
+            row(buttons).spacing(8).width(Length::Fill),
+        ]
+        .spacing(8)
+        .into()
+    } else {
+        column![
+            text("Tần số quét").size(16).color(MUTED_COLOR),
+            text("Không hỗ trợ").size(14).color(MUTED_COLOR),
+        ]
+        .spacing(6)
+        .into()
+    };
+    card(content, highlighted)
+}
+
+fn vrr_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::Vrr;
+    let locked = app.display_busy(Instant::now());
+    let content: El<'_> = if app.display.available && app.display.vrr_supported {
+        let buttons: Vec<El<'_>> = VrrPolicy::ALL
+            .into_iter()
+            .map(|policy| {
+                let selected = app.display.vrr == Some(policy);
+                action_button(
+                    policy.label(),
+                    Message::Ui(UiAction::SetVrr(policy)),
+                    if selected {
+                        ButtonKind::Selected
+                    } else {
+                        ButtonKind::Secondary
+                    },
+                    !locked,
+                    Length::Fill,
+                )
+                .into()
+            })
+            .collect();
+        column![
+            text("VRR").size(16).color(MUTED_COLOR),
+            row(buttons).spacing(8).width(Length::Fill),
+        ]
+        .spacing(8)
+        .into()
+    } else {
+        column![
+            text("VRR").size(16).color(MUTED_COLOR),
+            text("Không hỗ trợ").size(14).color(MUTED_COLOR),
+        ]
+        .spacing(6)
+        .into()
+    };
+    card(content, highlighted)
+}
+
+fn tools_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::Tools;
+    let selected_tool = app.current_row() == StateRow::Tools;
+    let content = row![
+        action_button(
+            "Bàn phím ảo",
+            Message::Ui(UiAction::OpenVirtualKeyboard),
+            if selected_tool && app.tool_selected == 0 {
+                ButtonKind::Selected
+            } else {
+                ButtonKind::Secondary
+            },
+            true,
+            Length::Fill,
+        ),
+        action_button(
+            "Chụp màn hình",
+            Message::Ui(UiAction::TakeScreenshot),
+            if selected_tool && app.tool_selected == 1 {
+                ButtonKind::Selected
+            } else {
+                ButtonKind::Secondary
+            },
+            true,
+            Length::Fill,
+        ),
+    ]
+    .spacing(8)
+    .width(Length::Fill);
+    card(column![text("Công cụ").size(16).color(MUTED_COLOR), content].spacing(8), highlighted)
 }
 
 fn radio_status(state: RadioState) -> String {
@@ -1317,15 +1527,29 @@ fn fmt_temp(value: Option<f32>) -> String {
     value.map_or_else(|| "—".to_owned(), |temp| format!("{temp:.0} °C"))
 }
 
+fn battery_status_label(status: BatteryStatus) -> &'static str {
+    match status {
+        BatteryStatus::Charging => "Đang sạc",
+        BatteryStatus::Discharging => "Đang xả",
+        BatteryStatus::Full => "Đã đầy",
+        BatteryStatus::NotCharging => "Không sạc",
+    }
+}
+
 fn fmt_battery(app: &App) -> String {
     let Some(percent) = app.telemetry.battery_percent else {
         return "—".to_owned();
     };
-    if app.telemetry.on_ac == Some(true) {
-        format!("{percent}% • AC")
-    } else {
-        format!("{percent}%")
+    let mut parts = vec![format!("{percent}%")];
+    if let Some(status) = app.battery_status() {
+        parts.push(battery_status_label(status).to_owned());
+    } else if app.telemetry.on_ac == Some(true) {
+        parts.push("AC".to_owned());
     }
+    if let Some(secs) = app.battery_time_secs() {
+        parts.push(format_battery_time(secs));
+    }
+    parts.join(" • ")
 }
 
 fn fmt_fan(app: &App) -> String {
@@ -1499,7 +1723,12 @@ fn summary_line(app: &App) -> String {
             .join("/");
         format!("{rpms} RPM")
     };
-    format!("{battery} • {watts} • {temp} • {fan}")
+    let mut parts = vec![battery];
+    if let Some(secs) = app.battery_time_secs() {
+        parts.push(format_battery_time(secs));
+    }
+    parts.extend([watts, temp, fan]);
+    parts.join(" • ")
 }
 
 fn summary_bar(app: &App) -> El<'_> {
@@ -1580,8 +1809,13 @@ pub fn view(ui: &Ui) -> El<'_> {
         Tab::Quick => {
             items.push(brightness_section(app));
             items.push(volume_section(app));
+            items.push(audio_output_section(app));
+            items.push(mic_section(app));
+            items.push(refresh_rate_section(app));
+            items.push(vrr_section(app));
             items.push(wifi_section(app));
             items.push(bluetooth_section(app));
+            items.push(tools_section(app));
         }
         Tab::Performance => {
             items.push(preset_section(app));
@@ -1605,7 +1839,25 @@ pub fn view(ui: &Ui) -> El<'_> {
     }
     items.push(footer(app));
 
-    let top = column![header(app), summary_bar(app), tab_bar(app)]
+    let mut top_items: Vec<El<'_>> = vec![header(app), summary_bar(app)];
+    if let Some((percent, severe)) = app.weak_battery() {
+        let title = if severe { "Pin rất yếu" } else { "Pin yếu" };
+        let time = app
+            .battery_time_secs()
+            .map(|secs| format!(" — còn {}", format_battery_time(secs)))
+            .unwrap_or_default();
+        let background = if severe {
+            Color::from_rgb8(66, 28, 28)
+        } else {
+            WARN_BG
+        };
+        top_items.push(status_banner(
+            format!("{title}: {percent}%{time}"),
+            background,
+        ));
+    }
+    top_items.push(tab_bar(app));
+    let top = column(top_items)
         .spacing(10)
         .padding([16, 16])
         .width(Length::Fill);
@@ -1709,6 +1961,55 @@ mod tests {
         let mut ui = Ui::new();
         let _ = update(&mut ui, Message::SystemSleep);
         assert!(ui.app.closing);
+    }
+
+    #[test]
+    fn summary_and_battery_card_show_valid_time_only() {
+        let mut app = App::new();
+        app.apply_telemetry(deckpanel_core::Telemetry {
+            apu_watts: Some(9.3),
+            temp_c: Some(54.0),
+            battery_percent: Some(79),
+            battery_watts: Some(8.0),
+            battery_status: Some(BatteryStatus::Discharging),
+            battery_time_secs: Some(8100),
+            fan_rpm: vec![3200],
+            ..deckpanel_core::Telemetry::default()
+        });
+        assert_eq!(
+            summary_line(&app),
+            "79% • ~2g15p • 9.3 W • 54 °C • 3200 RPM"
+        );
+        assert_eq!(fmt_battery(&app), "79% • Đang xả • ~2g15p");
+
+        // UPower's bogus estimate must not appear anywhere.
+        app.apply_upower_battery(Some(deckpanel_core::BatteryReading {
+            status: Some(BatteryStatus::Discharging),
+            time_secs: Some(5_332_560),
+            watts: Some(0.015),
+        }));
+        assert_eq!(summary_line(&app), "79% • 9.3 W • 54 °C • 3200 RPM");
+        assert_eq!(fmt_battery(&app), "79% • Đang xả");
+    }
+
+    #[test]
+    fn tools_action_closes_panel_and_records_post_close_action() {
+        let mut ui = Ui::new();
+        let _ = update(&mut ui, Message::Ui(UiAction::OpenVirtualKeyboard));
+        assert!(ui.app.closing);
+        assert_eq!(
+            runtime::take_post_close_action(),
+            Some(runtime::PostCloseAction::VirtualKeyboard)
+        );
+        assert_eq!(runtime::take_post_close_action(), None);
+
+        let mut ui = Ui::new();
+        let _ = update(&mut ui, Message::Ui(UiAction::TakeScreenshot));
+        assert!(ui.app.closing);
+        assert_eq!(
+            runtime::take_post_close_action(),
+            Some(runtime::PostCloseAction::Screenshot)
+        );
     }
 
     #[test]

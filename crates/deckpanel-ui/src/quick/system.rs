@@ -9,6 +9,8 @@ use std::{
 };
 
 use deckpanel_core::{RfkillState, Sysfs, brightness_to_percent, brightness_to_raw};
+
+use crate::display::{DisplayBackend, DisplayState, KScreenBackend, VrrPolicy};
 use futures_util::{
     StreamExt,
     future::{Either, poll_fn, select},
@@ -17,14 +19,15 @@ use futures_util::{
 use iced::futures::channel::{mpsc as fmpsc, oneshot};
 
 use super::{
-    COMMAND_TIMEOUT, QuickBackend, RadioKind, RadioState, VolumeSnapshot, WirelessNotify,
-    pactl_sink_event, parse_wpctl_volume,
+    AudioOutput, COMMAND_TIMEOUT, QuickBackend, RadioKind, RadioState, VolumeSnapshot,
+    WirelessNotify, pactl_sink_event, parse_wpctl_status, parse_wpctl_volume,
 };
 
 const PACTL_RESTART: Duration = Duration::from_secs(2);
 const PROCESS_POLL: Duration = Duration::from_millis(5);
 const BLUETOOTH_RETRY: Duration = Duration::from_millis(100);
 const DEFAULT_SINK: &str = "@DEFAULT_AUDIO_SINK@";
+const DEFAULT_SOURCE: &str = "@DEFAULT_AUDIO_SOURCE@";
 const LOGIND_DESTINATION: &str = "org.freedesktop.login1";
 const LOGIND_SESSION_AUTO: &str = "/org/freedesktop/login1/session/auto";
 const LOGIND_USER_SELF: &str = "/org/freedesktop/login1/user/self";
@@ -224,10 +227,10 @@ impl Drop for PactlWatcher {
 }
 
 #[derive(Debug)]
-pub(super) struct CommandOutput {
-    pub(super) status: std::process::ExitStatus,
-    pub(super) stdout: String,
-    pub(super) stderr: String,
+pub(crate) struct CommandOutput {
+    pub(crate) status: std::process::ExitStatus,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
 }
 
 fn run_command(
@@ -280,7 +283,7 @@ fn run_command(
 
 /// Runs a short helper command with a timeout, killing and reaping on timeout
 /// (and on any error) so no zombie is left behind.
-pub(super) fn command_with_timeout(
+pub(crate) fn command_with_timeout(
     command: Command,
     timeout: Duration,
 ) -> Result<CommandOutput, String> {
@@ -1200,14 +1203,16 @@ fn spawn_radio_thread(
 
 pub(super) struct SystemBackend {
     sysfs: Sysfs,
+    display: KScreenBackend,
     watcher: Option<PactlWatcher>,
     wireless: Option<WirelessRuntime>,
 }
 
 impl SystemBackend {
-    pub(super) fn new(sysfs: Sysfs) -> Self {
+    pub(super) fn new(sysfs: Sysfs, preferred_output: Option<String>) -> Self {
         Self {
             sysfs,
+            display: KScreenBackend::new(preferred_output),
             watcher: None,
             wireless: None,
         }
@@ -1271,6 +1276,59 @@ impl QuickBackend for SystemBackend {
         } else {
             Err(format!("wpctl set-mute: {}", output.stderr.trim()))
         }
+    }
+
+    fn audio_outputs(&mut self) -> Vec<AudioOutput> {
+        let Ok(output) = run_wpctl(&["status"]) else {
+            return Vec::new();
+        };
+        if !output.status.success() {
+            return Vec::new();
+        }
+        parse_wpctl_status(&output.stdout)
+    }
+
+    fn set_audio_output(&mut self, id: u32) -> Result<(), String> {
+        let id = id.to_string();
+        let output = run_wpctl(&["set-default", &id])?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!("wpctl set-default: {}", output.stderr.trim()))
+        }
+    }
+
+    fn mic_muted(&mut self) -> Option<bool> {
+        let output = run_wpctl(&["get-volume", DEFAULT_SOURCE]).ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        parse_wpctl_volume(&output.stdout).map(|volume| volume.muted)
+    }
+
+    fn set_mic_mute(&mut self, muted: bool) -> Result<(), String> {
+        let output = run_wpctl(&[
+            "set-mute",
+            DEFAULT_SOURCE,
+            if muted { "1" } else { "0" },
+        ])?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!("wpctl set-mute micro: {}", output.stderr.trim()))
+        }
+    }
+
+    fn display(&mut self) -> DisplayState {
+        self.display.state()
+    }
+
+    fn set_refresh_rate(&mut self, hz: u32) -> Result<(), String> {
+        self.display.set_refresh_rate(hz)
+    }
+
+    fn set_vrr(&mut self, policy: VrrPolicy) -> Result<(), String> {
+        self.display.set_vrr(policy)
     }
 
     fn wifi(&mut self) -> RadioState {

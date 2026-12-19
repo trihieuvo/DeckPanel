@@ -1,4 +1,6 @@
 mod cli;
+mod desktop;
+mod display;
 mod input;
 mod io;
 mod message;
@@ -53,7 +55,7 @@ fn main() {
     let target = screen.target(&connectors);
     let config = RunConfig {
         use_session_bus: cli.session_bus,
-        sysfs_root,
+        sysfs_root: sysfs_root.clone(),
         connectors,
         screen,
         listener: Mutex::new(Some(listener)),
@@ -71,6 +73,13 @@ fn main() {
     // The surface is gone; finish stopping helper processes (pactl) before exit.
     runtime::shutdown_quick();
     let _ = std::fs::remove_file(&socket_path);
+    if let Some(action) = runtime::take_post_close_action() {
+        std::thread::sleep(action.settle());
+        let mut actions = desktop::backend_for(cli.session_bus, &sysfs_root);
+        if let Err(error) = desktop::run(action, actions.as_mut()) {
+            eprintln!("deckpanel-ui: {error}");
+        }
+    }
     if let Err(error) = result {
         eprintln!("deckpanel-ui: {error}");
         std::process::exit(1);
