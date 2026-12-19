@@ -23,6 +23,7 @@ pub enum Message {
     DaemonError(String),
     Telemetry(Telemetry),
     QuickState(QuickSnapshot),
+    QuickNotice(String),
     QuickShutdownComplete,
     InputReady(Result<(), String>),
     RemoteClose,

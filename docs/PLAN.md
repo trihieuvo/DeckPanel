@@ -98,3 +98,4 @@ Dòng trong bảng, đặt trên cùng: `Brightness`, `Volume`, `Wifi`, `Bluetoo
   (có timeout) trước; hard-block thì báo và không bật.
 - Tay cầm: A đảo trạng thái, trái tắt, phải bật. Đang chuyển trạng thái thì bỏ lệnh trùng (tối đa 3s).
 - Không có adapter hoặc dịch vụ tắt: hiện "Không có", không gửi lệnh. Lỗi thì hiện thông báo và đọc lại trạng thái thật.
+- Ghi chú hiện thực: adapter Wi-Fi nhận qua `NetworkManager.GetDevices` + `DeviceType == 2`; `rfkill` đọc trong `deckpanel-core` (`Sysfs::rfkill`); gọi D-Bus có timeout 2s; UI dùng công tắc cảm ứng (`toggler`).

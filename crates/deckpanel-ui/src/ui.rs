@@ -5,13 +5,16 @@ use std::time::Instant;
 use deckpanel_core::Profile;
 use iced::{
     Alignment, Border, Color, Element, Length, Shadow, Task, Theme,
-    widget::{button, column, container, operation::snap_to, row, scrollable, slider, space, text},
+    widget::{
+        button, column, container, operation::snap_to, row, scrollable, slider, space, text,
+        toggler,
+    },
 };
 
 use crate::{
     io::{self, IoHandle},
     message::Message,
-    quick::QuickCommand,
+    quick::{QuickCommand, RadioState},
     runtime,
     screen::ScreenPref,
     state::{App, GamepadStatus, IoCommand, MAX_PRESETS, NavAction, Row as StateRow, UiAction},
@@ -143,6 +146,10 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
             ui.app.apply_quick_state(state, now);
             Task::none()
         }
+        Message::QuickNotice(notice) => {
+            ui.app.set_quick_notice(notice);
+            Task::none()
+        }
         Message::QuickShutdownComplete => {
             ui.quick_shutdown_complete = true;
             maybe_exit(ui)
@@ -221,6 +228,16 @@ fn apply_commands(ui: &mut Ui, commands: Vec<IoCommand>) -> Task<Message> {
             IoCommand::SetMute(muted) => {
                 if let Some(io) = &ui.io {
                     io.send_quick(QuickCommand::SetMute(muted));
+                }
+            }
+            IoCommand::SetWifi(enabled) => {
+                if let Some(io) = &ui.io {
+                    io.send_quick(QuickCommand::SetWifi(enabled));
+                }
+            }
+            IoCommand::SetBluetooth(enabled) => {
+                if let Some(io) = &ui.io {
+                    io.send_quick(QuickCommand::SetBluetooth(enabled));
                 }
             }
             IoCommand::Shutdown => {
@@ -475,6 +492,105 @@ fn volume_section(app: &App) -> El<'_> {
         .into(),
     };
     card(content, highlighted)
+}
+
+fn radio_status(state: RadioState) -> String {
+    if !state.available {
+        "Không có".to_owned()
+    } else if state.busy {
+        "Đang xử lý…".to_owned()
+    } else if state.hardware_blocked {
+        "Bị khoá phần cứng".to_owned()
+    } else if state.enabled {
+        "Bật".to_owned()
+    } else if state.soft_blocked {
+        "Tắt (khoá mềm)".to_owned()
+    } else {
+        "Tắt".to_owned()
+    }
+}
+
+fn toggler_style(_theme: &Theme, status: toggler::Status) -> toggler::Style {
+    let (toggled, disabled) = match status {
+        toggler::Status::Active { is_toggled }
+        | toggler::Status::Hovered { is_toggled } => (is_toggled, false),
+        toggler::Status::Disabled { is_toggled } => (is_toggled, true),
+    };
+    let track = if disabled {
+        Color::from_rgb8(38, 43, 53)
+    } else if toggled {
+        ACCENT
+    } else {
+        BORDER_COLOR
+    };
+    let knob = if disabled {
+        MUTED_COLOR
+    } else if toggled {
+        TEXT_COLOR
+    } else {
+        Color::from_rgb8(205, 212, 223)
+    };
+    toggler::Style {
+        background: track.into(),
+        background_border_width: 1.0,
+        background_border_color: track,
+        foreground: knob.into(),
+        foreground_border_width: 0.0,
+        foreground_border_color: knob,
+        text_color: Some(if disabled { MUTED_COLOR } else { TEXT_COLOR }),
+        border_radius: Some(15.0.into()),
+        padding_ratio: 0.15,
+    }
+}
+
+fn radio_section<'a>(
+    title: &'a str,
+    state: RadioState,
+    highlighted: bool,
+    on_toggle: impl Fn(bool) -> UiAction + 'a,
+) -> El<'a> {
+    let status = radio_status(state);
+    let status_color = if !state.available || state.hardware_blocked {
+        MUTED_COLOR
+    } else if state.enabled {
+        OK
+    } else {
+        TEXT_COLOR
+    };
+    let enabled = state.available && !state.hardware_blocked && !state.busy;
+    let switch = toggler(state.enabled)
+        .size(30)
+        .on_toggle_maybe(enabled.then_some(move |value: bool| Message::Ui(on_toggle(value))))
+        .style(toggler_style);
+    let content = row![
+        column![
+            text(title).size(16).color(MUTED_COLOR),
+            text(status).size(14).color(status_color),
+        ]
+        .spacing(4),
+        space().width(Length::Fill),
+        switch,
+    ]
+    .align_y(Alignment::Center);
+    card(content, highlighted)
+}
+
+fn wifi_section(app: &App) -> El<'_> {
+    radio_section(
+        "Wi-Fi",
+        app.wifi,
+        app.current_row() == StateRow::Wifi,
+        UiAction::SetWifi,
+    )
+}
+
+fn bluetooth_section(app: &App) -> El<'_> {
+    radio_section(
+        "Bluetooth",
+        app.bluetooth,
+        app.current_row() == StateRow::Bluetooth,
+        UiAction::SetBluetooth,
+    )
 }
 
 fn preset_section(app: &App) -> El<'_> {
@@ -987,6 +1103,8 @@ pub fn view(ui: &Ui) -> El<'_> {
 
     items.push(brightness_section(app));
     items.push(volume_section(app));
+    items.push(wifi_section(app));
+    items.push(bluetooth_section(app));
     items.push(preset_section(app));
     items.push(tdp_section(app));
     items.push(profile_section(app));

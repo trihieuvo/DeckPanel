@@ -7,7 +7,7 @@ use deckpanel_core::{PowerLimit, Profile, Telemetry, Watts};
 use deckpanel_ipc::{PresetDto, State as DaemonState};
 
 use crate::{
-    quick::{ADJUST_SUPPRESS, QuickSnapshot},
+    quick::{ADJUST_SUPPRESS, QuickSnapshot, RadioState},
     screen::{ScreenPref, is_builtin},
 };
 
@@ -30,6 +30,8 @@ pub enum IoCommand {
     SetBrightness(u8),
     SetVolume(u8),
     SetMute(bool),
+    SetWifi(bool),
+    SetBluetooth(bool),
     EnableIntercept,
     Shutdown,
 }
@@ -61,6 +63,8 @@ pub enum UiAction {
     SetBrightness(u8),
     SetVolume(u8),
     ToggleMute,
+    SetWifi(bool),
+    SetBluetooth(bool),
     Refresh,
 }
 
@@ -68,6 +72,8 @@ pub enum UiAction {
 pub enum Row {
     Brightness,
     Volume,
+    Wifi,
+    Bluetooth,
     Preset,
     Tdp,
     Spl,
@@ -129,6 +135,8 @@ pub struct App {
     /// `None` when there is no audio sink / `wpctl`.
     pub volume: Option<u8>,
     pub volume_muted: bool,
+    pub wifi: RadioState,
+    pub bluetooth: RadioState,
     last_brightness_adjust: Option<Instant>,
     last_volume_adjust: Option<Instant>,
     pub notice: Option<String>,
@@ -172,6 +180,8 @@ impl App {
             brightness: None,
             volume: None,
             volume_muted: false,
+            wifi: RadioState::default(),
+            bluetooth: RadioState::default(),
             last_brightness_adjust: None,
             last_volume_adjust: None,
             notice: None,
@@ -180,7 +190,14 @@ impl App {
     }
 
     pub fn row_list(&self) -> Vec<Row> {
-        let mut rows = vec![Row::Brightness, Row::Volume, Row::Preset, Row::Tdp];
+        let mut rows = vec![
+            Row::Brightness,
+            Row::Volume,
+            Row::Wifi,
+            Row::Bluetooth,
+            Row::Preset,
+            Row::Tdp,
+        ];
         if self.tdp_expanded {
             rows.extend([Row::Spl, Row::Sppt, Row::Fppt]);
         }
@@ -203,6 +220,7 @@ impl App {
         // Approximate heights in logical pixels, mirroring `ui.rs`.
         let height = |row: &Row| match row {
             Row::Brightness | Row::Volume => 100.0,
+            Row::Wifi | Row::Bluetooth => 88.0,
             Row::Preset => 44.0 + 56.0 * preset_lines,
             Row::Tdp => 170.0,
             Row::Spl | Row::Sppt | Row::Fppt => 100.0,
@@ -367,6 +385,13 @@ impl App {
             self.volume = state.volume;
             self.volume_muted = state.volume_muted;
         }
+
+        self.wifi = state.wifi;
+        self.bluetooth = state.bluetooth;
+    }
+
+    pub fn set_quick_notice(&mut self, notice: String) {
+        self.notice = Some(notice);
     }
 
     fn set_brightness(&mut self, percent: u8, now: Instant) -> Vec<IoCommand> {
@@ -419,6 +444,38 @@ impl App {
         self.volume_muted = muted;
         self.last_volume_adjust = Some(now);
         vec![IoCommand::SetMute(muted)]
+    }
+
+    fn set_wifi(&mut self, enabled: bool) -> Vec<IoCommand> {
+        if !self.wifi.available {
+            return Vec::new();
+        }
+        if self.wifi.hardware_blocked {
+            if enabled {
+                self.warn("Wi-Fi đang bị khoá phần cứng");
+            }
+            return Vec::new();
+        }
+        if self.wifi.busy || self.wifi.enabled == enabled {
+            return Vec::new();
+        }
+        vec![IoCommand::SetWifi(enabled)]
+    }
+
+    fn set_bluetooth(&mut self, enabled: bool) -> Vec<IoCommand> {
+        if !self.bluetooth.available {
+            return Vec::new();
+        }
+        if self.bluetooth.hardware_blocked {
+            if enabled {
+                self.warn("Bluetooth đang bị khoá phần cứng");
+            }
+            return Vec::new();
+        }
+        if self.bluetooth.busy || self.bluetooth.enabled == enabled {
+            return Vec::new();
+        }
+        vec![IoCommand::SetBluetooth(enabled)]
     }
 
     pub fn handle_input_ready(&mut self, result: Result<(), String>) -> Vec<IoCommand> {
@@ -509,6 +566,8 @@ impl App {
             UiAction::SetBrightness(percent) => self.set_brightness(percent, now),
             UiAction::SetVolume(percent) => self.set_volume(percent, now),
             UiAction::ToggleMute => self.toggle_mute(now),
+            UiAction::SetWifi(enabled) => self.set_wifi(enabled),
+            UiAction::SetBluetooth(enabled) => self.set_bluetooth(enabled),
             UiAction::Refresh => vec![IoCommand::RefreshState],
         }
     }
@@ -782,6 +841,8 @@ impl App {
         match self.current_row() {
             Row::Brightness => self.nudge_brightness(delta * 5, now),
             Row::Volume => self.nudge_volume(delta * 5, now),
+            Row::Wifi => self.set_wifi(delta > 0),
+            Row::Bluetooth => self.set_bluetooth(delta > 0),
             Row::Preset => {
                 self.cycle_preset(delta);
                 Vec::new()
@@ -818,6 +879,8 @@ impl App {
         match self.current_row() {
             Row::Brightness => Vec::new(),
             Row::Volume => self.toggle_mute(now),
+            Row::Wifi => self.set_wifi(!self.wifi.enabled),
+            Row::Bluetooth => self.set_bluetooth(!self.bluetooth.enabled),
             Row::Preset => self.handle_ui(UiAction::ApplyPreset(self.selected_preset), now),
             Row::Tdp => {
                 self.tdp_expanded = !self.tdp_expanded;
@@ -850,6 +913,22 @@ fn clamp_delta(current: u32, delta: i32, lo: u32, hi: u32) -> u32 {
 mod tests {
     use super::*;
     use deckpanel_ipc::LimitDto;
+
+    fn wifi_state(enabled: bool) -> RadioState {
+        RadioState {
+            available: true,
+            enabled,
+            ..RadioState::default()
+        }
+    }
+
+    fn bluetooth_state(enabled: bool) -> RadioState {
+        RadioState {
+            available: true,
+            enabled,
+            ..RadioState::default()
+        }
+    }
 
     fn limit(current: u32, min: u32, max: u32) -> LimitDto {
         LimitDto { current, min, max }
@@ -1231,6 +1310,8 @@ mod tests {
             vec![
                 Row::Brightness,
                 Row::Volume,
+                Row::Wifi,
+                Row::Bluetooth,
                 Row::Preset,
                 Row::Tdp,
                 Row::Spl,
@@ -1244,9 +1325,9 @@ mod tests {
                 Row::Screen,
             ]
         );
-        // Navigate to Profile row: Brightness(0) Volume(1) Preset(2) Tdp(3)
-        // Spl(4) Sppt(5) Fppt(6) Profile(7)
-        for _ in 0..7 {
+        // Navigate to Profile row: Brightness(0) Volume(1) Wifi(2) Bluetooth(3)
+        // Preset(4) Tdp(5) Spl(6) Sppt(7) Fppt(8) Profile(9)
+        for _ in 0..9 {
             app.handle_nav(NavAction::Down, false, now);
         }
         assert_eq!(app.current_row(), Row::Profile);
@@ -1309,6 +1390,8 @@ mod tests {
                 brightness: Some(50),
                 volume: Some(50),
                 volume_muted: false,
+                wifi: wifi_state(true),
+                bluetooth: bluetooth_state(false),
             },
             Instant::now() - Duration::from_secs(1),
         );
@@ -1319,8 +1402,11 @@ mod tests {
     fn quick_rows_are_first_and_missing_controls_are_ignored() {
         let mut app = App::new();
         let rows = app.row_list();
-        assert_eq!(&rows[..2], &[Row::Brightness, Row::Volume]);
-        assert_eq!(rows[2], Row::Preset);
+        assert_eq!(
+            &rows[..4],
+            &[Row::Brightness, Row::Volume, Row::Wifi, Row::Bluetooth]
+        );
+        assert_eq!(rows[4], Row::Preset);
         let now = Instant::now();
         assert_eq!(app.current_row(), Row::Brightness);
         assert!(app.handle_ui(UiAction::SetBrightness(40), now).is_empty());
@@ -1339,6 +1425,8 @@ mod tests {
                 brightness: None,
                 volume: Some(50),
                 volume_muted: false,
+                wifi: wifi_state(true),
+                bluetooth: bluetooth_state(false),
             },
             now + Duration::from_secs(1),
         );
@@ -1417,6 +1505,8 @@ mod tests {
                 brightness: Some(20),
                 volume: Some(20),
                 volume_muted: true,
+                wifi: wifi_state(true),
+                bluetooth: bluetooth_state(false),
             },
             t0 + Duration::from_millis(100),
         );
@@ -1435,6 +1525,8 @@ mod tests {
                 brightness: Some(25),
                 volume: Some(30),
                 volume_muted: false,
+                wifi: wifi_state(true),
+                bluetooth: bluetooth_state(false),
             },
             t0 + Duration::from_millis(400),
         );
@@ -1448,10 +1540,188 @@ mod tests {
                 brightness: Some(25),
                 volume: Some(30),
                 volume_muted: false,
+                wifi: wifi_state(true),
+                bluetooth: bluetooth_state(false),
             },
             volume_adjust + ADJUST_SUPPRESS,
         );
         assert_eq!(app.volume, Some(30));
         assert!(!app.volume_muted);
+    }
+
+    fn radio_snapshot(wifi: RadioState, bluetooth: RadioState) -> QuickSnapshot {
+        QuickSnapshot {
+            brightness: Some(50),
+            volume: Some(50),
+            volume_muted: false,
+            wifi,
+            bluetooth,
+        }
+    }
+
+    #[test]
+    fn gamepad_navigation_controls_wifi_and_bluetooth() {
+        let mut app = quick_ready();
+        let now = Instant::now();
+        let mut snapshot = radio_snapshot(wifi_state(false), bluetooth_state(false));
+        app.apply_quick_state(snapshot, now);
+
+        // Brightness(0) Volume(1) Wifi(2) Bluetooth(3).
+        app.handle_nav(NavAction::Down, false, now);
+        app.handle_nav(NavAction::Down, false, now);
+        assert_eq!(app.current_row(), Row::Wifi);
+
+        // Right turns on, left turns off.
+        assert_eq!(
+            app.handle_nav(NavAction::Right, false, now),
+            vec![IoCommand::SetWifi(true)]
+        );
+        snapshot.wifi = wifi_state(true);
+        app.apply_quick_state(snapshot, now);
+        assert_eq!(
+            app.handle_nav(NavAction::Left, false, now),
+            vec![IoCommand::SetWifi(false)]
+        );
+        snapshot.wifi = wifi_state(false);
+        app.apply_quick_state(snapshot, now);
+
+        // A (Enter) toggles both ways.
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, now),
+            vec![IoCommand::SetWifi(true)]
+        );
+        snapshot.wifi = wifi_state(true);
+        app.apply_quick_state(snapshot, now);
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, now),
+            vec![IoCommand::SetWifi(false)]
+        );
+        snapshot.wifi = wifi_state(false);
+        app.apply_quick_state(snapshot, now);
+
+        app.handle_nav(NavAction::Down, false, now);
+        assert_eq!(app.current_row(), Row::Bluetooth);
+        assert_eq!(
+            app.handle_nav(NavAction::Right, false, now),
+            vec![IoCommand::SetBluetooth(true)]
+        );
+        snapshot.bluetooth = bluetooth_state(true);
+        app.apply_quick_state(snapshot, now);
+        assert_eq!(
+            app.handle_nav(NavAction::Left, false, now),
+            vec![IoCommand::SetBluetooth(false)]
+        );
+        snapshot.bluetooth = bluetooth_state(false);
+        app.apply_quick_state(snapshot, now);
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, now),
+            vec![IoCommand::SetBluetooth(true)]
+        );
+        snapshot.bluetooth = bluetooth_state(true);
+        app.apply_quick_state(snapshot, now);
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, now),
+            vec![IoCommand::SetBluetooth(false)]
+        );
+    }
+
+    #[test]
+    fn radio_touch_toggle_sends_commands() {
+        let mut app = quick_ready();
+        let now = Instant::now();
+        let snapshot = radio_snapshot(wifi_state(false), bluetooth_state(false));
+        app.apply_quick_state(snapshot, now);
+        assert_eq!(
+            app.handle_ui(UiAction::SetWifi(true), now),
+            vec![IoCommand::SetWifi(true)]
+        );
+        assert_eq!(
+            app.handle_ui(UiAction::SetBluetooth(true), now),
+            vec![IoCommand::SetBluetooth(true)]
+        );
+    }
+
+    #[test]
+    fn radio_commands_are_ignored_when_missing_blocked_or_busy() {
+        let mut app = quick_ready();
+        let now = Instant::now();
+        let wifi_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::Wifi)
+            .unwrap();
+        let bluetooth_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::Bluetooth)
+            .unwrap();
+
+        // No adapter / service off: no commands in any direction.
+        app.apply_quick_state(
+            radio_snapshot(RadioState::default(), RadioState::default()),
+            now,
+        );
+        app.selected_row = wifi_row;
+        for action in [NavAction::Left, NavAction::Right, NavAction::Enter] {
+            assert!(app.handle_nav(action, false, now).is_empty());
+        }
+        assert!(app.handle_ui(UiAction::SetWifi(true), now).is_empty());
+        app.selected_row = bluetooth_row;
+        for action in [NavAction::Left, NavAction::Right, NavAction::Enter] {
+            assert!(app.handle_nav(action, false, now).is_empty());
+        }
+        assert!(app.handle_ui(UiAction::SetBluetooth(true), now).is_empty());
+
+        let blocked_wifi = RadioState {
+            available: true,
+            hardware_blocked: true,
+            ..RadioState::default()
+        };
+        let blocked_bluetooth = RadioState {
+            available: true,
+            hardware_blocked: true,
+            ..RadioState::default()
+        };
+        app.notice = None;
+        app.apply_quick_state(
+            radio_snapshot(blocked_wifi, blocked_bluetooth),
+            now,
+        );
+        app.selected_row = wifi_row;
+        assert!(app.handle_nav(NavAction::Right, false, now).is_empty());
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("Wi-Fi")));
+        app.notice = None;
+        app.selected_row = bluetooth_row;
+        assert!(app.handle_nav(NavAction::Right, false, now).is_empty());
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Bluetooth"))
+        );
+
+        // Busy transition: duplicate commands are dropped.
+        let busy_wifi = RadioState {
+            available: true,
+            enabled: false,
+            busy: true,
+            ..RadioState::default()
+        };
+        let busy_bluetooth = RadioState {
+            available: true,
+            enabled: false,
+            busy: true,
+            ..RadioState::default()
+        };
+        app.notice = None;
+        app.apply_quick_state(radio_snapshot(busy_wifi, busy_bluetooth), now);
+        app.selected_row = wifi_row;
+        for action in [NavAction::Left, NavAction::Right, NavAction::Enter] {
+            assert!(app.handle_nav(action, false, now).is_empty());
+        }
+        app.selected_row = bluetooth_row;
+        for action in [NavAction::Left, NavAction::Right, NavAction::Enter] {
+            assert!(app.handle_nav(action, false, now).is_empty());
+        }
+        assert!(app.notice.is_none());
     }
 }

@@ -90,6 +90,9 @@ fn stream() -> impl Stream<Item = Message> {
                 QuickEvent::State(state) => {
                     let _ = out.unbounded_send(Message::QuickState(state));
                 }
+                QuickEvent::Notice(notice) => {
+                    let _ = out.unbounded_send(Message::QuickNotice(notice));
+                }
                 QuickEvent::ShutdownComplete => {
                     let _ = out.unbounded_send(Message::QuickShutdownComplete);
                 }
@@ -355,7 +358,11 @@ impl WorkerState {
                     eprintln!("deckpanel-ui: không lưu được lựa chọn màn hình: {error}");
                 }
             }
-            IoCommand::SetBrightness(_) | IoCommand::SetVolume(_) | IoCommand::SetMute(_) => {}
+            IoCommand::SetBrightness(_)
+            | IoCommand::SetVolume(_)
+            | IoCommand::SetMute(_)
+            | IoCommand::SetWifi(_)
+            | IoCommand::SetBluetooth(_) => {}
             IoCommand::Shutdown => {}
         }
     }

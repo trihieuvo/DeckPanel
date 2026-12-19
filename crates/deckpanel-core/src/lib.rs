@@ -99,6 +99,13 @@ pub struct Backlight {
     pub max_brightness: u32,
 }
 
+/// rfkill block flags for one radio kind (`bluetooth`, `wlan`, ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RfkillState {
+    pub soft_blocked: bool,
+    pub hard_blocked: bool,
+}
+
 /// Converts 0..=100 % to raw sysfs brightness.
 ///
 /// The result never goes below `max(max_brightness / 100, 1)` (so the panel
@@ -451,6 +458,28 @@ impl Sysfs {
         }
         candidates.sort_by(|a, b| a.0.cmp(&b.0));
         candidates.into_iter().next().map(|(_, backlight)| backlight)
+    }
+
+    /// Aggregates `class/rfkill/rfkill*/{type,soft,hard}` for `kind`.
+    /// Returns `None` when no matching rfkill switch exists.
+    pub fn rfkill(&self, kind: &str) -> Option<RfkillState> {
+        let entries = fs::read_dir(self.root.join("class/rfkill")).ok()?;
+        let mut found = false;
+        let mut soft_blocked = false;
+        let mut hard_blocked = false;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() || read_trimmed(&path.join("type")).as_deref() != Some(kind) {
+                continue;
+            }
+            found = true;
+            soft_blocked |= read_trimmed(&path.join("soft")).as_deref() == Some("1");
+            hard_blocked |= read_trimmed(&path.join("hard")).as_deref() == Some("1");
+        }
+        found.then_some(RfkillState {
+            soft_blocked,
+            hard_blocked,
+        })
     }
 
     /// `class/power_supply/BAT*/charge_control_end_threshold`
@@ -1211,5 +1240,45 @@ mod tests {
         assert!(Sysfs::new(&tmp.path).backlight().is_none());
         write_file(&dir.join("actual_brightness"), "42\n");
         assert_eq!(Sysfs::new(&tmp.path).backlight().unwrap().brightness, 42);
+    }
+
+    #[test]
+    fn rfkill_reads_matching_kind_only() {
+        let tmp = TempDir::new("rfkill");
+        let root = &tmp.path;
+        assert_eq!(Sysfs::new(root).rfkill("bluetooth"), None);
+
+        let bt = root.join("class/rfkill/rfkill0");
+        write_file(&bt.join("type"), "bluetooth\n");
+        write_file(&bt.join("soft"), "1\n");
+        write_file(&bt.join("hard"), "0\n");
+        let wifi = root.join("class/rfkill/rfkill1");
+        write_file(&wifi.join("type"), "wlan\n");
+        write_file(&wifi.join("soft"), "0\n");
+        write_file(&wifi.join("hard"), "1\n");
+
+        assert_eq!(
+            Sysfs::new(root).rfkill("bluetooth"),
+            Some(RfkillState {
+                soft_blocked: true,
+                hard_blocked: false
+            })
+        );
+        write_file(&bt.join("soft"), "0\n");
+        write_file(&bt.join("hard"), "1\n");
+        assert_eq!(
+            Sysfs::new(root).rfkill("bluetooth"),
+            Some(RfkillState {
+                soft_blocked: false,
+                hard_blocked: true
+            })
+        );
+        assert_eq!(
+            Sysfs::new(root).rfkill("wlan"),
+            Some(RfkillState {
+                soft_blocked: false,
+                hard_blocked: true
+            })
+        );
     }
 }
