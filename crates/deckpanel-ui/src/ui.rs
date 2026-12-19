@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use deckpanel_core::{BatteryStatus, FAN_MIN_PCT, FanMode, Profile, RGB_PRESET_COLORS};
-use deckpanel_ipc::PowerAction;
+use deckpanel_ipc::{InputMode, PowerAction};
 use iced::{
     Alignment, Color, Element, Font, Length, Padding, Task, Theme, font,
     widget::{
@@ -47,19 +47,18 @@ const FONT_EXTRABOLD: Font = Font {
     ..Font::DEFAULT
 };
 
-const SWITCH_COUNT: usize = 9;
+const SWITCH_COUNT: usize = 8;
 
 fn switch_index(icon: Icon) -> Option<usize> {
     match icon {
         Icon::Mic => Some(0),
         Icon::Wifi => Some(1),
         Icon::Bluetooth => Some(2),
-        Icon::Hud => Some(3),
-        Icon::Cpu => Some(4),
-        Icon::Bolt => Some(5),
-        Icon::Rgb => Some(6),
-        Icon::Volume => Some(7),
-        Icon::Battery => Some(8),
+        Icon::Cpu => Some(3),
+        Icon::Bolt => Some(4),
+        Icon::Rgb => Some(5),
+        Icon::Volume => Some(6),
+        Icon::Battery => Some(7),
         _ => None,
     }
 }
@@ -144,7 +143,6 @@ impl UiAnim {
             app.mic_muted == Some(false),
             app.wifi.enabled,
             app.bluetooth.enabled,
-            app.mangohud_visible,
             app.cpu_boost,
             app.ac_enabled,
             app.rgb_enabled,
@@ -1945,17 +1943,41 @@ fn rotation_confirm_section(app: &App) -> El<'_> {
     card(banner, focused)
 }
 
+fn input_mode_label(lang: Lang, mode: InputMode) -> &'static str {
+    let s = lang.strings();
+    match mode {
+        InputMode::Gamepad => s.input_gamepad,
+        InputMode::Mouse => s.input_mouse,
+        InputMode::Deck => s.input_deck,
+    }
+}
+
 fn input_mode_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
     let focused = app.current_row() == StateRow::InputMode;
     let enabled = app.daemon_online && app.input_mode_available;
     let trailing = if !app.input_mode_available {
         s.unsupported
-    } else if app.input_mouse_mode {
-        s.input_mouse
     } else {
-        s.input_gamepad
+        input_mode_label(app.lang, app.input_mode)
     };
+    let buttons: Vec<El<'_>> = InputMode::ALL
+        .into_iter()
+        .map(|mode| {
+            pill_button(
+                input_mode_label(app.lang, mode),
+                Message::Ui(UiAction::SetInputMode(mode)),
+                if app.input_mode == mode {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Secondary
+                },
+                enabled,
+                Length::Fill,
+            )
+            .into()
+        })
+        .collect();
     let content = column![
         card_head(
             Icon::Gamepad,
@@ -1963,32 +1985,9 @@ fn input_mode_section(app: &App) -> El<'_> {
             s.input_mode,
             Some(muted_value(trailing)),
         ),
-        row![
-            pill_button(
-                s.input_gamepad,
-                Message::Ui(UiAction::SetInputMode(false)),
-                if app.input_mouse_mode {
-                    ButtonKind::Secondary
-                } else {
-                    ButtonKind::Selected
-                },
-                enabled,
-                Length::Fill,
-            ),
-            pill_button(
-                s.input_mouse,
-                Message::Ui(UiAction::SetInputMode(true)),
-                if app.input_mouse_mode {
-                    ButtonKind::Selected
-                } else {
-                    ButtonKind::Secondary
-                },
-                enabled,
-                Length::Fill,
-            ),
-        ]
-        .spacing(theme::CONTROL_GAP)
-        .width(Length::Fill),
+        row(buttons)
+            .spacing(theme::CONTROL_GAP)
+            .width(Length::Fill),
         text(s.input_armoury_hint)
             .size(12)
             .color(theme::TEXT_SECONDARY)
@@ -1998,34 +1997,39 @@ fn input_mode_section(app: &App) -> El<'_> {
     card(content, focused)
 }
 
-fn mangohud_section(app: &App) -> El<'_> {
+fn steam_fps_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let focused = app.current_row() == StateRow::MangoHud;
-    let (status, color) = if !app.mangohud_available {
-        (s.mangohud_missing, theme::TEXT_MUTED)
-    } else if app.mangohud_visible {
-        (s.mangohud_shown, theme::OK)
-    } else {
-        (s.mangohud_hidden, theme::TEXT_SECONDARY)
-    };
-    toggle_card(ToggleCard {
-        icon: Icon::Hud,
-        icon_color: if app.mangohud_available {
-            theme::ACCENT_BRIGHT
-        } else {
-            theme::TEXT_MUTED
-        },
-        title: "MangoHud",
-        status: status.to_owned(),
-        status_color: color,
-        toggled: app.mangohud_visible,
-        enabled: app.mangohud_available,
-        focused,
-        on_press: app
-            .mangohud_available
-            .then_some(Message::Ui(UiAction::SetMangoHudVisible(!app.mangohud_visible))),
-        note: Some(s.mangohud_hint),
-    })
+    let focused = app.current_row() == StateRow::SteamFps;
+    let enabled = app.daemon_online;
+    let content = column![
+        card_head(
+            Icon::Hud,
+            if enabled {
+                theme::ACCENT_BRIGHT
+            } else {
+                theme::TEXT_MUTED
+            },
+            s.steam_fps,
+            Some(muted_value(if enabled { "F10" } else { s.unavailable })),
+        ),
+        pill_button(
+            s.steam_fps_action,
+            Message::Ui(UiAction::ToggleSteamFps),
+            if focused {
+                ButtonKind::Selected
+            } else {
+                ButtonKind::Secondary
+            },
+            enabled,
+            Length::Fill,
+        ),
+        text(s.steam_fps_hint)
+            .size(12)
+            .color(theme::TEXT_SECONDARY)
+            .wrapping(iced::widget::text::Wrapping::Word),
+    ]
+    .spacing(10);
+    card(content, focused)
 }
 
 fn tools_section(app: &App) -> El<'_> {
@@ -3524,7 +3528,7 @@ pub fn view(ui: &Ui) -> El<'_> {
             items.push(wifi_section(app));
             items.push(bluetooth_section(app));
             items.push(input_mode_section(app));
-            items.push(mangohud_section(app));
+            items.push(steam_fps_section(app));
             items.push(tools_section(app));
         }
         Tab::Performance => {

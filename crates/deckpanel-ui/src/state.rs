@@ -10,8 +10,8 @@ use deckpanel_core::{
     fan_safety_floor, valid_battery_time_secs,
 };
 use deckpanel_ipc::{
-    AcPolicyDto, FanStateDto, FirmwareStateDto, InhibitorDto, InputModeDto, PowerAction,
-    PresetDto, RgbStateDto, State as DaemonState, TuningStateDto, is_update_inhibitor,
+    AcPolicyDto, FanStateDto, FirmwareStateDto, InhibitorDto, InputMode, InputModeDto,
+    PowerAction, PresetDto, RgbStateDto, State as DaemonState, TuningStateDto, is_update_inhibitor,
 };
 
 use crate::{
@@ -58,7 +58,7 @@ pub enum IoCommand {
         effect: u8,
     },
     SetFirmware(FirmwareOption, bool),
-    SetInputMode(bool),
+    SetInputMode(InputMode),
     SetAcPolicy {
         enabled: bool,
         ac_preset: String,
@@ -162,8 +162,8 @@ pub enum UiAction {
     SetRgbBrightness(u8),
     SetBootSound(bool),
     SetMcuPowersave(bool),
-    SetInputMode(bool),
-    SetMangoHudVisible(bool),
+    SetInputMode(InputMode),
+    ToggleSteamFps,
     SetAcEnabled(bool),
     CycleAcPreset(bool, i32),
     OpenVirtualKeyboard,
@@ -185,7 +185,7 @@ pub enum Row {
     Wifi,
     Bluetooth,
     InputMode,
-    MangoHud,
+    SteamFps,
     Preset,
     Tdp,
     Spl,
@@ -357,9 +357,7 @@ pub struct App {
     pub mcu_powersave_supported: bool,
     pub mcu_powersave: bool,
     pub input_mode_available: bool,
-    pub input_mouse_mode: bool,
-    pub mangohud_available: bool,
-    pub mangohud_visible: bool,
+    pub input_mode: InputMode,
     pub ac_enabled: bool,
     pub ac_preset: String,
     pub battery_preset: String,
@@ -456,9 +454,7 @@ impl App {
             mcu_powersave_supported: false,
             mcu_powersave: false,
             input_mode_available: false,
-            input_mouse_mode: false,
-            mangohud_available: false,
-            mangohud_visible: true,
+            input_mode: InputMode::Gamepad,
             ac_enabled: false,
             ac_preset: String::new(),
             battery_preset: String::new(),
@@ -497,7 +493,7 @@ impl App {
                     Row::Wifi,
                     Row::Bluetooth,
                     Row::InputMode,
-                    Row::MangoHud,
+                    Row::SteamFps,
                     Row::Tools,
                 ]);
                 rows
@@ -559,7 +555,7 @@ impl App {
                 Row::Rotation => 160.0, // 2x2 grid
                 Row::RotationConfirm => 126.0,
                 Row::InputMode => 132.0,
-                Row::MangoHud => 94.0,
+                Row::SteamFps => 94.0,
                 Row::Tools => 108.0,
                 Row::Preset => 60.0 + 52.0 * preset_lines,
                 Row::Tdp => 164.0,
@@ -785,9 +781,6 @@ impl App {
         self.audio_outputs = state.audio_outputs;
         self.mic_muted = state.mic_muted;
         self.display = state.display;
-        let mangohud = state.mangohud;
-        self.mangohud_available = mangohud.available;
-        self.mangohud_visible = mangohud.visible;
         self.wifi = state.wifi;
         self.bluetooth = state.bluetooth;
     }
@@ -871,7 +864,11 @@ impl App {
 
     pub fn apply_input_mode(&mut self, mode: InputModeDto) {
         self.input_mode_available = mode.available;
-        self.input_mouse_mode = mode.available && mode.mode == "mouse";
+        self.input_mode = if mode.available {
+            InputMode::parse(&mode.mode).unwrap_or(InputMode::Gamepad)
+        } else {
+            InputMode::Gamepad
+        };
     }
 
     pub fn apply_ac_policy(&mut self, policy: AcPolicyDto) {
@@ -1375,7 +1372,7 @@ impl App {
         vec![IoCommand::SetFirmware(FirmwareOption::McuPowersave, enabled)]
     }
 
-    fn set_input_mode(&mut self, mouse: bool) -> Vec<IoCommand> {
+    fn set_input_mode(&mut self, mode: InputMode) -> Vec<IoCommand> {
         if !self.daemon_online {
             self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
@@ -1384,23 +1381,23 @@ impl App {
             self.warn(self.lang.strings().warn_input_mode_unsupported);
             return Vec::new();
         }
-        if self.input_mouse_mode == mouse {
+        if self.input_mode == mode {
             return Vec::new();
         }
-        self.input_mouse_mode = mouse;
-        vec![IoCommand::SetInputMode(mouse)]
+        self.input_mode = mode;
+        vec![IoCommand::SetInputMode(mode)]
     }
 
-    fn set_mangohud_visible(&mut self, visible: bool) -> Vec<IoCommand> {
-        if !self.mangohud_available {
-            self.warn(self.lang.strings().warn_mangohud_missing);
+    fn cycle_input_mode(&mut self, delta: i32) -> Vec<IoCommand> {
+        self.set_input_mode(self.input_mode.cycle(delta))
+    }
+
+    fn toggle_steam_fps(&mut self) -> Vec<IoCommand> {
+        if !self.daemon_online {
+            self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
         }
-        if self.mangohud_visible == visible {
-            return Vec::new();
-        }
-        self.mangohud_visible = visible;
-        vec![IoCommand::Quick(QuickCommand::SetMangoHudVisible(visible))]
+        self.request_close_with(PostCloseAction::ToggleSteamFps)
     }
 
     fn set_ac_enabled(&mut self, enabled: bool) -> Vec<IoCommand> {
@@ -1822,8 +1819,8 @@ impl App {
             UiAction::SetRgbBrightness(brightness) => self.set_rgb_brightness(brightness, now),
             UiAction::SetBootSound(enabled) => self.set_boot_sound(enabled),
             UiAction::SetMcuPowersave(enabled) => self.set_mcu_powersave(enabled),
-            UiAction::SetInputMode(mouse) => self.set_input_mode(mouse),
-            UiAction::SetMangoHudVisible(visible) => self.set_mangohud_visible(visible),
+            UiAction::SetInputMode(mode) => self.set_input_mode(mode),
+            UiAction::ToggleSteamFps => self.toggle_steam_fps(),
             UiAction::SetAcEnabled(enabled) => self.set_ac_enabled(enabled),
             UiAction::CycleAcPreset(for_ac, delta) => self.cycle_ac_preset(for_ac, delta),
             UiAction::PowerPress(action) => self.press_power(action, now),
@@ -2203,8 +2200,8 @@ impl App {
             Row::RotationConfirm => Vec::new(),
             Row::Wifi => self.set_wifi(delta > 0),
             Row::Bluetooth => self.set_bluetooth(delta > 0),
-            Row::InputMode => self.set_input_mode(delta > 0),
-            Row::MangoHud => self.set_mangohud_visible(delta > 0),
+            Row::InputMode => self.cycle_input_mode(delta),
+            Row::SteamFps => Vec::new(),
             Row::Preset => {
                 self.cycle_preset(delta);
                 Vec::new()
@@ -2290,8 +2287,8 @@ impl App {
             Row::RotationConfirm => self.confirm_rotation(),
             Row::Wifi => self.set_wifi(!self.wifi.enabled),
             Row::Bluetooth => self.set_bluetooth(!self.bluetooth.enabled),
-            Row::InputMode => self.set_input_mode(!self.input_mouse_mode),
-            Row::MangoHud => self.set_mangohud_visible(!self.mangohud_visible),
+            Row::InputMode => self.cycle_input_mode(1),
+            Row::SteamFps => self.toggle_steam_fps(),
             Row::Preset => self.handle_ui(UiAction::ApplyPreset(self.selected_preset), now),
             Row::Tdp => {
                 self.tdp_expanded = !self.tdp_expanded;
@@ -2388,7 +2385,6 @@ fn clamp_delta(current: u32, delta: i32, lo: u32, hi: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quick::MangoHudState;
     use deckpanel_ipc::LimitDto;
 
     fn wifi_state(enabled: bool) -> RadioState {
@@ -3211,7 +3207,6 @@ mod tests {
                 audio_outputs: test_audio_outputs(),
                 mic_muted: Some(false),
                 display: DisplayState::default(),
-                mangohud: MangoHudState::default(),
                 wifi: wifi_state(true),
                 bluetooth: bluetooth_state(false),
             },
@@ -3238,7 +3233,7 @@ mod tests {
                 Row::Wifi,
                 Row::Bluetooth,
                 Row::InputMode,
-                Row::MangoHud,
+                Row::SteamFps,
                 Row::Tools,
             ]
         );
@@ -3369,7 +3364,7 @@ mod tests {
                 Row::Wifi,
                 Row::Bluetooth,
                 Row::InputMode,
-                Row::MangoHud,
+                Row::SteamFps,
                 Row::Tools,
             ]
         );
@@ -3397,7 +3392,6 @@ mod tests {
                 audio_outputs: test_audio_outputs(),
                 mic_muted: Some(false),
                 display: DisplayState::default(),
-                mangohud: MangoHudState::default(),
                 wifi: wifi_state(true),
                 bluetooth: bluetooth_state(false),
             },
@@ -3481,7 +3475,6 @@ mod tests {
                 audio_outputs: test_audio_outputs(),
                 mic_muted: Some(false),
                 display: DisplayState::default(),
-                mangohud: MangoHudState::default(),
                 wifi: wifi_state(true),
                 bluetooth: bluetooth_state(false),
             },
@@ -3505,7 +3498,6 @@ mod tests {
                 audio_outputs: test_audio_outputs(),
                 mic_muted: Some(false),
                 display: DisplayState::default(),
-                mangohud: MangoHudState::default(),
                 wifi: wifi_state(true),
                 bluetooth: bluetooth_state(false),
             },
@@ -3524,7 +3516,6 @@ mod tests {
                 audio_outputs: test_audio_outputs(),
                 mic_muted: Some(false),
                 display: DisplayState::default(),
-                mangohud: MangoHudState::default(),
                 wifi: wifi_state(true),
                 bluetooth: bluetooth_state(false),
             },
@@ -3549,7 +3540,6 @@ mod tests {
                 audio_outputs: test_audio_outputs(),
                 mic_muted: Some(false),
                 display: DisplayState::default(),
-                mangohud: MangoHudState::default(),
                 wifi: wifi_state(true),
                 bluetooth: bluetooth_state(false),
             },
@@ -3582,7 +3572,6 @@ mod tests {
             audio_outputs: test_audio_outputs(),
             mic_muted: Some(false),
             display,
-            mangohud: MangoHudState::default(),
             wifi: wifi_state(true),
             bluetooth: bluetooth_state(false),
         }
@@ -3721,83 +3710,78 @@ mod tests {
     }
 
     #[test]
-    fn mangohud_toggle_is_sent_through_quick_worker_and_missing_file_is_ignored() {
-        let mut app = quick_ready();
+    fn steam_fps_closes_panel_with_post_close_action_when_online() {
+        let mut app = App::new();
         let now = Instant::now();
-        // quick_ready's snapshot currently uses MangoHudState::default (unavailable).
-        assert!(!app.mangohud_available);
-        assert!(app.handle_ui(UiAction::SetMangoHudVisible(false), now).is_empty());
+        // Offline daemon cannot send the uinput F10 key.
+        assert!(app.handle_ui(UiAction::ToggleSteamFps, now).is_empty());
         assert!(app.notice.is_some());
+        assert_eq!(app.post_close_action, None);
 
-        let mut snapshot = snapshot_with_display(display_state(119.95));
-        snapshot.mangohud = MangoHudState {
-            available: true,
-            visible: true,
-        };
-        app.apply_quick_state(snapshot.clone(), now);
-        assert_eq!(
-            app.handle_ui(UiAction::SetMangoHudVisible(false), now),
-            vec![IoCommand::Quick(QuickCommand::SetMangoHudVisible(false))]
-        );
-        assert!(!app.mangohud_visible);
-        // Left/right on the row: left hides, right shows; Enter toggles.
+        let mut app = online();
         app.selected_row = app
             .row_list()
             .iter()
-            .position(|row| *row == Row::MangoHud)
+            .position(|row| *row == Row::SteamFps)
             .unwrap();
-        snapshot.mangohud.visible = false;
-        app.apply_quick_state(snapshot.clone(), now);
-        assert_eq!(
-            app.handle_nav(NavAction::Right, false, now),
-            vec![IoCommand::Quick(QuickCommand::SetMangoHudVisible(true))]
-        );
-        snapshot.mangohud.visible = true;
-        app.apply_quick_state(snapshot, now);
-        assert_eq!(
-            app.handle_nav(NavAction::Enter, false, now),
-            vec![IoCommand::Quick(QuickCommand::SetMangoHudVisible(false))]
-        );
+        let commands = app.handle_nav(NavAction::Enter, false, now);
+        assert!(commands.contains(&IoCommand::Shutdown));
+        assert_eq!(app.post_close_action, Some(PostCloseAction::ToggleSteamFps));
     }
 
     #[test]
-    fn input_mode_toggle_sends_commands_only_when_available() {
+    fn input_mode_cycles_xbox_mouse_and_deck_only_when_available() {
         let mut app = online();
         let now = Instant::now();
-        assert!(app.handle_ui(UiAction::SetInputMode(true), now).is_empty());
+        assert!(
+            app.handle_ui(UiAction::SetInputMode(InputMode::Mouse), now)
+                .is_empty()
+        );
         assert!(app.notice.is_some());
 
         app.apply_input_mode(InputModeDto {
             available: true,
-            mode: "gamepad".into(),
+            mode: "deck".into(),
         });
-        assert!(!app.input_mouse_mode);
+        assert_eq!(app.input_mode, InputMode::Deck);
         assert_eq!(
-            app.handle_ui(UiAction::SetInputMode(true), now),
-            vec![IoCommand::SetInputMode(true)]
+            app.handle_ui(UiAction::SetInputMode(InputMode::Gamepad), now),
+            vec![IoCommand::SetInputMode(InputMode::Gamepad)]
         );
-        assert!(app.input_mouse_mode);
-        assert!(app.handle_ui(UiAction::SetInputMode(true), now).is_empty());
+        assert_eq!(app.input_mode, InputMode::Gamepad);
+        assert!(
+            app.handle_ui(UiAction::SetInputMode(InputMode::Gamepad), now)
+                .is_empty()
+        );
 
-        // Enter toggles back to gamepad; the daemon replaces the state with
-        // the real mode on refresh.
+        // Enter/Right cycles Gamepad -> Mouse -> Deck -> Gamepad.
         app.selected_row = app
             .row_list()
             .iter()
             .position(|row| *row == Row::InputMode)
             .unwrap();
         assert_eq!(
-            app.handle_nav(NavAction::Enter, false, now),
-            vec![IoCommand::SetInputMode(false)]
+            app.handle_nav(NavAction::Right, false, now),
+            vec![IoCommand::SetInputMode(InputMode::Mouse)]
         );
-        assert!(!app.input_mouse_mode);
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, now),
+            vec![IoCommand::SetInputMode(InputMode::Deck)]
+        );
+        assert_eq!(
+            app.handle_nav(NavAction::Left, false, now),
+            vec![IoCommand::SetInputMode(InputMode::Mouse)]
+        );
 
         app.apply_input_mode(InputModeDto {
             available: false,
             mode: "mouse".into(),
         });
-        assert!(!app.input_mouse_mode);
-        assert!(app.handle_ui(UiAction::SetInputMode(true), now).is_empty());
+        assert_eq!(app.input_mode, InputMode::Gamepad);
+        assert!(
+            app.handle_ui(UiAction::SetInputMode(InputMode::Mouse), now)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3836,7 +3820,6 @@ mod tests {
             audio_outputs: test_audio_outputs(),
             mic_muted: Some(false),
             display: DisplayState::default(),
-            mangohud: MangoHudState::default(),
             wifi,
             bluetooth,
         }
@@ -3903,7 +3886,6 @@ mod tests {
                 }],
                 mic_muted: None,
                 display: DisplayState::default(),
-                mangohud: MangoHudState::default(),
                 wifi: wifi_state(true),
                 bluetooth: bluetooth_state(false),
             },

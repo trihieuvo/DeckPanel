@@ -235,4 +235,13 @@ impl DaemonInterface {
         let sender = sender_of(&header)?;
         Ok(self.service.set_input_mode(&sender, mode).await?)
     }
+
+    async fn send_key(
+        &self,
+        key: &str,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let sender = sender_of(&header)?;
+        Ok(self.service.send_key(&sender, key).await?)
+    }
 }

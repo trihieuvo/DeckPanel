@@ -92,7 +92,6 @@ impl Worker {
         let audio_outputs = backend.audio_outputs();
         let mic_muted = backend.mic_muted();
         let display = backend.display();
-        let mangohud = backend.mangohud();
         let wifi = backend.wifi();
         let bluetooth = backend.bluetooth();
         let snapshot = QuickSnapshot {
@@ -102,7 +101,6 @@ impl Worker {
             audio_outputs,
             mic_muted,
             display,
-            mangohud,
             wifi,
             bluetooth,
         };
@@ -285,32 +283,6 @@ impl Worker {
         let _ = now;
     }
 
-    fn refresh_mangohud(&mut self, force: bool) {
-        let mangohud = self.backend.mangohud();
-        let mut next = self.snapshot.clone().unwrap_or_default();
-        next.mangohud = mangohud;
-        self.set_snapshot(next, force);
-    }
-
-    fn set_mangohud_visible(&mut self, visible: bool) {
-        if !self
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.mangohud.available)
-        {
-            return;
-        }
-        match self.backend.set_mangohud_visible(visible) {
-            Ok(()) => {
-                self.update_snapshot(|snapshot| snapshot.mangohud.visible = visible);
-            }
-            Err(error) => {
-                self.emit(QuickEvent::Notice(format!("MangoHud: {error}")));
-                self.refresh_mangohud(true);
-            }
-        }
-    }
-
     fn refresh_audio(&mut self, force: bool) {
         let volume = self.backend.volume();
         let audio_outputs = self.backend.audio_outputs();
@@ -362,7 +334,6 @@ impl Worker {
             QuickCommand::SetVrr(policy) => self.set_vrr(policy),
             QuickCommand::SetRotation(rotation) => self.set_rotation(rotation, now),
             QuickCommand::ConfirmRotation => self.confirm_rotation(),
-            QuickCommand::SetMangoHudVisible(visible) => self.set_mangohud_visible(visible),
             QuickCommand::SetWifi(enabled) => self.request_radio(RadioKind::Wifi, enabled, now),
             QuickCommand::SetBluetooth(enabled) => {
                 self.request_radio(RadioKind::Bluetooth, enabled, now)

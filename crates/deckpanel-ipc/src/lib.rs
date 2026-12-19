@@ -121,12 +121,48 @@ pub struct RgbStateDto {
     pub effect: u8,
 }
 
-/// InputPlumber input mode (gamepad vs mouse + keyboard).
+/// InputPlumber input mode (Xbox 360 gamepad, mouse + keyboard, or Steam Deck).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct InputModeDto {
     pub available: bool,
-    /// `gamepad` or `mouse`.
+    /// `gamepad`, `mouse`, or `deck`.
     pub mode: String,
+}
+
+/// The three controller modes supported via InputPlumber.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputMode {
+    /// Standard Xbox 360 controller (`xb360`) — real gamepad not hijacked by Steam Desktop Layout.
+    #[default]
+    Gamepad,
+    /// Mouse + keyboard profile with DeckPanel `ui_*` navigation events.
+    Mouse,
+    /// Valve Steam Deck controller (`deck-uhid`) for Steam Input gyro, paddles, and layouts.
+    Deck,
+}
+
+impl InputMode {
+    pub const ALL: [Self; 3] = [Self::Gamepad, Self::Mouse, Self::Deck];
+
+    /// Wire name used by `GetInputMode` / `SetInputMode`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gamepad => "gamepad",
+            Self::Mouse => "mouse",
+            Self::Deck => "deck",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.as_str() == value)
+    }
+
+    pub fn cycle(self, delta: i32) -> Self {
+        let count = Self::ALL.len() as i32;
+        let current = Self::ALL.iter().position(|mode| *mode == self).unwrap_or(0) as i32;
+        let next = (current + delta).rem_euclid(count) as usize;
+        Self::ALL[next]
+    }
 }
 
 /// Firmware switches (`asus-armoury` firmware-attributes).
@@ -246,6 +282,9 @@ pub trait Daemon {
     fn set_firmware_option(&self, option: &str, enabled: bool) -> zbus::Result<()>;
 
     fn get_input_mode(&self) -> zbus::Result<InputModeDto>;
-    /// `mode` is `gamepad` or `mouse`.
+    /// `mode` is `gamepad`, `mouse`, or `deck`.
     fn set_input_mode(&self, mode: &str) -> zbus::Result<()>;
+
+    /// Taps an allowed key (currently `f10`) through a virtual keyboard.
+    fn send_key(&self, key: &str) -> zbus::Result<()>;
 }

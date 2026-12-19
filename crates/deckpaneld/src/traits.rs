@@ -59,3 +59,8 @@ pub trait InterceptBackend: Send + Sync {
         Box::pin(std::future::ready(true))
     }
 }
+
+/// Taps a key on a virtual keyboard (e.g. `KEY_F10` via `/dev/uinput`).
+pub trait KeySender: Send + Sync {
+    fn tap_key(&self, key_code: u16) -> io::Result<()>;
+}

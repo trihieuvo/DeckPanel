@@ -23,7 +23,7 @@ use super::worker::{LatestWrite, Worker};
 use crate::i18n::Lang;
 
 use super::{
-    AudioOutput, DisplayState, FakeBackend, MangoHudState, QuickBackend, QuickCommand, QuickEvent,
+    AudioOutput, DisplayState, FakeBackend, QuickBackend, QuickCommand, QuickEvent,
     QuickSnapshot, ROTATION_CONFIRM_TIMEOUT, RadioState, Rotation, TRANSITION_TIMEOUT,
     VOLUME_DEBOUNCE, VolumeSnapshot, VrrPolicy, WRITE_INTERVAL, WorkerInput, WpctlVolume,
     pactl_sink_event, parse_wpctl_status, parse_wpctl_volume, spawn_with_backend, use_fake_backend,
@@ -311,10 +311,6 @@ fn worker_writes_latest_value_on_shutdown_and_acks() {
             audio_outputs: fake_audio_outputs(),
             mic_muted: Some(false),
             display: fake_display(),
-            mangohud: MangoHudState {
-                available: true,
-                visible: true,
-            },
             wifi: fake_wifi(true),
             bluetooth: fake_bluetooth(false),
         })
@@ -355,10 +351,6 @@ fn worker_polls_brightness_and_only_emits_changes() {
             audio_outputs: fake_audio_outputs(),
             mic_muted: Some(false),
             display: fake_display(),
-            mangohud: MangoHudState {
-                available: true,
-                visible: true,
-            },
             wifi: fake_wifi(true),
             bluetooth: fake_bluetooth(false),
         })
@@ -380,10 +372,6 @@ fn worker_polls_brightness_and_only_emits_changes() {
             audio_outputs: fake_audio_outputs(),
             mic_muted: Some(false),
             display: fake_display(),
-            mangohud: MangoHudState {
-                available: true,
-                visible: true,
-            },
             wifi: fake_wifi(true),
             bluetooth: fake_bluetooth(false),
         })
@@ -415,10 +403,6 @@ fn worker_ignores_commands_when_control_missing() {
             audio_outputs: Vec::new(),
             mic_muted: None,
             display: fake_display(),
-            mangohud: MangoHudState {
-                available: true,
-                visible: true,
-            },
             wifi: fake_wifi(true),
             bluetooth: fake_bluetooth(false),
         })
@@ -1289,12 +1273,6 @@ impl QuickBackend for SlowShutdown {
     fn set_rotation(&mut self, _rotation: Rotation) -> Result<(), String> {
         Ok(())
     }
-    fn mangohud(&mut self) -> super::MangoHudState {
-        Default::default()
-    }
-    fn set_mangohud_visible(&mut self, _visible: bool) -> Result<(), String> {
-        Ok(())
-    }
     fn wifi(&mut self) -> RadioState {
         RadioState::default()
     }
@@ -1464,61 +1442,4 @@ fn worker_rotation_errors_restore_state_and_external_output_is_ignored() {
     worker.handle_command(QuickCommand::SetRotation(Rotation::Left), t0 + Duration::from_secs(1));
     assert_eq!(display.writes().len(), before);
     assert!(worker.rotation_pending.is_none());
-}
-
-#[test]
-fn worker_toggles_mangohud_and_reports_write_errors_with_real_state() {
-    let fake = FakeBackend::new();
-    let probe = fake.clone();
-    let (mut worker, _input_rx, events_rx) = started_worker(fake);
-    let QuickEvent::State(initial) = events_rx.recv_timeout(Duration::from_secs(1)).unwrap() else {
-        panic!("expected initial state");
-    };
-    assert_eq!(
-        initial.mangohud,
-        MangoHudState {
-            available: true,
-            visible: true
-        }
-    );
-
-    worker.handle_command(QuickCommand::SetMangoHudVisible(false), Instant::now());
-    let mut last = None;
-    while let Ok(event) = events_rx.try_recv() {
-        if let QuickEvent::State(snapshot) = event {
-            last = Some(snapshot);
-        }
-    }
-    assert!(!last.expect("state after hide").mangohud.visible);
-    assert_eq!(probe.writes(), vec!["mangohud:false"]);
-
-    probe.fail_mangohud("write failed");
-    worker.handle_command(QuickCommand::SetMangoHudVisible(true), Instant::now());
-    let mut notice = None;
-    let mut last = None;
-    while let Ok(event) = events_rx.try_recv() {
-        match event {
-            QuickEvent::Notice(message) => notice = Some(message),
-            QuickEvent::State(snapshot) => last = Some(snapshot),
-            QuickEvent::ShutdownComplete => {}
-        }
-    }
-    assert!(notice.as_deref().is_some_and(|m| m.contains("MangoHud")));
-    assert!(!last.expect("real state after error").mangohud.visible);
-
-    // Missing MangoHud.conf: no command is sent.
-    let fake = FakeBackend::new();
-    fake.set_mangohud(MangoHudState {
-        available: false,
-        visible: true,
-    });
-    let probe = fake.clone();
-    let (mut worker, _input_rx, events_rx) = started_worker(fake);
-    let QuickEvent::State(initial) = events_rx.recv_timeout(Duration::from_secs(1)).unwrap() else {
-        panic!("expected initial state");
-    };
-    assert!(!initial.mangohud.available);
-    worker.handle_command(QuickCommand::SetMangoHudVisible(false), Instant::now());
-    assert!(probe.writes().is_empty());
-    worker.shutdown();
 }

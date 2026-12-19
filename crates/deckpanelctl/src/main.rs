@@ -41,8 +41,9 @@ Commands:
   rgb brightness <1-100>                          Set RGB brightness (%)
   firmware                                        Show firmware toggles
   firmware <boot-sound|mcu-powersave> <on|off>    Enable/disable firmware option
-  input-mode                                      Show gamepad / mouse + keyboard mode
-  input-mode <gamepad|mouse>                      Switch mode (gamepad = restore controller)
+  input-mode                                      Show controller mode (gamepad / mouse / deck)
+  input-mode <gamepad|mouse|deck>                 Switch controller mode (gamepad = Xbox 360, deck = Steam Deck)
+  send-key <f10>                                  Tap an allowed key through the virtual keyboard
   preset list                                     List presets
   preset apply <name>                             Apply a preset
   preset save <name> <spl> <sppt> <fppt> <profile>
@@ -78,6 +79,7 @@ enum Command {
     Rgb(RgbCommand),
     Firmware(Option<(FirmwareOption, bool)>),
     InputMode(Option<String>),
+    SendKey(String),
     Preset(PresetCommand),
 }
 
@@ -382,12 +384,21 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         "input-mode" => {
             let command = match rest.as_slice() {
                 [_] => None,
-                [_, mode] if mode == "gamepad" || mode == "mouse" => Some(mode.clone()),
+                [_, mode] if mode == "gamepad" || mode == "mouse" || mode == "deck" => {
+                    Some(mode.clone())
+                }
                 _ => {
-                    return Err("usage: input-mode [gamepad|mouse]".to_owned());
+                    return Err("usage: input-mode [gamepad|mouse|deck]".to_owned());
                 }
             };
             Command::InputMode(command)
+        }
+        "send-key" => {
+            let key = match rest.as_slice() {
+                [_, key] if key.eq_ignore_ascii_case("f10") => "f10".to_owned(),
+                _ => return Err("usage: send-key <f10>".to_owned()),
+            };
+            Command::SendKey(key)
         }
         "preset" => {
             if rest.len() < 2 {
@@ -578,13 +589,19 @@ fn print_firmware_state(state: &FirmwareStateDto) {
     );
 }
 
+fn input_mode_label(mode: &str) -> &'static str {
+    match mode {
+        "mouse" => "mouse + keyboard",
+        "deck" => "Steam Deck (deck-uhid)",
+        _ => "gamepad (Xbox 360)",
+    }
+}
+
 fn print_input_mode(mode: &InputModeDto) {
     if !mode.available {
         println!("Controller mode: InputPlumber not supported");
-    } else if mode.mode == "mouse" {
-        println!("Controller mode: mouse + keyboard");
     } else {
-        println!("Controller mode: gamepad");
+        println!("Controller mode: {}", input_mode_label(&mode.mode));
     }
 }
 
@@ -871,13 +888,16 @@ async fn run(cli: &Cli) -> Result<(), String> {
                     .set_input_mode(mode)
                     .await
                     .map_err(|e| format!("failed to set controller mode: {}", one_line(e)))?;
-                if mode == "mouse" {
-                    println!("Controller mode: mouse + keyboard");
-                } else {
-                    println!("Controller mode: gamepad");
-                }
+                println!("Controller mode: {}", input_mode_label(mode));
             }
         },
+        Command::SendKey(key) => {
+            proxy
+                .send_key(key)
+                .await
+                .map_err(|e| format!("failed to send key: {}", one_line(e)))?;
+            println!("Sent key: {key}");
+        }
         Command::Preset(cmd) => match cmd {
             PresetCommand::List => {
                 let state = proxy
@@ -1178,8 +1198,23 @@ mod tests {
             ok(&["input-mode", "mouse"]).command,
             Command::InputMode(Some("mouse".into()))
         );
+        assert_eq!(
+            ok(&["input-mode", "deck"]).command,
+            Command::InputMode(Some("deck".into()))
+        );
         assert!(parse(&["input-mode", "other"]).is_err());
         assert!(parse(&["input-mode", "gamepad", "extra"]).is_err());
+
+        assert_eq!(
+            ok(&["send-key", "f10"]).command,
+            Command::SendKey("f10".into())
+        );
+        assert_eq!(
+            ok(&["send-key", "F10"]).command,
+            Command::SendKey("f10".into())
+        );
+        assert!(parse(&["send-key"]).is_err());
+        assert!(parse(&["send-key", "enter"]).is_err());
     }
 
     #[test]

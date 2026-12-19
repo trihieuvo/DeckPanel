@@ -1,7 +1,9 @@
 //! Desktop actions run after the panel surface has closed: KDE virtual
-//! keyboard and Spectacle screenshot. Fake backend for test flags/tests.
+//! keyboard, Spectacle screenshot, and Steam FPS F10 key tap. Fake backend for test flags/tests.
 
 use std::{process::{Command, Stdio}, sync::{Arc, Mutex}};
+
+use deckpanel_ipc::DaemonProxy;
 
 use crate::{quick::COMMAND_TIMEOUT, quick::use_fake_backend, runtime::PostCloseAction};
 
@@ -9,6 +11,7 @@ use crate::{quick::COMMAND_TIMEOUT, quick::use_fake_backend, runtime::PostCloseA
 pub trait DesktopActions: Send {
     fn open_virtual_keyboard(&mut self) -> Result<(), String>;
     fn take_screenshot(&mut self) -> Result<(), String>;
+    fn toggle_steam_fps(&mut self) -> Result<(), String>;
 }
 
 #[derive(Default)]
@@ -105,6 +108,23 @@ impl DesktopActions for KdeDesktopActions {
             .map(|_| ())
             .map_err(|error| format!("spectacle: {error}"))
     }
+
+    fn toggle_steam_fps(&mut self) -> Result<(), String> {
+        zbus::block_on(async {
+            let conn = zbus::connection::Builder::system()
+                .method_timeout(COMMAND_TIMEOUT)
+                .build()
+                .await
+                .map_err(|error| format!("system bus: {error}"))?;
+            let proxy = DaemonProxy::new(&conn)
+                .await
+                .map_err(|error| format!("deckpaneld: {error}"))?;
+            proxy
+                .send_key("f10")
+                .await
+                .map_err(|error| format!("send f10: {error}"))
+        })
+    }
 }
 
 #[derive(Clone, Default)]
@@ -148,6 +168,10 @@ impl DesktopActions for FakeDesktopActions {
     fn take_screenshot(&mut self) -> Result<(), String> {
         self.record(PostCloseAction::Screenshot)
     }
+
+    fn toggle_steam_fps(&mut self) -> Result<(), String> {
+        self.record(PostCloseAction::ToggleSteamFps)
+    }
 }
 
 /// Selects the fake actions for `--session-bus`, a non-`/sys` root or tests.
@@ -163,6 +187,7 @@ pub fn run(action: PostCloseAction, actions: &mut dyn DesktopActions) -> Result<
     match action {
         PostCloseAction::VirtualKeyboard => actions.open_virtual_keyboard(),
         PostCloseAction::Screenshot => actions.take_screenshot(),
+        PostCloseAction::ToggleSteamFps => actions.toggle_steam_fps(),
     }
 }
 
@@ -192,14 +217,19 @@ mod tests {
         let mut fake = FakeDesktopActions::new();
         fake.open_virtual_keyboard().unwrap();
         fake.take_screenshot().unwrap();
+        fake.toggle_steam_fps().unwrap();
         assert_eq!(
             fake.actions(),
-            vec![PostCloseAction::VirtualKeyboard, PostCloseAction::Screenshot]
+            vec![
+                PostCloseAction::VirtualKeyboard,
+                PostCloseAction::Screenshot,
+                PostCloseAction::ToggleSteamFps,
+            ]
         );
 
         fake.fail("virtual keyboard unavailable");
         let error = fake.open_virtual_keyboard().unwrap_err();
         assert!(error.contains("unavailable"));
-        assert_eq!(fake.actions().len(), 2);
+        assert_eq!(fake.actions().len(), 3);
     }
 }

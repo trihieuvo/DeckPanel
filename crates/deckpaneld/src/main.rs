@@ -7,6 +7,7 @@ mod profile;
 mod service;
 mod signals;
 mod traits;
+mod uinput;
 
 use std::{error::Error, future::Future, path::PathBuf, pin::Pin, sync::Arc};
 
@@ -20,7 +21,10 @@ use intercept::InputPlumberIntercept;
 use power::{FakePowerBackend, LogindPowerBackend};
 use profile::SystemProfileBackend;
 use service::Service;
-use traits::{Authorizer, InputModeBackend, InterceptBackend, PowerBackend, ProfileBackend};
+use traits::{
+    Authorizer, InputModeBackend, InterceptBackend, KeySender, PowerBackend, ProfileBackend,
+};
+use uinput::{FakeKeySender, UinputKeySender};
 use zbus::Connection;
 
 use power::DEFAULT_SYSFS_ROOT;
@@ -136,6 +140,11 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     } else {
         Box::new(LogindPowerBackend::new(conn.clone()))
     };
+    let key_sender: Box<dyn KeySender> = if use_fake_power {
+        Box::new(FakeKeySender)
+    } else {
+        Box::new(UinputKeySender::new())
+    };
 
     let service = Arc::new(Service::load(
         sysfs,
@@ -145,6 +154,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         intercept,
         input_mode,
         power,
+        key_sender,
     )?);
 
     if let Err(err) = service.restore_all().await {

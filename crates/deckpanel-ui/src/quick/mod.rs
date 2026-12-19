@@ -27,7 +27,6 @@ use deckpanel_core::Sysfs;
 
 pub use fake::FakeBackend;
 pub use crate::display::{DisplayState, Rotation, VrrPolicy};
-pub use crate::mangohud::MangoHudState;
 use system::SystemBackend;
 use crate::i18n::Lang;
 use worker::Worker;
@@ -96,7 +95,6 @@ pub struct QuickSnapshot {
     /// `None` when there is no default audio source (microphone).
     pub mic_muted: Option<bool>,
     pub display: DisplayState,
-    pub mangohud: MangoHudState,
     pub wifi: RadioState,
     pub bluetooth: RadioState,
 }
@@ -224,7 +222,6 @@ pub enum QuickCommand {
     SetVrr(VrrPolicy),
     SetRotation(Rotation),
     ConfirmRotation,
-    SetMangoHudVisible(bool),
     SetWifi(bool),
     SetBluetooth(bool),
     PollBrightness,
@@ -354,8 +351,6 @@ pub trait QuickBackend: Send + 'static {
     fn set_refresh_rate(&mut self, hz: u32) -> Result<(), String>;
     fn set_vrr(&mut self, policy: VrrPolicy) -> Result<(), String>;
     fn set_rotation(&mut self, rotation: Rotation) -> Result<(), String>;
-    fn mangohud(&mut self) -> MangoHudState;
-    fn set_mangohud_visible(&mut self, visible: bool) -> Result<(), String>;
     fn wifi(&mut self) -> RadioState;
     fn bluetooth(&mut self) -> RadioState;
     /// Starts a Wi-Fi transition. `done` must be called exactly once when the

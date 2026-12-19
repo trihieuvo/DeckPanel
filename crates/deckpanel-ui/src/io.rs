@@ -819,8 +819,8 @@ impl WorkerState {
             IoCommand::SetFirmware(option, enabled) => self.call(|proxy| {
                 zbus::block_on(proxy.set_firmware_option(option.as_str(), enabled))
             }),
-            IoCommand::SetInputMode(mouse) => self.call(|proxy| {
-                zbus::block_on(proxy.set_input_mode(if mouse { "mouse" } else { "gamepad" }))
+            IoCommand::SetInputMode(mode) => self.call(|proxy| {
+                zbus::block_on(proxy.set_input_mode(mode.as_str()))
             }),
             IoCommand::SetAcPolicy {
                 enabled,

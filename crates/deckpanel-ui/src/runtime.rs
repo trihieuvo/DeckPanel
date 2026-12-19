@@ -13,6 +13,7 @@ use crate::{i18n::Lang, quick::QuickHandle, screen::ScreenPref};
 pub enum PostCloseAction {
     VirtualKeyboard,
     Screenshot,
+    ToggleSteamFps,
 }
 
 impl PostCloseAction {
@@ -20,7 +21,7 @@ impl PostCloseAction {
     pub fn settle(self) -> std::time::Duration {
         match self {
             Self::VirtualKeyboard => std::time::Duration::from_millis(50),
-            Self::Screenshot => std::time::Duration::from_millis(150),
+            Self::Screenshot | Self::ToggleSteamFps => std::time::Duration::from_millis(150),
         }
     }
 }

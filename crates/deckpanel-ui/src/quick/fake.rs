@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::display::{DisplayBackend, DisplayState, FakeDisplayBackend, Rotation, VrrPolicy};
 
 use super::{
-    AudioOutput, MangoHudState, NotifySlot, QuickBackend, RadioKind, RadioState, VolumeSnapshot,
+    AudioOutput, NotifySlot, QuickBackend, RadioKind, RadioState, VolumeSnapshot,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,7 +15,6 @@ pub struct FakeState {
     pub volume: Option<VolumeSnapshot>,
     pub audio_outputs: Vec<AudioOutput>,
     pub mic_muted: Option<bool>,
-    pub mangohud: MangoHudState,
     pub wifi: RadioState,
     pub bluetooth: RadioState,
 }
@@ -42,10 +41,6 @@ impl Default for FakeState {
                 },
             ],
             mic_muted: Some(false),
-            mangohud: MangoHudState {
-                available: true,
-                visible: true,
-            },
             wifi: RadioState {
                 available: true,
                 enabled: true,
@@ -80,7 +75,6 @@ pub struct FakeBackend {
     fail_mute: Arc<Mutex<Option<String>>>,
     fail_audio_output: Arc<Mutex<Option<String>>>,
     fail_mic_mute: Arc<Mutex<Option<String>>>,
-    fail_mangohud: Arc<Mutex<Option<String>>>,
     fail_wifi: Arc<Mutex<Option<String>>>,
     fail_bluetooth: Arc<Mutex<Option<String>>>,
     #[cfg(test)]
@@ -168,16 +162,6 @@ impl FakeBackend {
     #[cfg(test)]
     pub fn fail_mic_mute(&self, error: &str) {
         *self.fail_mic_mute.lock().expect("fake fail poisoned") = Some(error.to_owned());
-    }
-
-    #[cfg(test)]
-    pub fn fail_mangohud(&self, error: &str) {
-        *self.fail_mangohud.lock().expect("fake fail poisoned") = Some(error.to_owned());
-    }
-
-    #[cfg(test)]
-    pub fn set_mangohud(&self, state: MangoHudState) {
-        self.state.lock().expect("fake state poisoned").mangohud = state;
     }
 
     #[cfg(test)]
@@ -403,22 +387,6 @@ impl QuickBackend for FakeBackend {
 
     fn set_rotation(&mut self, rotation: Rotation) -> Result<(), String> {
         self.display.set_rotation(rotation)
-    }
-
-    fn mangohud(&mut self) -> MangoHudState {
-        self.state().mangohud
-    }
-
-    fn set_mangohud_visible(&mut self, visible: bool) -> Result<(), String> {
-        Self::failure(&self.fail_mangohud)?;
-        let mut state = self.state.lock().expect("fake state poisoned");
-        if !state.mangohud.available {
-            return Err("no MangoHud.conf".into());
-        }
-        state.mangohud.visible = visible;
-        drop(state);
-        self.record(format!("mangohud:{visible}"));
-        Ok(())
     }
 
     fn wifi(&mut self) -> RadioState {
