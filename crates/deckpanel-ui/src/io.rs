@@ -229,6 +229,7 @@ fn spawn_sleep_watcher(out: UnboundedSender<Message>, enabled: bool) -> Option<S
 struct BatteryWatcher {
     stop: Option<oneshot::Sender<()>>,
     join: Option<thread::JoinHandle<()>>,
+    out: UnboundedSender<Message>,
 }
 
 impl Drop for BatteryWatcher {
@@ -239,12 +240,14 @@ impl Drop for BatteryWatcher {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+        let _ = self.out.unbounded_send(Message::UPowerBattery(None));
     }
 }
 
 const UPOWER_DEVICE_INTERFACE: &str = "org.freedesktop.UPower.Device";
 const UPOWER_DISPLAY_PATH: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
 const UPOWER_BATTERY_PATH: &str = "/org/freedesktop/UPower/devices/battery_BAT0";
+const UPOWER_TYPE_BATTERY: u32 = 2;
 
 #[zbus::proxy(
     interface = "org.freedesktop.UPower.Device",
@@ -260,6 +263,14 @@ trait UPowerDevice {
     fn energy_rate(&self) -> zbus::Result<f64>;
     #[zbus(property)]
     fn state(&self) -> zbus::Result<u32>;
+    #[zbus(property)]
+    fn is_present(&self) -> zbus::Result<bool>;
+    #[zbus(property, name = "Type")]
+    fn device_type(&self) -> zbus::Result<u32>;
+}
+
+fn usable_display_device(present: bool, kind: u32) -> bool {
+    present && kind == UPOWER_TYPE_BATTERY
 }
 
 fn upower_battery(
@@ -320,10 +331,24 @@ async fn upower_proxy<'a>(
 
 async fn find_upower_path(conn: &zbus::Connection) -> zbus::Result<(String, UPowerDeviceProxy<'_>)> {
     let display = upower_proxy(conn, UPOWER_DISPLAY_PATH).await?;
-    if display.state().await.is_ok() {
+    // DisplayDevice exists even on machines without a battery; check that it
+    // is present and really a battery before trusting its properties.
+    let present = display.is_present().await;
+    let kind = display.device_type().await;
+    if let (Ok(present), Ok(kind)) = (present, kind)
+        && usable_display_device(present, kind)
+        && display.state().await.is_ok()
+    {
         return Ok((UPOWER_DISPLAY_PATH.to_owned(), display));
     }
     let battery = upower_proxy(conn, UPOWER_BATTERY_PATH).await?;
+    let present = battery.is_present().await.unwrap_or(true);
+    let kind = battery.device_type().await.ok();
+    if !present || kind.is_some_and(|kind| !usable_display_device(present, kind)) {
+        return Err(zbus::Error::Failure(
+            "UPower không có pin hiện diện".into(),
+        ));
+    }
     battery.state().await?;
     Ok((UPOWER_BATTERY_PATH.to_owned(), battery))
 }
@@ -363,6 +388,8 @@ fn spawn_upower_battery(out: UnboundedSender<Message>, enabled: bool) -> Option<
         return None;
     }
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let out_for_thread = out.clone();
+    let out_for_async = out.clone();
     let join = thread::Builder::new()
         .name("deckpanel-upower".into())
         .spawn(move || {
@@ -373,7 +400,7 @@ fn spawn_upower_battery(out: UnboundedSender<Message>, enabled: bool) -> Option<
                     .await?;
                 let (path, proxy) = find_upower_path(&conn).await?;
                 if let Ok(reading) = read_upower_device(&proxy).await {
-                    let _ = out.unbounded_send(Message::UPowerBattery(Some(reading)));
+                    let _ = out_for_async.unbounded_send(Message::UPowerBattery(Some(reading)));
                 }
                 let rule = upower_rule(&path)?;
                 let mut events = zbus::MessageStream::for_match_rule(rule, &conn, None).await?;
@@ -383,7 +410,7 @@ fn spawn_upower_battery(out: UnboundedSender<Message>, enabled: bool) -> Option<
                         Either::Left((Some(Ok(message)), _)) => {
                             if upower_properties_relevant(&message, &path)
                                 && let Ok(reading) = read_upower_device(&proxy).await
-                                && out
+                                && out_for_async
                                     .unbounded_send(Message::UPowerBattery(Some(reading)))
                                     .is_err()
                             {
@@ -402,11 +429,13 @@ fn spawn_upower_battery(out: UnboundedSender<Message>, enabled: bool) -> Option<
             if let Err(error) = result {
                 eprintln!("deckpanel-ui: UPower watcher: {error}");
             }
+            let _ = out_for_thread.unbounded_send(Message::UPowerBattery(None));
         })
         .ok()?;
     Some(BatteryWatcher {
         stop: Some(stop_tx),
         join: Some(join),
+        out,
     })
 }
 
@@ -529,6 +558,22 @@ async fn listen_input(out: &UnboundedSender<Message>, use_session: bool) -> zbus
 }
 
 const PACMAN_LOCK: &str = "/var/lib/pacman/db.lck";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallFailure {
+    /// The daemon disappeared or the bus transport broke.
+    DaemonDown,
+    /// Business, polkit or sysfs rejection: show a notice and refresh state.
+    Business,
+}
+
+fn call_failure(error: &zbus::Error) -> CallFailure {
+    if is_transport_error(error) {
+        CallFailure::DaemonDown
+    } else {
+        CallFailure::Business
+    }
+}
 
 /// A daemon that went away or a bus transport failure means the cached proxy
 /// is stale; ordinary D-Bus error replies keep the daemon online.
@@ -699,15 +744,26 @@ impl WorkerState {
 
     fn call<F>(&mut self, action: F)
     where
-        F: FnOnce(&DaemonProxy<'static>) -> Result<(), String>,
+        F: FnOnce(&DaemonProxy<'static>) -> zbus::Result<()>,
     {
-        let result = match self.proxy_or_connect() {
-            Ok(proxy) => action(&proxy),
-            Err(error) => Err(error),
+        let proxy = match self.proxy_or_connect() {
+            Ok(proxy) => proxy,
+            Err(error) => {
+                self.fail(error);
+                return;
+            }
         };
-        match result {
+        match action(&proxy) {
             Ok(()) => self.refresh_state(),
-            Err(error) => self.fail(error),
+            Err(error) if call_failure(&error) == CallFailure::DaemonDown => {
+                self.fail(error.to_string())
+            }
+            Err(error) => {
+                // Business/polkit/sysfs rejection: keep the daemon online,
+                // refresh the real state, then show the error.
+                self.refresh_state();
+                self.emit(Message::DaemonNotice(error.to_string()));
+            }
         }
     }
 
@@ -715,44 +771,38 @@ impl WorkerState {
         match command {
             IoCommand::RefreshState => self.refresh_state(),
             IoCommand::SetTdp(watts) => self.call(|proxy| {
-                zbus::block_on(proxy.set_tdp(watts))
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
+                zbus::block_on(proxy.set_tdp(watts)).map(|_| ())
             }),
             IoCommand::SetPowerLimits(watts) => self.call(|proxy| {
                 zbus::block_on(proxy.set_power_limits(watts.spl, watts.sppt, watts.fppt))
                     .map(|_| ())
-                    .map_err(|e| e.to_string())
             }),
             IoCommand::SetProfile(profile) => self.call(|proxy| {
-                zbus::block_on(proxy.set_profile(profile.as_str())).map_err(|e| e.to_string())
+                zbus::block_on(proxy.set_profile(profile.as_str()))
             }),
             IoCommand::SetChargeLimit(percent) => self.call(|proxy| {
-                zbus::block_on(proxy.set_charge_limit(percent)).map_err(|e| e.to_string())
+                zbus::block_on(proxy.set_charge_limit(percent))
             }),
-            IoCommand::ApplyPreset(name) => self
-                .call(|proxy| zbus::block_on(proxy.apply_preset(&name)).map_err(|e| e.to_string())),
-            IoCommand::SavePreset(dto) => {
-                self.call(|proxy| zbus::block_on(proxy.save_preset(dto)).map_err(|e| e.to_string()))
+            IoCommand::ApplyPreset(name) => {
+                self.call(|proxy| zbus::block_on(proxy.apply_preset(&name)))
             }
-            IoCommand::DeletePreset(name) => self.call(|proxy| {
-                zbus::block_on(proxy.delete_preset(&name)).map_err(|e| e.to_string())
-            }),
-            IoCommand::SetFanMode(mode) => self.call(|proxy| {
-                zbus::block_on(proxy.set_fan_mode(mode.as_str())).map_err(|e| e.to_string())
-            }),
+            IoCommand::SavePreset(dto) => {
+                self.call(|proxy| zbus::block_on(proxy.save_preset(dto)))
+            }
+            IoCommand::DeletePreset(name) => {
+                self.call(|proxy| zbus::block_on(proxy.delete_preset(&name)))
+            }
+            IoCommand::SetFanMode(mode) => {
+                self.call(|proxy| zbus::block_on(proxy.set_fan_mode(mode.as_str())))
+            }
             IoCommand::SetCustomFanCurve(points) => self.call(|proxy| {
-                zbus::block_on(proxy.set_custom_fan_curve(points))
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
+                zbus::block_on(proxy.set_custom_fan_curve(points)).map(|_| ())
             }),
-            IoCommand::SetCpuBoost(enabled) => self.call(|proxy| {
-                zbus::block_on(proxy.set_cpu_boost(enabled)).map_err(|e| e.to_string())
-            }),
+            IoCommand::SetCpuBoost(enabled) => {
+                self.call(|proxy| zbus::block_on(proxy.set_cpu_boost(enabled)))
+            }
             IoCommand::SetGpuClock(mhz) => self.call(|proxy| {
-                zbus::block_on(proxy.set_gpu_clock(mhz))
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
+                zbus::block_on(proxy.set_gpu_clock(mhz)).map(|_| ())
             }),
             IoCommand::SetAcPolicy {
                 enabled,
@@ -760,7 +810,6 @@ impl WorkerState {
                 battery_preset,
             } => self.call(|proxy| {
                 zbus::block_on(proxy.set_ac_policy(enabled, &ac_preset, &battery_preset))
-                    .map_err(|e| e.to_string())
             }),
             IoCommand::EnableIntercept => {
                 self.want_intercept = true;
@@ -847,6 +896,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn display_device_must_be_present_battery_before_trusting_it() {
+        assert!(usable_display_device(true, 2));
+        assert!(!usable_display_device(false, 2));
+        assert!(!usable_display_device(true, 1));
+        assert!(!usable_display_device(true, 0));
+        assert!(!usable_display_device(false, 0));
+    }
+
+    #[test]
+    fn dropped_battery_watcher_clears_upower_reading() {
+        let (out, mut rx) = iced::futures::channel::mpsc::unbounded::<Message>();
+        let watcher = BatteryWatcher {
+            stop: None,
+            join: None,
+            out,
+        };
+        drop(watcher);
+        assert!(matches!(rx.try_recv(), Ok(Message::UPowerBattery(None))));
+    }
+
+    #[test]
     fn maps_upower_device_properties_and_filters_estimates() {
         let discharging = upower_battery(2, 5340, 0, 0.82);
         assert_eq!(discharging.status, Some(BatteryStatus::Discharging));
@@ -868,6 +938,35 @@ mod tests {
         let full = upower_battery(4, 0, 0, 0.0);
         assert_eq!(full.status, Some(BatteryStatus::Full));
         assert_eq!(full.time_secs, None);
+    }
+
+    #[test]
+    fn call_failures_classify_business_polkit_and_sysfs_as_not_daemon_loss() {
+        let fdo = |error| zbus::Error::FDO(Box::new(error));
+        assert_eq!(
+            call_failure(&zbus::Error::FDO(Box::new(zbus::fdo::Error::Failed(
+                "sysfs write failed".into()
+            )))),
+            CallFailure::Business
+        );
+        assert_eq!(
+            call_failure(&fdo(zbus::fdo::Error::AccessDenied("polkit".into()))),
+            CallFailure::Business
+        );
+        assert_eq!(
+            call_failure(&fdo(zbus::fdo::Error::InvalidArgs("bad".into()))),
+            CallFailure::Business
+        );
+        assert_eq!(
+            call_failure(&zbus::Error::InputOutput(Arc::new(std::io::Error::other(
+                "closed"
+            )))),
+            CallFailure::DaemonDown
+        );
+        assert_eq!(
+            call_failure(&fdo(zbus::fdo::Error::ServiceUnknown("gone".into()))),
+            CallFailure::DaemonDown
+        );
     }
 
     #[test]

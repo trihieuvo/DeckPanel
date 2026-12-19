@@ -725,9 +725,11 @@ impl Sysfs {
                 }
                 .filter(|secs| *secs > 0);
                 let estimated = match telemetry.battery_status {
-                    Some(BatteryStatus::Charging | BatteryStatus::Discharging) | None => {
-                        estimate_battery_time(&dir)
+                    Some(status @ BatteryStatus::Charging)
+                    | Some(status @ BatteryStatus::Discharging) => {
+                        estimate_battery_time(&dir, Some(status))
                     }
+                    None => estimate_battery_time(&dir, None),
                     Some(BatteryStatus::Full | BatteryStatus::NotCharging) => None,
                 };
                 telemetry.battery_time_secs = direct.or(estimated);
@@ -763,12 +765,20 @@ fn read_u64(path: &Path) -> Option<u64> {
 }
 
 /// Only trusts `power_now` once it reaches 0.5 W; the EC can report 0 or 15 mW.
-fn estimate_battery_time(dir: &Path) -> Option<u64> {
+/// When charging, the remaining energy is `energy_full - energy_now`; if it
+/// cannot be computed the estimate is `None` instead of a bogus duration.
+fn estimate_battery_time(dir: &Path, status: Option<BatteryStatus>) -> Option<u64> {
     let power_uw = read_u64(&dir.join("power_now"))?;
     if power_uw < 500_000 {
         return None;
     }
-    let energy_uwh = read_u64(&dir.join("energy_now"))?;
+    let energy_uwh = if status == Some(BatteryStatus::Charging) {
+        let full = read_u64(&dir.join("energy_full"))?;
+        let now = read_u64(&dir.join("energy_now"))?;
+        full.checked_sub(now).filter(|remaining| *remaining > 0)?
+    } else {
+        read_u64(&dir.join("energy_now"))?
+    };
     let secs = u128::from(energy_uwh) * 3600 / u128::from(power_uw);
     u64::try_from(secs).ok()
 }
@@ -1434,6 +1444,30 @@ custom = [[20, 0], [70, 0], [75, 0], [80, 0], [85, 0], [90, 0], [96, 0], [99, 0]
         write_file(&bat.join("power_now"), "15000\n");
         let telemetry = Sysfs::new(root).telemetry();
         assert_eq!(telemetry.battery_time_secs, None);
+    }
+
+    #[test]
+    fn charging_time_uses_energy_full_minus_energy_now() {
+        let tmp = TempDir::new("telemetry-charging-time");
+        let root = &tmp.path;
+        let bat = root.join("class/power_supply/BAT0");
+        write_file(&bat.join("status"), "Charging\n");
+        write_file(&bat.join("power_now"), "2000000\n");
+        write_file(&bat.join("energy_now"), "5000000\n");
+        write_file(&bat.join("energy_full"), "8000000\n");
+        let telemetry = Sysfs::new(root).telemetry();
+        // (8 - 5) Wh / 2 W = 1.5 h = 5400 s, not 5 Wh / 2 W = 9000 s.
+        assert_eq!(telemetry.battery_time_secs, Some(5400));
+
+        // Missing energy_full cannot be estimated.
+        fs::remove_file(bat.join("energy_full")).unwrap();
+        assert_eq!(Sysfs::new(root).telemetry().battery_time_secs, None);
+
+        // Full or over-reported energy gives None, never 0 or a wrapped value.
+        write_file(&bat.join("energy_full"), "5000000\n");
+        assert_eq!(Sysfs::new(root).telemetry().battery_time_secs, None);
+        write_file(&bat.join("energy_full"), "4000000\n");
+        assert_eq!(Sysfs::new(root).telemetry().battery_time_secs, None);
     }
 
     #[test]

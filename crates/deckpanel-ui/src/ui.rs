@@ -175,6 +175,10 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
             ui.app.set_daemon_error(error);
             Task::none()
         }
+        Message::DaemonNotice(notice) => {
+            ui.app.set_quick_notice(notice);
+            Task::none()
+        }
         Message::Telemetry(telemetry) => {
             ui.app.apply_telemetry(telemetry);
             Task::none()
@@ -1140,12 +1144,13 @@ fn gpu_clock_section(app: &App) -> El<'_> {
     } else {
         "Tự động".to_owned()
     };
-    let auto_kind = if app.gpu_manual {
+    let selected_lock = app.selected_gpu_lock();
+    let auto_kind = if selected_lock {
         ButtonKind::Secondary
     } else {
         ButtonKind::Selected
     };
-    let lock_kind = if app.gpu_manual {
+    let lock_kind = if selected_lock {
         ButtonKind::Selected
     } else {
         ButtonKind::Secondary
@@ -1191,32 +1196,46 @@ fn gpu_clock_section(app: &App) -> El<'_> {
             .align_y(Alignment::Center)
             .into(),
         );
-        lines.push(
-            row![
-                action_button(
-                    "−100",
-                    Message::Ui(UiAction::NudgeGpuClock(-100)),
-                    ButtonKind::Secondary,
-                    enabled,
-                    Length::Fixed(60.0),
-                ),
-                slider(min..=max, value, |value| Message::Ui(
-                    UiAction::SetGpuClock(value)
-                ))
-                .step(50u32)
-                .width(Length::Fill),
-                action_button(
-                    "+100",
-                    Message::Ui(UiAction::NudgeGpuClock(100)),
-                    ButtonKind::Secondary,
-                    enabled,
-                    Length::Fixed(60.0),
-                ),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into(),
-        );
+        let value_focused = current_row == StateRow::GpuClockValue;
+        let slider_row = row![
+            action_button(
+                "−100",
+                Message::Ui(UiAction::NudgeGpuClock(-100)),
+                ButtonKind::Secondary,
+                enabled,
+                Length::Fixed(60.0),
+            ),
+            slider(min..=max, value, |value| Message::Ui(
+                UiAction::SetGpuClock(value)
+            ))
+            .step(50u32)
+            .width(Length::Fill),
+            action_button(
+                "+100",
+                Message::Ui(UiAction::NudgeGpuClock(100)),
+                ButtonKind::Secondary,
+                enabled,
+                Length::Fixed(60.0),
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let slider_focus = container(slider_row)
+            .width(Length::Fill)
+            .padding(4)
+            .style(move |_theme| container::Style {
+                border: Border {
+                    color: if value_focused {
+                        ACCENT
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: if value_focused { 2.0 } else { 0.0 },
+                    radius: 10.0.into(),
+                },
+                ..container::Style::default()
+            });
+        lines.push(slider_focus.into());
     }
     card(column(lines).spacing(8), highlighted)
 }
@@ -1238,6 +1257,7 @@ fn fan_mode_section(app: &App) -> El<'_> {
     } else {
         "Không hỗ trợ".to_owned()
     };
+    let selected_mode = app.selected_fan_mode();
     let mut lines: Vec<El<'_>> = vec![section_title("Đường cong quạt", trailing)];
     if !app.fan_available {
         lines.push(
@@ -1250,7 +1270,7 @@ fn fan_mode_section(app: &App) -> El<'_> {
         let buttons: Vec<El<'_>> = FanMode::ALL
             .into_iter()
             .map(|mode| {
-                let kind = if app.fan_mode == mode {
+                let kind = if selected_mode == mode {
                     ButtonKind::Selected
                 } else {
                     ButtonKind::Secondary
@@ -1938,6 +1958,27 @@ pub fn run_layer_shell(target: Option<String>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_notice_shows_message_without_marking_daemon_offline() {
+        let mut ui = Ui::new();
+        ui.app.apply_daemon_state(deckpanel_ipc::State {
+            limits: vec![],
+            profile: "balanced".into(),
+            charge_limit: 0,
+            presets: vec![],
+            active_preset: String::new(),
+        });
+        let _ = update(
+            &mut ui,
+            Message::DaemonNotice("không hỗ trợ đường cong quạt".into()),
+        );
+        assert!(ui.app.daemon_online);
+        assert_eq!(
+            ui.app.notice.as_deref(),
+            Some("không hỗ trợ đường cong quạt")
+        );
+    }
 
     #[test]
     fn power_error_keeps_the_panel_open() {

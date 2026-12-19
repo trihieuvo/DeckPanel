@@ -1,7 +1,17 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    cmp::Ordering,
+    collections::BinaryHeap,
+    io,
+    sync::{Arc, OnceLock, mpsc},
+    time::{Duration, Instant},
+};
 
 use futures_channel::oneshot;
-use futures_util::stream::StreamExt;
+use futures_util::{
+    future::{Either, select},
+    pin_mut,
+    stream::StreamExt,
+};
 use zbus::{Connection, MatchRule, MessageStream, message::Type as MessageType};
 
 use crate::{intercept::name_has_owner, service::Service};
@@ -52,16 +62,99 @@ pub fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'stat
     }
 }
 
-/// Sleeps without tokio by handing the wait to a small helper thread.
+struct TimerEntry {
+    deadline: Instant,
+    seq: u64,
+    tx: oneshot::Sender<()>,
+}
+
+impl PartialEq for TimerEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.seq == other.seq
+    }
+}
+
+impl Eq for TimerEntry {}
+
+impl PartialOrd for TimerEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TimerEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse so the BinaryHeap (a max-heap) keeps the earliest deadline on top.
+        other
+            .deadline
+            .cmp(&self.deadline)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+fn timer_sender() -> &'static mpsc::Sender<TimerEntry> {
+    static SENDER: OnceLock<mpsc::Sender<TimerEntry>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<TimerEntry>();
+        let _ = std::thread::Builder::new()
+            .name("deckpaneld-timer".into())
+            .spawn(move || {
+                let mut heap: BinaryHeap<TimerEntry> = BinaryHeap::new();
+                let mut seq = 0u64;
+                loop {
+                    if heap.is_empty() {
+                        match rx.recv() {
+                            Ok(mut entry) => {
+                                entry.seq = seq;
+                                seq = seq.wrapping_add(1);
+                                heap.push(entry);
+                            }
+                            Err(_) => break,
+                        }
+                    } else {
+                        let now = Instant::now();
+                        let Some(next) = heap.peek().map(|entry| entry.deadline) else {
+                            continue;
+                        };
+                        if now >= next {
+                            while heap.peek().is_some_and(|entry| entry.deadline <= now) {
+                                if let Some(entry) = heap.pop() {
+                                    let _ = entry.tx.send(());
+                                }
+                            }
+                            continue;
+                        }
+                        match rx.recv_timeout(next - now) {
+                            Ok(mut entry) => {
+                                entry.seq = seq;
+                                seq = seq.wrapping_add(1);
+                                heap.push(entry);
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
+/// Sleeps without spawning a thread per call: a single timer thread serves all waits.
 pub async fn sleep(duration: Duration) {
     if duration.is_zero() {
         return;
     }
     let (tx, rx) = oneshot::channel();
-    std::thread::spawn(move || {
+    let entry = TimerEntry {
+        deadline: Instant::now() + duration,
+        seq: 0,
+        tx,
+    };
+    if timer_sender().send(entry).is_err() {
         std::thread::sleep(duration);
-        let _ = tx.send(());
-    });
+        return;
+    }
     let _ = rx.await;
 }
 
@@ -141,9 +234,13 @@ async fn watch_prepare_for_sleep_once(service: &Service, conn: &Connection) -> z
         if starting {
             continue;
         }
+        // Block AC-policy writes while the firmware and PPD settle.
+        service.set_resuming(true);
         // Give the firmware and power-profiles-daemon time to finish resuming.
         sleep(RESUME_SETTLE).await;
-        if let Err(err) = service.restore_all().await {
+        let restore = service.restore_all().await;
+        service.set_resuming(false);
+        if let Err(err) = restore {
             eprintln!("deckpaneld: restoring settings after resume failed: {err}");
         }
         if let Err(err) = service.rearm_intercept().await {
@@ -208,11 +305,32 @@ async fn watch_upower_once(service: &Service, conn: &Connection) -> zbus::Result
         if !properties_changed_relevant(&message, UPOWER_BUS, "OnBattery") {
             continue;
         }
-        // USB-C PD can flicker while negotiating; wait for a stable state.
-        sleep(AC_DEBOUNCE).await;
+        // USB-C PD can flicker while negotiating. Wait once per burst and
+        // swallow every further OnBattery signal that arrives in that window
+        // instead of sleeping again for each queued signal.
+        let debounce = sleep(AC_DEBOUNCE);
+        pin_mut!(debounce);
+        loop {
+            match select(stream.next(), debounce.as_mut()).await {
+                Either::Left((Some(Ok(next)), _)) => {
+                    if properties_changed_relevant(&next, UPOWER_BUS, "OnBattery") {
+                        continue;
+                    }
+                }
+                Either::Left((Some(Err(err)), _)) => return Err(err),
+                Either::Left((None, _)) => return Ok(()),
+                Either::Right(((), _)) => break,
+            }
+        }
+        if service.is_resuming() {
+            continue;
+        }
         let Some(on_ac) = confirm_on_ac(service, conn).await else {
             continue;
         };
+        if service.is_resuming() {
+            continue;
+        }
         if let Err(err) = service.on_power_source_changed(on_ac).await {
             eprintln!("deckpaneld: applying AC policy preset failed: {err}");
         }

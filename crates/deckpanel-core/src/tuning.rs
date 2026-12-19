@@ -136,12 +136,20 @@ where
     Ok(())
 }
 
-fn unlock_steps<F>(level: &Path, od: &Path, write: &mut F) -> io::Result<()>
+fn unlock_steps<F>(level: &Path, od: &Path, manual: bool, write: &mut F) -> io::Result<()>
 where
     F: FnMut(&Path, &str) -> io::Result<()>,
 {
+    // amdgpu rejects the OD reset commands while already in "auto" (EINVAL),
+    // so only write r/c when the level is actually "manual"; always write auto.
+    let mut steps: Vec<(&Path, &str)> = Vec::new();
+    if manual {
+        steps.push((od, "r\n"));
+        steps.push((od, "c\n"));
+    }
+    steps.push((level, "auto\n"));
     let mut result = Ok(());
-    for (path, value) in [(od, "r\n"), (od, "c\n"), (level, "auto\n")] {
+    for (path, value) in steps {
         if let Err(err) = write(path, value)
             && result.is_ok()
         {
@@ -242,10 +250,14 @@ impl Sysfs {
         })
     }
 
-    /// Returns the GPU to `auto`: always `r` -> `c` -> `auto`.
+    /// Returns the GPU to `auto`: `r` -> `c` only when the level is `manual`,
+    /// then `auto`.
     pub fn gpu_set_auto(&self) -> io::Result<()> {
         let (level, od) = self.gpu_paths()?;
-        unlock_steps(&level, &od, &mut |path, value| fs::write(path, value))
+        let manual = read_trimmed(&level).as_deref() == Some("manual");
+        unlock_steps(&level, &od, manual, &mut |path, value| {
+            fs::write(path, value)
+        })
     }
 
     /// `0` unlocks (auto); `> 0` clamps live into `OD_RANGE` and locks both
@@ -253,7 +265,10 @@ impl Sysfs {
     pub fn set_gpu_clock(&self, mhz: u32) -> io::Result<u32> {
         let (level, od) = self.gpu_paths()?;
         if mhz == 0 {
-            unlock_steps(&level, &od, &mut |path, value| fs::write(path, value))?;
+            let manual = read_trimmed(&level).as_deref() == Some("manual");
+            unlock_steps(&level, &od, manual, &mut |path, value| {
+                fs::write(path, value)
+            })?;
             return Ok(0);
         }
         let text = fs::read_to_string(&od)?;
@@ -434,11 +449,11 @@ mod tests {
     }
 
     #[test]
-    fn gpu_unlock_always_writes_r_c_auto() {
+    fn gpu_unlock_only_resets_od_when_manual_then_writes_auto() {
         let level = Path::new("/gpu/level");
         let od = Path::new("/gpu/od");
         let mut log = Vec::new();
-        unlock_steps(level, od, &mut |path, value| {
+        unlock_steps(level, od, true, &mut |path, value| {
             log.push((path.to_path_buf(), value.to_owned()));
             Ok(())
         })
@@ -447,6 +462,40 @@ mod tests {
             log.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(),
             ["r\n", "c\n", "auto\n"]
         );
+
+        // Already "auto": writing r/c makes real amdgpu return EINVAL.
+        let mut log = Vec::new();
+        unlock_steps(level, od, false, &mut |path, value| {
+            log.push((path.to_path_buf(), value.to_owned()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            log.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>(),
+            ["auto\n"]
+        );
+    }
+
+    #[test]
+    fn gpu_auto_from_auto_does_not_touch_od_and_clears_lock() {
+        let tmp = TempDir::new("auto-no-einval");
+        make_gpu(&tmp.path);
+        let sysfs = Sysfs::new(&tmp.path);
+        let dev = tmp.path.join("class/drm/card1/device");
+        let od = dev.join(GPU_OD);
+        // If the implementation wrote r/c here, record it by making the files
+        // overwritten; verify they remain untouched in auto mode.
+        sysfs.gpu_set_auto().unwrap();
+        assert_eq!(fs::read_to_string(dev.join(GPU_LEVEL)).unwrap(), "auto\n");
+        assert_eq!(fs::read_to_string(&od).unwrap(), REAL_OD);
+
+        // Manual unlock still clears OD and returns to auto.
+        write_file(&dev.join(GPU_LEVEL), "manual\n");
+        sysfs.set_gpu_clock(1500).unwrap();
+        assert_eq!(fs::read_to_string(dev.join(GPU_LEVEL)).unwrap(), "manual\n");
+        assert_eq!(sysfs.set_gpu_clock(0).unwrap(), 0);
+        assert_eq!(fs::read_to_string(dev.join(GPU_LEVEL)).unwrap(), "auto\n");
+        assert_eq!(fs::read_to_string(&od).unwrap(), "c\n");
     }
 
     #[test]

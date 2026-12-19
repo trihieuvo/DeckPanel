@@ -22,7 +22,8 @@ use super::system::{
 use super::worker::{LatestWrite, Worker};
 use super::{
     AudioOutput, DisplayState, FakeBackend, QuickBackend, QuickCommand, QuickEvent, QuickSnapshot,
-    RadioState, TRANSITION_TIMEOUT, VolumeSnapshot, VrrPolicy, WRITE_INTERVAL, WorkerInput,
+    RadioState, TRANSITION_TIMEOUT, VOLUME_DEBOUNCE, VolumeSnapshot, VrrPolicy, WRITE_INTERVAL,
+    WorkerInput,
     WpctlVolume, pactl_sink_event, parse_wpctl_status, parse_wpctl_volume, spawn_with_backend,
     use_fake_backend,
 };
@@ -786,6 +787,52 @@ fn worker_refreshes_audio_list_and_mic_after_pactl_event() {
     assert_eq!(snapshot.audio_outputs.len(), 1);
     assert_eq!(snapshot.audio_outputs[0].name, "Tai nghe USB");
     assert_eq!(snapshot.mic_muted, Some(true));
+}
+
+#[test]
+fn volume_pactl_read_is_deferred_past_adjust_suppress_window() {
+    let fake = FakeBackend::new();
+    let probe = fake.clone();
+    let (mut worker, input_rx, events_rx) = started_worker(fake);
+    let _initial = events_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    let t0 = Instant::now();
+    worker.handle_command(QuickCommand::SetVolume(60), t0);
+    worker.process_due(t0);
+    // Drain the volume state event from the write.
+    while events_rx.try_recv().is_ok() {}
+
+    // A pactl event arrives while the adjustment suppression is active.
+    let mut state = probe.state();
+    state.audio_outputs = vec![AudioOutput {
+        id: 90,
+        name: "Tai nghe USB".into(),
+        is_default: true,
+    }];
+    probe.set_state(state);
+    probe.notify_volume();
+    let notify = input_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    worker.handle_input(notify, t0 + Duration::from_millis(10));
+
+    // Its 40 ms debounce fires inside the 350 ms suppress window. The worker
+    // must not call refresh_audio_meta or refresh_audio yet.
+    worker.process_due(t0 + VOLUME_DEBOUNCE + Duration::from_millis(5));
+    assert!(
+        events_rx.try_recv().is_err(),
+        "audio must not be refreshed inside the suppress window"
+    );
+
+    // Once the suppression window ends, the deferred read runs and sees it.
+    worker.process_due(t0 + super::ADJUST_SUPPRESS);
+    let mut last = None;
+    while let Ok(event) = events_rx.try_recv() {
+        if let QuickEvent::State(snapshot) = event {
+            last = Some(snapshot);
+        }
+    }
+    let snapshot = last.expect("deferred audio refresh");
+    assert_eq!(snapshot.audio_outputs.len(), 1);
+    assert_eq!(snapshot.audio_outputs[0].name, "Tai nghe USB");
 }
 
 #[test]

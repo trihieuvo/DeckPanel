@@ -1,4 +1,13 @@
-use std::{collections::HashSet, io, path::PathBuf, time::Duration};
+use std::{
+    collections::HashSet,
+    io,
+    path::PathBuf,
+    sync::{
+        Mutex as StdMutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use deckpanel_core::{
     AcPolicyConfig, CHARGE_LIMIT_RANGE, Config, FanConfig, FanMode, Preset, Profile, Sysfs, Watts,
@@ -17,6 +26,8 @@ use crate::{
 
 /// How long to wait after changing the platform profile before writing power limits again.
 const PROFILE_SETTLE: Duration = Duration::from_millis(250);
+/// PPD broadcasts `ActiveProfile` after our own profile change; ignore that echo.
+const PROFILE_SIGNAL_WINDOW: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceError {
@@ -79,9 +90,16 @@ pub struct Service {
     power: Box<dyn PowerBackend>,
     update_lock: PathBuf,
     profile_settle: Duration,
+    /// Serializes every hardware-writing path (always acquired before `inner`).
+    hardware: Mutex<()>,
     inner: Mutex<Inner>,
     /// Bus names using the gamepad; locked apart from hardware state.
     owners: Mutex<Owners>,
+    /// When the daemon itself last changed the platform profile.
+    last_self_profile: StdMutex<Option<Instant>>,
+    profile_signal_window: Duration,
+    /// True from `PrepareForSleep(false)` until resume restoration finishes.
+    resuming: AtomicBool,
 }
 
 impl Service {
@@ -103,11 +121,15 @@ impl Service {
             power,
             update_lock: PathBuf::from("/var/lib/pacman/db.lck"),
             profile_settle: PROFILE_SETTLE,
+            hardware: Mutex::new(()),
             owners: Mutex::new(Owners::default()),
             inner: Mutex::new(Inner {
                 config,
                 last_on_ac: None,
             }),
+            last_self_profile: StdMutex::new(None),
+            profile_signal_window: PROFILE_SIGNAL_WINDOW,
+            resuming: AtomicBool::new(false),
         })
     }
 
@@ -121,6 +143,34 @@ impl Service {
     pub fn with_update_lock(mut self, update_lock: PathBuf) -> Self {
         self.update_lock = update_lock;
         self
+    }
+
+    #[cfg(test)]
+    pub fn with_profile_signal_window(mut self, window: Duration) -> Self {
+        self.profile_signal_window = window;
+        self
+    }
+
+    fn mark_self_profile_change(&self) {
+        if let Ok(mut slot) = self.last_self_profile.lock() {
+            *slot = Some(Instant::now());
+        }
+    }
+
+    fn profile_change_was_self(&self) -> bool {
+        self.last_self_profile
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+            .is_some_and(|at| at.elapsed() < self.profile_signal_window)
+    }
+
+    pub(crate) fn set_resuming(&self, resuming: bool) {
+        self.resuming.store(resuming, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_resuming(&self) -> bool {
+        self.resuming.load(Ordering::SeqCst)
     }
 
     async fn authorize(&self, sender: &str) -> Result<(), ServiceError> {
@@ -168,9 +218,16 @@ impl Service {
     }
 
     pub async fn get_fan_state(&self) -> Result<FanStateDto, ServiceError> {
+        let _hardware = self.hardware.lock().await;
         let inner = self.inner.lock().await;
         let available = self.sysfs.has_fan_curve();
-        let mode = inner.config.fan.mode;
+        let configured_mode = inner.config.fan.mode;
+        let enabled = available && self.sysfs.fan_curve_enabled().unwrap_or(false);
+        let mode = if configured_mode != FanMode::Auto && !enabled {
+            FanMode::Auto
+        } else {
+            configured_mode
+        };
         let custom = enforce_fan_safety(inner.config.fan.custom);
         let active_points = if available {
             match mode.points(custom) {
@@ -195,6 +252,7 @@ impl Service {
     pub async fn set_fan_mode(&self, sender: &str, mode: &str) -> Result<(), ServiceError> {
         self.authorize(sender).await?;
         let mode: FanMode = mode.parse().map_err(io_error)?;
+        let _hardware = self.hardware.lock().await;
         let mut inner = self.inner.lock().await;
         if !self.sysfs.has_fan_curve() {
             return Err(ServiceError::InvalidInput(
@@ -233,6 +291,7 @@ impl Service {
             .try_into()
             .map_err(|_| ServiceError::InvalidInput("cần đúng 8 điểm đường cong quạt".into()))?;
         let safe = enforce_fan_safety(points);
+        let _hardware = self.hardware.lock().await;
         let mut inner = self.inner.lock().await;
         if !self.sysfs.has_fan_curve() {
             return Err(ServiceError::InvalidInput(
@@ -261,16 +320,22 @@ impl Service {
     /// Re-applies a non-Auto curve after firmware or power-profiles-daemon
     /// reset it when the platform profile changed.
     pub async fn on_external_profile_changed(&self) {
-        let mode = {
-            let inner = self.inner.lock().await;
-            inner.config.fan.mode
-        };
-        if mode == FanMode::Auto {
+        if self.profile_change_was_self() {
+            return;
+        }
+        if self.inner.lock().await.config.fan.mode == FanMode::Auto {
             return;
         }
         sleep(self.profile_settle).await;
+        if self.profile_change_was_self() || self.is_resuming() {
+            return;
+        }
+        let _hardware = self.hardware.lock().await;
         let fan = {
             let inner = self.inner.lock().await;
+            if inner.config.fan.mode == FanMode::Auto {
+                return;
+            }
             inner.config.fan.clone()
         };
         if let Err(err) = self.apply_fan_config(&fan) {
@@ -306,6 +371,7 @@ impl Service {
         battery_preset: &str,
     ) -> Result<(), ServiceError> {
         self.authorize(sender).await?;
+        let _hardware = self.hardware.lock().await;
         let mut inner = self.inner.lock().await;
         let mut config = inner.config.clone();
         let parse = |name: &str| -> Result<Option<String>, ServiceError> {
@@ -329,6 +395,9 @@ impl Service {
         };
         config.save(&self.config_path).map_err(io_error)?;
         inner.config = config;
+        // Turning the policy off/on or changing its presets must not reuse a
+        // source state handled by an earlier configuration.
+        inner.last_on_ac = None;
         Ok(())
     }
 
@@ -383,6 +452,7 @@ impl Service {
 
     pub async fn set_cpu_boost(&self, sender: &str, enabled: bool) -> Result<(), ServiceError> {
         self.authorize(sender).await?;
+        let _hardware = self.hardware.lock().await;
         let mut inner = self.inner.lock().await;
         if !self.sysfs.cpu_boost_supported() {
             return Err(ServiceError::InvalidInput("Không hỗ trợ CPU Boost".into()));
@@ -397,6 +467,7 @@ impl Service {
 
     pub async fn set_gpu_clock(&self, sender: &str, mhz: u32) -> Result<u32, ServiceError> {
         self.authorize(sender).await?;
+        let _hardware = self.hardware.lock().await;
         let mut inner = self.inner.lock().await;
         if !self.sysfs.gpu_supported() {
             return Err(ServiceError::InvalidInput(
@@ -413,6 +484,10 @@ impl Service {
 
     /// Applies the AC or battery preset when the confirmed power source flips.
     pub async fn on_power_source_changed(&self, on_ac: bool) -> Result<(), ServiceError> {
+        if self.is_resuming() {
+            return Ok(());
+        }
+        let _hardware = self.hardware.lock().await;
         let mut inner = self.inner.lock().await;
         if !inner.config.ac_policy.enabled || inner.last_on_ac == Some(on_ac) {
             return Ok(());
@@ -429,8 +504,7 @@ impl Service {
         let Some(preset) = inner.config.preset(&name).cloned() else {
             return Ok(());
         };
-        let fan = inner.config.fan.clone();
-        let applied = self.apply_preset_locked(&preset, &fan).await?;
+        let applied = self.apply_preset_locked(&preset, &inner).await?;
         inner.config.active = Some(preset.name);
         inner.config.last_watts = Some(applied);
         inner.config.last_profile = Some(preset.profile);
@@ -458,6 +532,7 @@ impl Service {
         watts: Watts,
     ) -> Result<(u32, u32, u32), ServiceError> {
         self.authorize(sender).await?;
+        let _hardware = self.hardware.lock().await;
         let mut inner = self.inner.lock().await;
         let applied = self.sysfs.set_power_limits(watts).map_err(io_error)?;
         inner.config.active = None;
@@ -469,6 +544,7 @@ impl Service {
     pub async fn set_profile(&self, sender: &str, profile: &str) -> Result<(), ServiceError> {
         self.authorize(sender).await?;
         let profile: Profile = profile.parse().map_err(io_error)?;
+        let _hardware = self.hardware.lock().await;
         let mut inner = self.inner.lock().await;
         // The firmware may reset limits on a profile change: remember what is set now.
         let limits = self.sysfs.power_limits().ok().map(|limits| Watts {
@@ -476,7 +552,7 @@ impl Service {
             sppt: limits[1].current,
             fppt: limits[2].current,
         });
-        let fan = inner.config.fan.clone();
+        self.mark_self_profile_change();
         self.profile.set_profile(profile).await.map_err(io_error)?;
         sleep(self.profile_settle).await;
         let mut result = Ok(());
@@ -485,6 +561,9 @@ impl Service {
         {
             result = Err(io_error(err));
         }
+        // Re-read the config while still under the hardware lock so a curve
+        // edited during the settle delay is never replaced by a stale clone.
+        let fan = inner.config.fan.clone();
         // Changing profile disables the custom curve in the EC; put it back.
         if let Err(err) = self.apply_fan_config(&fan) {
             eprintln!("deckpaneld: reapplying fan curve after profile change failed: {err}");
@@ -505,6 +584,7 @@ impl Service {
                 CHARGE_LIMIT_RANGE.end()
             )));
         }
+        let _hardware = self.hardware.lock().await;
         let mut inner = self.inner.lock().await;
         self.sysfs.set_charge_limit(percent).map_err(io_error)?;
         inner.config.charge_limit = Some(percent);
@@ -514,14 +594,14 @@ impl Service {
 
     pub async fn apply_preset(&self, sender: &str, name: &str) -> Result<(), ServiceError> {
         self.authorize(sender).await?;
+        let _hardware = self.hardware.lock().await;
         let mut inner = self.inner.lock().await;
         let preset = inner
             .config
             .preset(name)
             .cloned()
             .ok_or_else(|| ServiceError::InvalidInput(format!("unknown preset: {name}")))?;
-        let fan = inner.config.fan.clone();
-        let applied = self.apply_preset_locked(&preset, &fan).await?;
+        let applied = self.apply_preset_locked(&preset, &inner).await?;
         inner.config.active = Some(preset.name);
         inner.config.last_watts = Some(applied);
         inner.config.last_profile = Some(preset.profile);
@@ -532,9 +612,10 @@ impl Service {
     async fn apply_preset_locked(
         &self,
         preset: &Preset,
-        fan: &FanConfig,
+        inner: &Inner,
     ) -> Result<Watts, ServiceError> {
         // Profile first: the firmware may reset limits and the fan curve.
+        self.mark_self_profile_change();
         self.profile
             .set_profile(preset.profile)
             .await
@@ -546,7 +627,8 @@ impl Service {
             Ok(watts) => applied = watts,
             Err(err) => result = Err(io_error(err)),
         }
-        if let Err(err) = self.apply_fan_config(fan) {
+        // Read the latest stored fan config while the hardware lock is held.
+        if let Err(err) = self.apply_fan_config(&inner.config.fan) {
             eprintln!("deckpaneld: reapplying fan curve after preset failed: {err}");
         }
         result.map(|()| applied)
@@ -555,6 +637,7 @@ impl Service {
     pub async fn save_preset(&self, sender: &str, preset: PresetDto) -> Result<(), ServiceError> {
         self.authorize(sender).await?;
         let preset = Preset::try_from(preset).map_err(io_error)?;
+        let _hardware = self.hardware.lock().await;
         let mut inner = self.inner.lock().await;
         let mut config = inner.config.clone();
         config.upsert(preset).map_err(io_error)?;
@@ -565,6 +648,7 @@ impl Service {
 
     pub async fn delete_preset(&self, sender: &str, name: &str) -> Result<(), ServiceError> {
         self.authorize(sender).await?;
+        let _hardware = self.hardware.lock().await;
         let mut inner = self.inner.lock().await;
         let mut config = inner.config.clone();
         config.remove(name).map_err(io_error)?;
@@ -706,6 +790,7 @@ impl Service {
     /// resume, without asking polkit. Each step is best-effort so one failure
     /// does not skip the later ones.
     pub async fn restore_all(&self) -> Result<(), ServiceError> {
+        let _hardware = self.hardware.lock().await;
         let (
             ac_preset,
             preset,
@@ -757,6 +842,7 @@ impl Service {
         let target_profile = target_preset.map(|preset| preset.profile).or(last_profile);
         let mut profile_settled = false;
         if let Some(profile) = target_profile {
+            self.mark_self_profile_change();
             match self.profile.set_profile(profile).await {
                 Ok(()) => profile_settled = true,
                 Err(err) => {
@@ -831,6 +917,7 @@ impl Service {
                 self.intercept.set_intercept(false).await
             }
         };
+        let _hardware = self.hardware.lock().await;
         let fan_mode = {
             let inner = self.inner.lock().await;
             inner.config.fan.mode
@@ -840,7 +927,11 @@ impl Service {
         } else {
             Ok(())
         };
-        let gpu_result = if self.sysfs.gpu_supported() {
+        // Only reset the OD table when the GPU is actually in manual mode;
+        // writing r/c while "auto" returns EINVAL on real amdgpu.
+        let gpu_result = if self.sysfs.gpu_supported()
+            && self.sysfs.gpu_manual().unwrap_or(false)
+        {
             self.sysfs.gpu_set_auto()
         } else {
             Ok(())
@@ -1575,7 +1666,7 @@ mod tests {
         assert_eq!(fan_enable(env._dir.path(), "pwm2"), "1");
         assert_eq!(
             fan_pwm(env._dir.path(), "pwm2", 8),
-            deckpanel_core::fan_pct_to_pwm(95)
+            deckpanel_core::fan_pct_to_pwm(100)
         );
 
         let requested = vec![
@@ -1671,7 +1762,35 @@ mod tests {
 
         // PPD ActiveProfile signal path re-applies after its settle delay.
         write_file(env._dir.path(), "class/hwmon/hwmon7/pwm1_enable", "2\n");
+        let external = env.service();
+        zbus::block_on(external.on_external_profile_changed());
+        assert_eq!(fan_enable(env._dir.path(), "pwm1"), "1");
+    }
+
+    #[test]
+    fn own_profile_change_echo_is_ignored_but_external_signal_still_reapplies() {
+        let env = Env::new();
+        let service = env.service();
+        zbus::block_on(service.set_fan_mode(":1.1", "quiet")).unwrap();
+        zbus::block_on(service.set_profile(":1.1", "performance")).unwrap();
+        assert_eq!(fan_enable(env._dir.path(), "pwm1"), "1");
+
+        // PPD broadcasts ActiveProfile for our own set_profile call; ignore it.
+        write_file(env._dir.path(), "class/hwmon/hwmon7/pwm1_enable", "2\n");
         zbus::block_on(service.on_external_profile_changed());
+        assert_eq!(fan_enable(env._dir.path(), "pwm1"), "2");
+
+        // A fresh daemon (no own profile write) treats it as external.
+        let external = env.service();
+        zbus::block_on(external.on_external_profile_changed());
+        assert_eq!(fan_enable(env._dir.path(), "pwm1"), "1");
+
+        // With the ignore window disabled, even the same instance re-applies.
+        let no_window = env.service().with_profile_signal_window(Duration::ZERO);
+        zbus::block_on(no_window.set_fan_mode(":1.1", "cool")).unwrap();
+        zbus::block_on(no_window.set_profile(":1.1", "balanced")).unwrap();
+        write_file(env._dir.path(), "class/hwmon/hwmon7/pwm1_enable", "2\n");
+        zbus::block_on(no_window.on_external_profile_changed());
         assert_eq!(fan_enable(env._dir.path(), "pwm1"), "1");
     }
 
@@ -1996,6 +2115,148 @@ mod tests {
         )
         .unwrap();
         assert_eq!(od, "c\n");
+    }
+
+    #[test]
+    fn get_fan_state_reports_auto_when_real_enable_is_not_one() {
+        let env = Env::new();
+        let service = env.service();
+        zbus::block_on(service.set_fan_mode(":1.1", "custom")).unwrap();
+        assert_eq!(
+            zbus::block_on(service.get_fan_state()).unwrap().mode,
+            "custom"
+        );
+        // Firmware / EC reset the curve behind the daemon's back.
+        write_file(env._dir.path(), "class/hwmon/hwmon7/pwm1_enable", "2\n");
+        let state = zbus::block_on(service.get_fan_state()).unwrap();
+        assert_eq!(state.mode, "auto");
+        // Both channels must report 1 to be active.
+        write_file(env._dir.path(), "class/hwmon/hwmon7/pwm1_enable", "1\n");
+        write_file(env._dir.path(), "class/hwmon/hwmon7/pwm2_enable", "3\n");
+        assert_eq!(
+            zbus::block_on(service.get_fan_state()).unwrap().mode,
+            "auto"
+        );
+    }
+
+    #[test]
+    fn toggling_ac_policy_resets_last_source_and_resume_blocks_ac_watcher() {
+        let env = Env::new();
+        let service = env.service();
+        zbus::block_on(service.save_preset(":1.1", test_preset())).unwrap();
+        zbus::block_on(service.save_preset(
+            ":1.1",
+            PresetDto {
+                name: "OnBattery".into(),
+                spl: 8,
+                sppt: 8,
+                fppt: 8,
+                profile: "low-power".into(),
+            },
+        ))
+        .unwrap();
+        zbus::block_on(service.set_ac_policy(":1.1", true, "Test", "OnBattery")).unwrap();
+        write_file(env._dir.path(), "class/power_supply/AC0/online", "1\n");
+        zbus::block_on(service.on_power_source_changed(true)).unwrap();
+        assert_eq!(env.profile_calls.lock().unwrap().len(), 1);
+
+        // Disable then re-enable with a changed preset; same live source must
+        // apply again because the old last_on_ac was cleared.
+        zbus::block_on(service.set_ac_policy(":1.1", false, "Test", "OnBattery")).unwrap();
+        zbus::block_on(service.set_ac_policy(":1.1", true, "OnBattery", "Test")).unwrap();
+        env.profile_calls.lock().unwrap().clear();
+        zbus::block_on(service.on_power_source_changed(true)).unwrap();
+        assert_eq!(
+            env.profile_calls.lock().unwrap().as_slice(),
+            [Profile::LowPower]
+        );
+
+        // While resuming/settling, an AC watcher event must not write hardware.
+        env.profile_calls.lock().unwrap().clear();
+        write_file(env._dir.path(), "class/power_supply/AC0/online", "0\n");
+        service.set_resuming(true);
+        zbus::block_on(service.on_power_source_changed(false)).unwrap();
+        assert!(env.profile_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            Config::load(&env.config_path).unwrap().active.as_deref(),
+            Some("OnBattery")
+        );
+        service.set_resuming(false);
+        zbus::block_on(service.on_power_source_changed(false)).unwrap();
+        assert_eq!(
+            env.profile_calls.lock().unwrap().as_slice(),
+            [Profile::Balanced]
+        );
+    }
+
+    #[test]
+    fn restore_all_is_serialized_with_fan_mode_writes() {
+        let env = Env::new();
+        {
+            let service = env.service();
+            zbus::block_on(service.set_profile(":1.1", "performance")).unwrap();
+            zbus::block_on(service.set_fan_mode(":1.1", "custom")).unwrap();
+            zbus::block_on(service.set_power_limits(":1.1", 12, 14, 16)).unwrap();
+        }
+        write_file(env._dir.path(), "class/hwmon/hwmon7/pwm1_enable", "2\n");
+        write_file(env._dir.path(), "class/hwmon/hwmon7/pwm2_enable", "2\n");
+        let service = Arc::new(
+            env.service()
+                .with_profile_settle(Duration::from_millis(200)),
+        );
+        let restorer = Arc::clone(&service);
+        let restore = std::thread::spawn(move || zbus::block_on(restorer.restore_all()).unwrap());
+        // Let restore_all enter its profile settle sleep while holding the
+        // hardware lock, then race a mode change that must wait for it.
+        std::thread::sleep(Duration::from_millis(50));
+        let writer = Arc::clone(&service);
+        let started = std::time::Instant::now();
+        zbus::block_on(writer.set_fan_mode(":1.1", "auto")).unwrap();
+        restore.join().unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "fan mode write did not wait for restore_all"
+        );
+        assert_eq!(fan_enable(env._dir.path(), "pwm1"), "3");
+        assert_eq!(fan_enable(env._dir.path(), "pwm2"), "3");
+        assert_eq!(
+            Config::load(&env.config_path).unwrap().fan.mode,
+            FanMode::Auto
+        );
+    }
+
+    #[test]
+    fn shutdown_does_not_touch_gpu_od_when_already_auto() {
+        let env = Env::new();
+        let od = env
+            ._dir
+            .path()
+            .join("class/drm/card1/device/pp_od_clk_voltage");
+        let service = env.service();
+        assert_eq!(gpu_level(env._dir.path()), "auto");
+        zbus::block_on(service.shutdown()).unwrap();
+        assert_eq!(gpu_level(env._dir.path()), "auto");
+        assert_eq!(fs::read_to_string(&od).unwrap(), REAL_OD);
+    }
+
+    #[test]
+    fn gpu_auto_clears_stale_config_even_when_hardware_is_already_auto() {
+        let env = Env::new();
+        let config = Config {
+            gpu_clock_mhz: Some(1500),
+            ..Default::default()
+        };
+        config.save(&env.config_path).unwrap();
+        let od = env
+            ._dir
+            .path()
+            .join("class/drm/card1/device/pp_od_clk_voltage");
+        let service = env.service();
+        // Simulate https://... amdgpu: level is "auto", OD files untouched.
+        assert_eq!(zbus::block_on(service.set_gpu_clock(":1.1", 0)).unwrap(), 0);
+        assert_eq!(gpu_level(env._dir.path()), "auto");
+        assert_eq!(fs::read_to_string(&od).unwrap(), REAL_OD);
+        assert_eq!(Config::load(&env.config_path).unwrap().gpu_clock_mhz, None);
     }
 
     #[test]

@@ -283,6 +283,7 @@ pub struct App {
     pub fan_selected_point: usize,
     pub fan_editing: bool,
     pending_fan: Option<PendingFan>,
+    fan_mode_selected: Option<FanMode>,
     pub cpu_boost_supported: bool,
     pub cpu_boost: bool,
     pub gpu_supported: bool,
@@ -291,6 +292,7 @@ pub struct App {
     pub gpu_min_mhz: u32,
     pub gpu_max_mhz: u32,
     pending_gpu: Option<PendingGpu>,
+    gpu_mode_selected: Option<bool>,
     pub ac_enabled: bool,
     pub ac_preset: String,
     pub battery_preset: String,
@@ -364,6 +366,7 @@ impl App {
             fan_selected_point: 0,
             fan_editing: false,
             pending_fan: None,
+            fan_mode_selected: None,
             cpu_boost_supported: false,
             cpu_boost: false,
             gpu_supported: false,
@@ -372,6 +375,7 @@ impl App {
             gpu_min_mhz: 0,
             gpu_max_mhz: 0,
             pending_gpu: None,
+            gpu_mode_selected: None,
             ac_enabled: false,
             ac_preset: String::new(),
             battery_preset: String::new(),
@@ -682,6 +686,9 @@ impl App {
         if self.fan_mode != FanMode::Custom || !self.fan_available {
             self.fan_editing = false;
         }
+        if !self.fan_available {
+            self.fan_mode_selected = None;
+        }
         self.fan_selected_point = self.fan_selected_point.min(7);
         let rows = self.row_list().len();
         if rows > 0 && self.selected_row >= rows {
@@ -700,6 +707,7 @@ impl App {
             self.gpu_manual = false;
             self.gpu_clock_mhz = 0;
             self.pending_gpu = None;
+            self.gpu_mode_selected = None;
         } else if self.pending_gpu.is_none() {
             self.gpu_clock_mhz = state.gpu_clock_mhz;
         }
@@ -829,13 +837,28 @@ impl App {
         if self.tab != tab {
             self.tab = tab;
             self.selected_row = 0;
+            self.drop_unapplied_selection();
         }
         self.confirm_delete = None;
         self.power_confirm = None;
         self.fan_editing = false;
     }
 
+    fn drop_unapplied_selection(&mut self) {
+        self.fan_mode_selected = None;
+        self.gpu_mode_selected = None;
+    }
+
+    pub fn selected_fan_mode(&self) -> FanMode {
+        self.fan_mode_selected.unwrap_or(self.fan_mode)
+    }
+
+    pub fn selected_gpu_lock(&self) -> bool {
+        self.gpu_mode_selected.unwrap_or(self.gpu_manual)
+    }
+
     fn set_fan_mode(&mut self, mode: FanMode) -> Vec<IoCommand> {
+        self.fan_mode_selected = None;
         if !self.daemon_online {
             self.warn("Daemon chưa chạy");
             return Vec::new();
@@ -847,6 +870,7 @@ impl App {
         if mode == self.fan_mode {
             return Vec::new();
         }
+        self.pending_fan = None;
         self.fan_mode = mode;
         if mode != FanMode::Custom {
             self.fan_editing = false;
@@ -854,14 +878,29 @@ impl App {
         vec![IoCommand::SetFanMode(mode)]
     }
 
-    fn cycle_fan_mode(&mut self, delta: i32) -> Vec<IoCommand> {
-        let current = FanMode::ALL
+    fn select_fan_mode(&mut self, delta: i32) -> Vec<IoCommand> {
+        if !self.daemon_online {
+            self.warn("Daemon chưa chạy");
+            return Vec::new();
+        }
+        if !self.fan_available {
+            self.warn("Không hỗ trợ đường cong quạt");
+            return Vec::new();
+        }
+        let current = self.selected_fan_mode();
+        let position = FanMode::ALL
             .iter()
-            .position(|mode| *mode == self.fan_mode)
+            .position(|mode| *mode == current)
             .unwrap_or(0) as i32;
         let len = FanMode::ALL.len() as i32;
-        let next = FanMode::ALL[((current + delta).rem_euclid(len)) as usize];
-        self.set_fan_mode(next)
+        let next = FanMode::ALL[((position + delta).rem_euclid(len)) as usize];
+        self.fan_mode_selected = Some(next);
+        Vec::new()
+    }
+
+    fn apply_selected_fan_mode(&mut self) -> Vec<IoCommand> {
+        let mode = self.selected_fan_mode();
+        self.set_fan_mode(mode)
     }
 
     fn clamp_fan_point(&self, index: usize, pct: u8) -> u8 {
@@ -943,6 +982,7 @@ impl App {
     }
 
     fn set_gpu_mode(&mut self, lock: bool, _now: Instant) -> Vec<IoCommand> {
+        self.gpu_mode_selected = None;
         if !self.daemon_online {
             self.warn("Daemon chưa chạy");
             return Vec::new();
@@ -960,7 +1000,14 @@ impl App {
                 self.warn("Không đọc được dải xung GPU");
                 return Vec::new();
             }
-            let value = self.gpu_clock_mhz.clamp(lo, hi);
+            let value = if self.gpu_manual {
+                self.gpu_clock_mhz.clamp(lo, hi)
+            } else {
+                // Enabling the lock from Auto starts in the middle of the range.
+                let mid = lo + (hi - lo) / 2;
+                let snapped = ((mid + 25) / 50) * 50;
+                snapped.clamp(lo, hi)
+            };
             self.gpu_manual = true;
             self.gpu_clock_mhz = value;
             self.pending_gpu = None;
@@ -970,6 +1017,26 @@ impl App {
             self.pending_gpu = None;
             vec![IoCommand::SetGpuClock(0)]
         }
+    }
+
+    fn select_gpu_mode(&mut self, delta: i32) -> Vec<IoCommand> {
+        if !self.daemon_online {
+            self.warn("Daemon chưa chạy");
+            return Vec::new();
+        }
+        if !self.gpu_supported {
+            self.warn("Không hỗ trợ khoá xung GPU");
+            return Vec::new();
+        }
+        let current = self.selected_gpu_lock() as i32;
+        let next = (current + if delta < 0 { -1 } else { 1 }).rem_euclid(2);
+        self.gpu_mode_selected = Some(next == 1);
+        Vec::new()
+    }
+
+    fn apply_selected_gpu_mode(&mut self, now: Instant) -> Vec<IoCommand> {
+        let lock = self.selected_gpu_lock();
+        self.set_gpu_mode(lock, now)
     }
 
     fn set_gpu_clock(&mut self, mhz: u32, now: Instant) -> Vec<IoCommand> {
@@ -1505,22 +1572,35 @@ impl App {
     /// been stable for [`DEBOUNCE`].
     pub fn tick(&mut self, now: Instant) -> Vec<IoCommand> {
         self.expire_power_confirm(now);
-        let tdp_due = self
+        let mut commands = Vec::new();
+        if self
             .pending
             .as_ref()
-            .is_some_and(|pending| now >= pending.deadline);
-        let fan_due = self
+            .is_some_and(|pending| now >= pending.deadline)
+            && let Some(pending) = self.pending.take()
+        {
+            match pending.apply {
+                PendingApply::Flat(watts) => commands.push(IoCommand::SetTdp(watts)),
+                PendingApply::Custom(watts) => commands.push(IoCommand::SetPowerLimits(watts)),
+            }
+        }
+        if self
             .pending_fan
             .as_ref()
-            .is_some_and(|pending| now >= pending.deadline);
-        let gpu_due = self
+            .is_some_and(|pending| now >= pending.deadline)
+            && let Some(pending) = self.pending_fan.take()
+        {
+            commands.push(IoCommand::SetCustomFanCurve(pending.points.to_vec()));
+        }
+        if self
             .pending_gpu
             .as_ref()
-            .is_some_and(|pending| now >= pending.deadline);
-        if !tdp_due && !fan_due && !gpu_due {
-            return Vec::new();
+            .is_some_and(|pending| now >= pending.deadline)
+            && let Some(pending) = self.pending_gpu.take()
+        {
+            commands.push(IoCommand::SetGpuClock(pending.mhz));
         }
-        self.flush_pending()
+        commands
     }
 
     fn flush_pending(&mut self) -> Vec<IoCommand> {
@@ -1665,6 +1745,7 @@ impl App {
 
     fn move_selection(&mut self, delta: i32) {
         self.fan_editing = false;
+        self.drop_unapplied_selection();
         let len = self.row_list().len() as i32;
         if len == 0 {
             self.selected_row = 0;
@@ -1762,9 +1843,9 @@ impl App {
             Row::Fppt => self.adjust_limit_via_ui(2, delta, now),
             Row::Profile => self.cycle_profile(delta),
             Row::CpuBoost => self.set_cpu_boost(delta > 0),
-            Row::GpuClock => self.set_gpu_mode(delta > 0, now),
+            Row::GpuClock => self.select_gpu_mode(delta),
             Row::GpuClockValue => self.nudge_gpu_clock(delta * 100, now),
-            Row::FanMode => self.cycle_fan_mode(delta),
+            Row::FanMode => self.select_fan_mode(delta),
             Row::FanCurve => {
                 if self.fan_editing {
                     let step = if delta < 0 { -5 } else { 5 };
@@ -1823,9 +1904,9 @@ impl App {
             Row::Spl | Row::Sppt | Row::Fppt => Vec::new(),
             Row::Profile => self.cycle_profile(1),
             Row::CpuBoost => self.set_cpu_boost(!self.cpu_boost),
-            Row::GpuClock => self.set_gpu_mode(!self.gpu_manual, now),
+            Row::GpuClock => self.apply_selected_gpu_mode(now),
             Row::GpuClockValue => Vec::new(),
-            Row::FanMode => self.cycle_fan_mode(1),
+            Row::FanMode => self.apply_selected_fan_mode(),
             Row::FanCurve => {
                 if self.daemon_online && self.fan_available && self.fan_mode == FanMode::Custom {
                     self.fan_editing = true;
@@ -3711,12 +3792,20 @@ mod tests {
             .position(|row| *row == Row::FanMode)
             .unwrap();
         let t0 = Instant::now();
+        // Gamepad left/right only selects; A applies.
+        assert!(app.handle_nav(NavAction::Right, false, t0).is_empty());
+        assert_eq!(app.selected_fan_mode(), FanMode::Quiet);
+        assert_eq!(app.fan_mode, FanMode::Auto);
         assert_eq!(
-            app.handle_nav(NavAction::Right, false, t0),
+            app.handle_nav(NavAction::Enter, false, t0),
             vec![IoCommand::SetFanMode(FanMode::Quiet)]
         );
         assert_eq!(app.fan_mode, FanMode::Quiet);
-        app.handle_ui(UiAction::SetFanMode(FanMode::Custom), t0);
+        // Touch still applies immediately.
+        assert_eq!(
+            app.handle_ui(UiAction::SetFanMode(FanMode::Custom), t0),
+            vec![IoCommand::SetFanMode(FanMode::Custom)]
+        );
         app.apply_fan_state(fan_state("custom", true));
         assert!(app.row_list().contains(&Row::FanCurve));
 
@@ -3742,7 +3831,8 @@ mod tests {
             (90, 100),
         ]);
         app.handle_ui(UiAction::SetFanPoint(7, 0), t0);
-        assert_eq!(app.fan_custom[7].1, 80);
+        // The last point is held through 100 °C, so 95 °C forces it to 100 %.
+        assert_eq!(app.fan_custom[7].1, 100);
 
         assert!(
             app.tick(t0 + DEBOUNCE - Duration::from_millis(1))
@@ -3845,11 +3935,12 @@ mod tests {
         assert!(!app.row_list().contains(&Row::GpuClockValue));
         let t0 = Instant::now();
 
-        // Locking from auto starts at the current live clock.
+        // Locking from auto starts in the middle of the range, not at 2700.
         assert_eq!(
             app.handle_ui(UiAction::SetGpuMode(true), t0),
-            vec![IoCommand::SetGpuClock(2700)]
+            vec![IoCommand::SetGpuClock(1750)]
         );
+        assert_eq!(app.gpu_clock_mhz, 1750);
         assert!(app.gpu_manual);
         assert!(app.row_list().contains(&Row::GpuClockValue));
 
@@ -3886,6 +3977,112 @@ mod tests {
                 .is_empty()
         );
         assert!(app.notice.as_deref().is_some_and(|n| n.contains("GPU")));
+    }
+
+    #[test]
+    fn gamepad_gpu_and_fan_modes_only_select_until_a_and_discard_on_move_or_tab() {
+        let mut app = online();
+        app.apply_fan_state(fan_state("auto", true));
+        app.apply_tuning_state(tuning_state(true, true, true, false));
+        app.tab = Tab::Performance;
+        let t0 = Instant::now();
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::GpuClock)
+            .unwrap();
+        // Right selects Lock without touching hardware; A applies it at midpoint.
+        assert!(app.handle_nav(NavAction::Right, false, t0).is_empty());
+        assert!(app.selected_gpu_lock());
+        assert!(!app.gpu_manual);
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, t0),
+            vec![IoCommand::SetGpuClock(1750)]
+        );
+        assert!(app.gpu_manual);
+
+        // Left selects Auto without unlocking; changing row discards it.
+        assert!(app.handle_nav(NavAction::Left, false, t0).is_empty());
+        assert!(!app.selected_gpu_lock());
+        assert!(app.gpu_manual);
+        app.handle_nav(NavAction::Down, false, t0);
+        assert!(app.selected_gpu_lock());
+
+        // Back to GpuClock: select Auto and then switch tab discards it.
+        app.handle_nav(NavAction::Up, false, t0);
+        assert!(app.handle_nav(NavAction::Left, false, t0).is_empty());
+        assert!(!app.selected_gpu_lock());
+        app.handle_nav(NavAction::NextTab, false, t0);
+        assert!(app.selected_gpu_lock());
+        app.handle_nav(NavAction::PrevTab, false, t0);
+
+        // FanMode uses the same select-then-A flow, and touch still applies.
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::FanMode)
+            .unwrap();
+        assert!(app.handle_nav(NavAction::Right, false, t0).is_empty());
+        assert_eq!(app.selected_fan_mode(), FanMode::Quiet);
+        assert_eq!(app.fan_mode, FanMode::Auto);
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, t0),
+            vec![IoCommand::SetFanMode(FanMode::Quiet)]
+        );
+        assert_eq!(
+            app.handle_ui(UiAction::SetFanMode(FanMode::Cool), t0),
+            vec![IoCommand::SetFanMode(FanMode::Cool)]
+        );
+    }
+
+    #[test]
+    fn changing_fan_mode_clears_pending_custom_curve_edit() {
+        let mut app = online();
+        app.apply_fan_state(fan_state("custom", true));
+        app.tab = Tab::Performance;
+        let t0 = Instant::now();
+        app.handle_ui(UiAction::SetFanPoint(0, 20), t0);
+        assert!(app.pending_debounce());
+        assert_eq!(
+            app.handle_ui(UiAction::SetFanMode(FanMode::Quiet), t0),
+            vec![IoCommand::SetFanMode(FanMode::Quiet)]
+        );
+        assert!(!app.pending_debounce());
+        assert!(app.tick(t0 + DEBOUNCE * 2).is_empty());
+        assert_eq!(app.fan_mode, FanMode::Quiet);
+    }
+
+    #[test]
+    fn tick_flushes_only_the_debounce_that_is_due() {
+        let mut app = online();
+        app.apply_fan_state(fan_state("custom", true));
+        app.apply_tuning_state(tuning_state(true, true, true, true));
+        app.tab = Tab::Performance;
+        let t0 = Instant::now();
+        app.handle_ui(UiAction::SetFlat(20), t0);
+        // Fan edit is later, so at t0 + DEBOUNCE only TDP is due.
+        app.handle_ui(
+            UiAction::SetFanPoint(0, 20),
+            t0 + Duration::from_millis(100),
+        );
+        // GPU edit is even later.
+        app.handle_ui(
+            UiAction::NudgeGpuClock(100),
+            t0 + Duration::from_millis(200),
+        );
+        let cmds = app.tick(t0 + DEBOUNCE);
+        assert_eq!(cmds, vec![IoCommand::SetTdp(20)]);
+        assert!(app.pending_debounce());
+        assert!(app.tick(t0 + DEBOUNCE + Duration::from_millis(50)).is_empty());
+        let cmds = app.tick(t0 + Duration::from_millis(600));
+        assert_eq!(
+            cmds,
+            vec![IoCommand::SetCustomFanCurve(app.fan_custom.to_vec())]
+        );
+        assert!(app.pending_debounce());
+        let cmds = app.tick(t0 + Duration::from_millis(700));
+        assert_eq!(cmds, vec![IoCommand::SetGpuClock(1600)]);
+        assert!(!app.pending_debounce());
     }
 
     #[test]

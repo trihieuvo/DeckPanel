@@ -101,15 +101,22 @@ async fn run() -> zbus::Result<()> {
 fn main() {
     let _ = thread::Builder::new()
         .name("deckpanel-agent-battery".into())
-        .spawn(|| {
+        .spawn(|| loop {
             if let Err(error) = zbus::block_on(run_battery_alerts()) {
                 eprintln!("deckpanel-agent: UPower: {error}");
             }
+            // UPower may not be ready yet or may have restarted; retry with a
+            // bounded delay instead of spinning or giving up forever.
+            thread::sleep(upower_reconnect_delay());
         });
     if let Err(error) = zbus::block_on(run()) {
         eprintln!("deckpanel-agent: {error}");
         std::process::exit(1);
     }
+}
+
+fn upower_reconnect_delay() -> Duration {
+    Duration::from_secs(1)
 }
 
 const DE_POWER_MANAGERS: [&str; 3] = [
@@ -119,6 +126,7 @@ const DE_POWER_MANAGERS: [&str; 3] = [
 ];
 const UPOWER_DISPLAY_PATH: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
 const UPOWER_BATTERY_PATH: &str = "/org/freedesktop/UPower/devices/battery_BAT0";
+const UPOWER_TYPE_BATTERY: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BatteryState {
@@ -205,6 +213,14 @@ trait UPowerDevice {
     fn percentage(&self) -> zbus::Result<f64>;
     #[zbus(property)]
     fn state(&self) -> zbus::Result<u32>;
+    #[zbus(property)]
+    fn is_present(&self) -> zbus::Result<bool>;
+    #[zbus(property, name = "Type")]
+    fn device_type(&self) -> zbus::Result<u32>;
+}
+
+fn usable_display_device(present: bool, kind: u32) -> bool {
+    present && kind == UPOWER_TYPE_BATTERY
 }
 
 async fn upower_proxy<'a>(
@@ -223,7 +239,12 @@ async fn find_upower_path(
     conn: &zbus::Connection,
 ) -> zbus::Result<(String, UPowerDeviceProxy<'_>)> {
     let display = upower_proxy(conn, UPOWER_DISPLAY_PATH).await?;
-    if display.percentage().await.is_ok() {
+    // DisplayDevice exists even without a battery; verify IsPresent/Type.
+    let present = display.is_present().await.unwrap_or(false);
+    let kind = display.device_type().await.ok();
+    if kind.is_some_and(|kind| usable_display_device(present, kind))
+        && display.percentage().await.is_ok()
+    {
         return Ok((UPOWER_DISPLAY_PATH.to_owned(), display));
     }
     let battery = upower_proxy(conn, UPOWER_BATTERY_PATH).await?;
@@ -371,6 +392,20 @@ async fn run_battery_alerts() -> zbus::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_device_is_only_used_when_present_battery() {
+        assert!(usable_display_device(true, 2));
+        assert!(!usable_display_device(false, 2));
+        assert!(!usable_display_device(true, 1));
+        assert!(!usable_display_device(true, 0));
+    }
+
+    #[test]
+    fn upower_reconnect_has_a_nonzero_backoff() {
+        assert!(!upower_reconnect_delay().is_zero());
+        assert!(upower_reconnect_delay() <= Duration::from_secs(5));
+    }
 
     #[test]
     fn only_a_press_of_the_quick_access_button_counts() {

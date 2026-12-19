@@ -39,28 +39,85 @@ pub fn fan_safety_floor(temp: u8) -> u8 {
 }
 
 /// Clamps a curve into the safe envelope: temperatures are 30..=95, non-decreasing,
-/// with `85 <= last <= 95`; percentages respect the thermal floor, are non-decreasing
-/// and stay within 0..=100.
+/// with `85 <= last <= 95`; percentages are non-decreasing, stay within
+/// 0..=100, and keep the EC-interpolated curve (endpoints held) at or above
+/// [`fan_safety_floor`] for every integer temperature from 30 to 100 °C.
 pub fn enforce_fan_safety(points: [(u8, u8); 8]) -> [(u8, u8); 8] {
-    let mut out = [(0u8, 0u8); 8];
+    let mut temps = [0u8; 8];
     let mut last_temp = 30u8;
     for (i, (temp, _)) in points.iter().enumerate() {
         let temp = (*temp).clamp(30, 95).max(last_temp);
         last_temp = temp;
-        out[i].0 = temp;
+        temps[i] = temp;
     }
-    out[7].0 = out[7].0.max(85);
+    temps[7] = temps[7].max(85);
 
+    let mut pcts = [0u8; 8];
     let mut last_pct = 0u8;
     for (i, (_, pct)) in points.iter().enumerate() {
         let pct = (*pct)
             .min(100)
-            .max(fan_safety_floor(out[i].0))
+            .max(fan_safety_floor(temps[i]))
             .max(last_pct);
         last_pct = pct;
-        out[i].1 = pct;
+        pcts[i] = pct;
     }
-    out
+    // The last point is held from its temperature through 100 °C, and
+    // 95 °C requires 100 %, so the final point must always be 100 %.
+    pcts[7] = 100;
+
+    // Work backwards: with the right endpoint fixed, raise the left endpoint
+    // until every integer temperature in the segment meets the floor under
+    // linear interpolation. Non-decreasing rounding is exact integer math.
+    for i in (0..7).rev() {
+        let t0 = i32::from(temps[i]);
+        let t1 = i32::from(temps[i + 1]);
+        let p1 = i64::from(pcts[i + 1]);
+        let mut need = i64::from(pcts[i]);
+        if t1 > t0 {
+            let dt = i64::from(t1 - t0);
+            for t in t0..t1 {
+                let floor = i64::from(fan_safety_floor(t as u8));
+                let left = i64::from(t1 - t);
+                let right = i64::from(t - t0);
+                let numerator = floor * dt - right * p1;
+                if numerator > 0 {
+                    let required = (numerator + left - 1) / left;
+                    need = need.max(required);
+                }
+            }
+        }
+        pcts[i] = need.clamp(0, i64::from(pcts[i + 1])) as u8;
+    }
+    // Equal temperatures are evaluated at the shared temperature; keep their
+    // percentages equal so either EC lookup gives the same safe value.
+    for i in (0..7).rev() {
+        if temps[i] == temps[i + 1] {
+            pcts[i] = pcts[i + 1];
+        }
+    }
+
+    std::array::from_fn(|i| (temps[i], pcts[i]))
+}
+
+/// Value of the piecewise-linear EC curve at `temp` °C, holding the first and
+/// last points beyond their temperature range.
+pub fn fan_curve_pct(points: [(u8, u8); 8], temp: u8) -> f32 {
+    if temp <= points[0].0 {
+        return f32::from(points[0].1);
+    }
+    for pair in points.windows(2) {
+        let (t0, p0) = pair[0];
+        let (t1, p1) = pair[1];
+        if temp <= t1 {
+            if t1 == t0 {
+                return f32::from(p1);
+            }
+            let ratio = f32::from(temp - t0) / f32::from(t1 - t0);
+            return f32::from(p0) + f32::from(p1 - p0) * ratio;
+        }
+    }
+    f32::from(points[7].1)
 }
 
 pub fn fan_pct_to_pwm(pct: u8) -> u8 {
@@ -99,8 +156,8 @@ impl FanMode {
     pub fn points(self, custom: [(u8, u8); 8]) -> Option<[(u8, u8); 8]> {
         match self {
             Self::Auto => None,
-            Self::Quiet => Some(fan_points_from_pct(FAN_QUIET_PCT)),
-            Self::Cool => Some(fan_points_from_pct(FAN_COOL_PCT)),
+            Self::Quiet => Some(enforce_fan_safety(fan_points_from_pct(FAN_QUIET_PCT))),
+            Self::Cool => Some(enforce_fan_safety(fan_points_from_pct(FAN_COOL_PCT))),
             Self::Custom => Some(enforce_fan_safety(custom)),
         }
     }
@@ -303,6 +360,21 @@ impl Sysfs {
         let channels = self.fan_channels_or_error(&dir)?;
         Self::disable_channels(&dir, &channels)
     }
+
+    /// Reads the real `pwm*_enable` files: the custom curve counts as enabled
+    /// only when every channel reports `1`.
+    pub fn fan_curve_enabled(&self) -> io::Result<bool> {
+        let dir = self.fan_curve_dir().ok_or_else(Self::missing_fan_dir)?;
+        let channels = self.fan_channels_or_error(&dir)?;
+        let mut enabled = true;
+        for channel in channels {
+            let value = read_trimmed(&dir.join(format!("{channel}_enable")));
+            if value.as_deref() != Some("1") {
+                enabled = false;
+            }
+        }
+        Ok(enabled)
+    }
 }
 
 #[cfg(test)]
@@ -393,18 +465,84 @@ mod tests {
             assert!(curve[i - 1].0 <= curve[i].0);
             assert!(curve[i - 1].1 <= curve[i].1);
         }
-        assert_eq!(curve[0].1, 0);
-        // 72 °C -> 30 %, 82 °C -> 55 %, 88 °C -> 55 %, 91 °C -> 80 %, 96 °C -> 100 %.
+        // The 30 -> 72 °C segment must already reach 30 % at 70 °C.
+        assert_eq!(curve[0].1, 30);
+        // 72 °C -> 30 %, 82 °C -> 55 %, 90-91 °C -> 80 %, 95 °C -> 100 %.
         assert_eq!(curve[1].1, 30);
         assert_eq!(curve[3].1, 55);
-        assert_eq!(curve[4].1, 55);
+        assert_eq!(curve[4].1, 80);
         assert_eq!(curve[5].1, 80);
         assert_eq!(curve[6].1, 100);
 
         let low = enforce_fan_safety([(10, 0); 8]);
         assert_eq!(low[0].0, 30);
         assert_eq!(low[7].0, 85);
-        assert_eq!(low[7].1, 55);
+        // Held from 85 °C through 100 °C, and 95 °C requires 100 %.
+        assert_eq!(low[7].1, 100);
+
+        // Every integer temperature from 30 to 100 °C meets the floor.
+        for temp in 30..=100u8 {
+            let value = fan_curve_pct(curve, temp);
+            let floor = fan_safety_floor(temp);
+            assert!(
+                value + 1e-4 >= f32::from(floor),
+                "{temp} °C: {value} < {floor} (curve {curve:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn safety_floors_every_temperature_on_an_interpolated_held_curve() {
+        // Regression: seven points at 69 °C/0 % and one at 85 °C/55 % used to
+        // leave 70-84 °C and 90-100 °C below the hard floor.
+        let raw = [
+            (69, 0),
+            (69, 0),
+            (69, 0),
+            (69, 0),
+            (69, 0),
+            (69, 0),
+            (69, 0),
+            (85, 55),
+        ];
+        let curve = enforce_fan_safety(raw);
+        assert_eq!(curve, enforce_fan_safety(curve));
+        for temp in 30..=100u8 {
+            let value = fan_curve_pct(curve, temp);
+            let floor = fan_safety_floor(temp);
+            assert!(
+                value + 1e-4 >= f32::from(floor),
+                "{temp} °C: {value} < {floor} (curve {curve:?})"
+            );
+            if temp >= 95 {
+                assert!(value >= 99.99, "{temp} °C: {value}");
+            }
+        }
+        assert_eq!(curve[7].1, 100);
+    }
+
+    #[test]
+    fn safety_floors_are_checked_across_random_curves() {
+        for seed in 0u32..200 {
+            let mut value = seed.wrapping_mul(2654435761);
+            let mut next = || {
+                value = value.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((value >> 16) % 96) as u8
+            };
+            let raw = std::array::from_fn(|_| (next(), next()));
+            let curve = enforce_fan_safety(raw);
+            for temp in 30..=100u8 {
+                let floor = f32::from(fan_safety_floor(temp));
+                assert!(
+                    fan_curve_pct(curve, temp) + 1e-4 >= floor,
+                    "seed {seed} temp {temp} curve {curve:?}"
+                );
+            }
+            for i in 1..8 {
+                assert!(curve[i - 1].0 <= curve[i].0);
+                assert!(curve[i - 1].1 <= curve[i].1);
+            }
+        }
     }
 
     #[test]
@@ -487,6 +625,19 @@ mod tests {
         let sysfs = Sysfs::new(&tmp.path);
         assert!(sysfs.set_fan_curve(default_fan_custom_points()).is_err());
         assert_eq!(read_enable(&tmp.path, "pwm1"), "3");
+    }
+
+    #[test]
+    fn fan_curve_enabled_reads_real_enable_files() {
+        let tmp = TempDir::new("enabled");
+        make_fan_tree(&tmp.path);
+        let sysfs = Sysfs::new(&tmp.path);
+        assert!(!sysfs.fan_curve_enabled().unwrap());
+        sysfs.set_fan_curve(default_fan_custom_points()).unwrap();
+        assert!(sysfs.fan_curve_enabled().unwrap());
+        // Firmware or another tool can disable one channel behind our back.
+        write_file(&tmp.path.join("class/hwmon/hwmon7/pwm2_enable"), "2\n");
+        assert!(!sysfs.fan_curve_enabled().unwrap());
     }
 
     #[test]

@@ -100,10 +100,7 @@ struct Output {
 
 impl Output {
     fn current_mode(&self) -> Option<&Mode> {
-        self.modes
-            .iter()
-            .find(|mode| mode.current)
-            .or_else(|| self.modes.first())
+        self.modes.iter().find(|mode| mode.current)
     }
 }
 
@@ -204,21 +201,21 @@ fn parse_outputs(output: &str) -> Vec<Output> {
 }
 
 fn choose_output<'a>(outputs: &'a [Output], preferred: Option<&str>) -> Option<&'a Output> {
+    // Only an enabled output with an actual current mode is usable; a docked
+    // handheld may leave the built-in eDP present but disabled.
+    let eligible = || {
+        outputs
+            .iter()
+            .filter(|output| output.enabled && output.current_mode().is_some())
+    };
     if let Some(name) = preferred
-        && let Some(output) = outputs.iter().find(|output| output.name == name)
+        && let Some(output) = eligible().find(|output| output.name == name)
     {
         return Some(output);
     }
-    outputs
-        .iter()
-        .find(|output| is_builtin(&output.name) && output.current_mode().is_some())
-        .or_else(|| {
-            outputs
-                .iter()
-                .find(|output| output.enabled && output.current_mode().is_some())
-        })
-        .or_else(|| outputs.iter().find(|output| output.current_mode().is_some()))
-        .or_else(|| outputs.first())
+    eligible()
+        .find(|output| is_builtin(&output.name))
+        .or_else(|| eligible().next())
 }
 
 fn hz_range(hz: u32) -> Option<(f32, f32)> {
@@ -544,6 +541,40 @@ mod tests {
         let mut failing = FakeDisplayBackend::new();
         failing.fail_refresh("mode bận");
         assert_eq!(failing.set_refresh_rate(60).unwrap_err(), "mode bận");
+    }
+
+    #[test]
+    fn docked_disabled_edp_is_ignored_and_current_mode_never_falls_back() {
+        let sample = "\
+Output: 1 DP-2 dock
+\tenabled
+\tconnected
+\tModes: 1:1920x1080@60.00*  2:1920x1080@120.00
+Output: 2 eDP-1 panel
+\tconnected
+\tModes: 27:1920x1080@120.00  36:1600x900@119.95
+";
+        let outputs = parse_outputs(sample);
+        let edp = outputs.iter().find(|o| o.name == "eDP-1").unwrap();
+        assert!(edp.current_mode().is_none());
+        assert_eq!(choose_output(&outputs, None).unwrap().name, "DP-2");
+        // Even preferring the disabled panel cannot select it.
+        assert_eq!(choose_output(&outputs, Some("eDP-1")).unwrap().name, "DP-2");
+        let state = parse_display_state(sample, None);
+        assert_eq!(state.output, "DP-2");
+        assert_eq!(state.resolution, "1920x1080");
+        assert_eq!(state.current_hz, Some(60.0));
+    }
+
+    #[test]
+    fn no_enabled_current_output_is_unavailable() {
+        let sample = "\
+Output: 2 eDP-1 panel
+\tconnected
+\tModes: 27:1920x1080@120.00
+";
+        assert!(choose_output(&parse_outputs(sample), None).is_none());
+        assert_eq!(parse_display_state(sample, None), DisplayState::default());
     }
 
     #[test]

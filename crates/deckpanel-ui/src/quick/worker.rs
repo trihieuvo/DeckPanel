@@ -477,7 +477,8 @@ impl Worker {
             if let Some(until) = self.suppress_volume_until
                 && now < until
             {
-                self.refresh_audio_meta(false);
+                // Defer the whole audio read (wpctl get-volume/status/get-volume
+                // for the mic) until after the user's adjustment window.
                 self.volume_read_due = Some(until);
             } else {
                 self.volume_read_due = None;

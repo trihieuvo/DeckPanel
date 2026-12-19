@@ -36,12 +36,14 @@ impl KdeDesktopActions {
     default_path = "/VirtualKeyboard"
 )]
 trait VirtualKeyboard {
-    #[zbus(property)]
+    // KWin's VirtualKeyboard interface uses camelCase member names.
+    #[zbus(property, name = "available")]
     fn available(&self) -> zbus::Result<bool>;
-    #[zbus(property)]
+    #[zbus(property, name = "active")]
     fn active(&self) -> zbus::Result<bool>;
-    #[zbus(property)]
+    #[zbus(property, name = "active")]
     fn set_active(&self, active: bool) -> zbus::Result<()>;
+    #[zbus(name = "forceActivate")]
     fn force_activate(&self) -> zbus::Result<()>;
 }
 
@@ -152,6 +154,23 @@ pub fn run(action: PostCloseAction, actions: &mut dyn DesktopActions) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_keyboard_proxy_uses_kwin_camel_case_names() {
+        // KWin introspected with `busctl --user introspect org.kde.KWin
+        // /VirtualKeyboard` exposes `available`, `active`, `forceActivate`
+        // (camelCase), not zbus's default PascalCase conversion.
+        let source = include_str!("desktop.rs");
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production section");
+        assert!(production.contains("interface = \"org.kde.kwin.VirtualKeyboard\""));
+        assert!(production.contains("name = \"available\""));
+        assert!(production.contains("name = \"active\""));
+        assert!(production.contains("name = \"forceActivate\""));
+        assert_eq!(2, production.matches("name = \"active\"").count());
+    }
 
     #[test]
     fn fake_desktop_records_actions_without_touching_desktop() {

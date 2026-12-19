@@ -24,6 +24,7 @@ pub enum Message {
     AcPolicy(AcPolicyDto),
     TuningState(TuningStateDto),
     DaemonError(String),
+    DaemonNotice(String),
     Telemetry(Telemetry),
     UPowerBattery(Option<BatteryReading>),
     QuickState(QuickSnapshot),
