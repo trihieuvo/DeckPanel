@@ -119,3 +119,7 @@ Một dòng `Row::Power` ở cuối bảng (sau Screen): `Ngủ | Khởi động
 - Tắt/khởi động lại qua logind không qua hộp thoại của KDE: tài liệu chưa lưu sẽ mất.
 - **Không bao giờ gọi logind thật khi thử:** daemon dùng backend giả khi `--session-bus` hoặc `--sysfs-root != /sys`;
   giao diện cũng không gửi lệnh nguồn tới daemon khi `--sysfs-root != /sys` mà không có `--session-bus`.
+
+## 7 tính năng tiếp theo
+
+Thiết kế chi tiết: [THIET-KE-7-TINH-NANG.md](THIET-KE-7-TINH-NANG.md). Làm theo thứ tự gói G1..G7.
