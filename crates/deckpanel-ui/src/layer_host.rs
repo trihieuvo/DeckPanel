@@ -12,7 +12,6 @@
 
 use std::{
     collections::HashSet,
-    future::Future,
     pin::Pin,
     sync::{
         Arc,
@@ -22,7 +21,6 @@ use std::{
     time::Instant,
 };
 
-use futures_util::FutureExt;
 use iced_core::{
     Color, Event as IcedEvent, Point, Size, clipboard as core_clipboard, keyboard, mouse, touch,
     widget::operation,
@@ -259,14 +257,38 @@ impl KeyRepeatTracker {
 /// Computes the surface-level geometry matching the active renderer backend.
 pub fn initial_surface_layout(prefers_gpu: bool) -> (u32, (i32, i32, i32, i32)) {
     if prefers_gpu {
-        let width = (theme::PANEL_WIDTH + theme::SHADOW_PAD_LEFT + theme::SHADOW_PAD_RIGHT) as u32;
         // Shadow apron already occupies the 24px margin on top/right/bottom.
-        (width, (0, 0, 0, 0))
+        (theme::LAYER_SURFACE_WIDTH, (0, 0, 0, 0))
     } else {
         (
             theme::PANEL_WIDTH as u32,
             (theme::LAYER_MARGIN, theme::LAYER_MARGIN, theme::LAYER_MARGIN, 0),
         )
+    }
+}
+
+/// Computes `(physical_size, effective_scale)` for the layer surface.
+/// Uses `round` when `wp_viewporter` supports fractional scales; otherwise
+/// falls back to the nearest integer buffer scale (`>= 1`).
+fn compute_viewport_metrics(
+    width: u32,
+    height: u32,
+    scale: f64,
+    has_viewport: bool,
+) -> (Size<u32>, f64) {
+    if has_viewport {
+        let physical = Size::new(
+            (width as f64 * scale).round().max(1.0) as u32,
+            (height as f64 * scale).round().max(1.0) as u32,
+        );
+        (physical, scale)
+    } else {
+        let int_scale = scale.round().max(1.0) as u32;
+        let physical = Size::new(
+            width.saturating_mul(int_scale).max(1),
+            height.saturating_mul(int_scale).max(1),
+        );
+        (physical, int_scale as f64)
     }
 }
 
@@ -634,11 +656,6 @@ where
     }
 }
 
-enum HostState<C> {
-    None,
-    Ready(Box<C>),
-}
-
 type HostAction = Action<crate::message::Message>;
 type HostRuntime<E> = Runtime<E, LayerProxy<HostAction>, HostAction>;
 
@@ -655,6 +672,7 @@ where
     renderer: Option<LayerRenderer>,
     surface: Option<<LayerCompositor as iced_graphics::Compositor>::Surface>,
     wpviewport: Option<WpViewport>,
+    last_buffer_scale: Option<i32>,
     iced_id: IcedId,
     layer_id: Option<LayerShellId>,
     window_size: Size<u32>,
@@ -663,6 +681,8 @@ where
     viewport: Viewport,
     ui_cache: Option<user_interface::Cache>,
     cursor_pos: Option<Point>,
+    mouse_on_surface: bool,
+    active_touches: HashSet<u64>,
     modifiers: ModifiersState,
     mouse_interaction: mouse::Interaction,
     effects: Option<WaylandEffects>,
@@ -675,6 +695,7 @@ where
     touch_tracker: TouchGestureTracker,
     is_gpu: bool,
     configured_layout_for_gpu: bool,
+    init_failed: bool,
 }
 
 impl<P> HostContext<P>
@@ -682,19 +703,20 @@ where
     P: IcedProgram<Message = crate::message::Message, Renderer = LayerRenderer, Theme = iced::Theme>
         + 'static,
 {
-    fn sync_viewport(&mut self, width: u32, height: u32, scale: f64) {
+    fn sync_viewport(&mut self, width: u32, height: u32, scale: f64, wl_surface: &WlSurface) {
         self.window_size = Size::new(width, height);
-        self.scale_factor = scale;
-        let physical = Size::new(
-            (width as f64 * scale).ceil() as u32,
-            (height as f64 * scale).ceil() as u32,
-        );
-        self.viewport = Viewport::with_physical_size(physical, scale as f32);
-        if let Some(vp) = &self.wpviewport
-            && width != 0
-            && height != 0
-        {
+        let has_viewport = self.wpviewport.is_some();
+        let (physical, eff_scale) = compute_viewport_metrics(width, height, scale, has_viewport);
+        self.scale_factor = eff_scale;
+        self.viewport = Viewport::with_physical_size(physical, eff_scale as f32);
+        if let Some(vp) = &self.wpviewport {
             vp.set_destination(width as i32, height as i32);
+        } else {
+            let int_scale = eff_scale as i32;
+            if self.last_buffer_scale != Some(int_scale) && wl_surface.version() >= 3 {
+                self.last_buffer_scale = Some(int_scale);
+                wl_surface.set_buffer_scale(int_scale);
+            }
         }
     }
 
@@ -841,6 +863,9 @@ where
         };
         let (width, height) = ls_win.get_size();
         let scale = ls_win.scale_float();
+        if width == 0 || height == 0 || scale <= 0.0 || !scale.is_finite() {
+            return;
+        }
         let wl_surface = ls_win.get_wlsurface().clone();
 
         if self.layer_id.is_none() {
@@ -858,7 +883,7 @@ where
             }
         }
 
-        self.sync_viewport(width, height, scale);
+        self.sync_viewport(width, height, scale, &wl_surface);
 
         let Some(comp) = self.compositor.as_mut() else {
             return;
@@ -882,7 +907,7 @@ where
             comp.configure_surface(surface, physical.width, physical.height);
         }
 
-        let cursor = if ev.is_mouse_surface(lid) {
+        let cursor = if ev.is_mouse_surface(lid) || !self.active_touches.is_empty() {
             self.cursor_pos
                 .map(mouse::Cursor::Available)
                 .unwrap_or(mouse::Cursor::Unavailable)
@@ -1053,10 +1078,11 @@ where
                 for event in events {
                     match event {
                         IcedEvent::Touch(touch::Event::FingerPressed { id, position }) => {
+                            let touch_cursor = mouse::Cursor::Available(position);
                             crate::ui::clear_slider_touch_press();
                             let (ui_state, _) = ui.update(
                                 std::slice::from_ref(&event),
-                                cursor,
+                                touch_cursor,
                                 renderer,
                                 &mut NoopClipboard,
                                 &mut self.messages,
@@ -1068,11 +1094,12 @@ where
                                 .on_press(id.0, position.x, position.y, in_scroll, on_slider);
                         }
                         IcedEvent::Touch(touch::Event::FingerMoved { id, position }) => {
+                            let touch_cursor = mouse::Cursor::Available(position);
                             match self.touch_tracker.on_move(id.0, position.x, position.y) {
                                 TouchDecision::Passthrough => {
                                     let (ui_state, _) = ui.update(
                                         std::slice::from_ref(&event),
-                                        cursor,
+                                        touch_cursor,
                                         renderer,
                                         &mut NoopClipboard,
                                         &mut self.messages,
@@ -1093,7 +1120,7 @@ where
                                     });
                                     let (ui_state, _) = ui.update(
                                         &[cancel_ev],
-                                        cursor,
+                                        touch_cursor,
                                         renderer,
                                         &mut NoopClipboard,
                                         &mut self.messages,
@@ -1116,7 +1143,7 @@ where
                                     });
                                     let (ui_state, _) = ui.update(
                                         &[cancel_ev],
-                                        cursor,
+                                        touch_cursor,
                                         renderer,
                                         &mut NoopClipboard,
                                         &mut self.messages,
@@ -1130,8 +1157,9 @@ where
                                 TouchDecision::ScrollEnd { .. } => {}
                             }
                         }
-                        IcedEvent::Touch(touch::Event::FingerLifted { id, .. })
-                        | IcedEvent::Touch(touch::Event::FingerLost { id, .. }) => {
+                        IcedEvent::Touch(touch::Event::FingerLifted { id, position })
+                        | IcedEvent::Touch(touch::Event::FingerLost { id, position }) => {
+                            let touch_cursor = mouse::Cursor::Available(position);
                             let is_cancel = matches!(
                                 event,
                                 IcedEvent::Touch(touch::Event::FingerLost { .. })
@@ -1140,7 +1168,7 @@ where
                                 TouchDecision::Passthrough => {
                                     let (ui_state, _) = ui.update(
                                         std::slice::from_ref(&event),
-                                        cursor,
+                                        touch_cursor,
                                         renderer,
                                         &mut NoopClipboard,
                                         &mut self.messages,
@@ -1156,6 +1184,12 @@ where
                                     }
                                 }
                                 _ => {}
+                            }
+                            self.active_touches.remove(&id.0);
+                            let has_mouse = self.mouse_on_surface
+                                || self.layer_id.is_some_and(|lid| ev.is_mouse_surface(lid));
+                            if self.active_touches.is_empty() && !has_mouse {
+                                self.cursor_pos = None;
                             }
                         }
                         other => {
@@ -1218,7 +1252,10 @@ where
 
         let Some(event) = (match msg {
             DM::MouseLeave => {
-                self.cursor_pos = None;
+                self.mouse_on_surface = false;
+                if self.active_touches.is_empty() {
+                    self.cursor_pos = None;
+                }
                 Some(IcedEvent::Mouse(mouse::Event::CursorLeft))
             }
             DM::MouseEnter {
@@ -1226,6 +1263,7 @@ where
                 surface_y,
                 ..
             } => {
+                self.mouse_on_surface = true;
                 self.cursor_pos = Some(Point::new(*surface_x as f32, *surface_y as f32));
                 Some(IcedEvent::Mouse(mouse::Event::CursorEntered))
             }
@@ -1235,6 +1273,7 @@ where
                 ..
             } => {
                 let pos = Point::new(*surface_x as f32, *surface_y as f32);
+                self.mouse_on_surface = true;
                 self.cursor_pos = Some(pos);
                 Some(IcedEvent::Mouse(mouse::Event::CursorMoved { position: pos }))
             }
@@ -1270,6 +1309,7 @@ where
             .map(|delta| IcedEvent::Mouse(mouse::Event::WheelScrolled { delta })),
             DM::TouchDown { id, x, y, .. } => {
                 let pos = Point::new(*x as f32, *y as f32);
+                self.active_touches.insert(*id as u64);
                 self.cursor_pos = Some(pos);
                 Some(IcedEvent::Touch(touch::Event::FingerPressed {
                     id: touch::Finger(*id as u64),
@@ -1278,6 +1318,7 @@ where
             }
             DM::TouchMotion { id, x, y, .. } => {
                 let pos = Point::new(*x as f32, *y as f32);
+                self.active_touches.insert(*id as u64);
                 self.cursor_pos = Some(pos);
                 Some(IcedEvent::Touch(touch::Event::FingerMoved {
                     id: touch::Finger(*id as u64),
@@ -1286,7 +1327,6 @@ where
             }
             DM::TouchUp { id, x, y, .. } => {
                 let pos = Point::new(*x as f32, *y as f32);
-                self.cursor_pos = Some(pos);
                 Some(IcedEvent::Touch(touch::Event::FingerLifted {
                     id: touch::Finger(*id as u64),
                     position: pos,
@@ -1357,6 +1397,9 @@ where
             }
             DM::Unfocus => {
                 self.key_repeat.clear();
+                self.active_touches.clear();
+                self.mouse_on_surface = false;
+                self.cursor_pos = None;
                 if self.touch_tracker.is_scrolling() {
                     self.messages.push(crate::message::Message::TouchCancel);
                 }
@@ -1371,23 +1414,26 @@ where
         self.iced_events.push(event);
     }
 
-    async fn init_compositor(
-        mut self,
+    fn init_compositor(
+        &mut self,
         window: Arc<WindowWrapper>,
         display: layershellev::DisplayWrapper,
-    ) -> Self {
+    ) -> Result<(), String> {
         let shell = Shell::new(self.proxy.clone());
-        let compositor =
-            LayerCompositor::new(self.compositor_settings, display, window, shell)
-                .await
-                .expect("cannot create iced compositor (neither wgpu nor tiny-skia)");
+        let settings = self.compositor_settings;
+        let compositor = self
+            .runtime
+            .block_on(LayerCompositor::new(settings, display, window, shell))
+            .map_err(|err| {
+                format!("cannot create iced compositor (neither wgpu nor tiny-skia): {err}")
+            })?;
         let info = compositor.information();
         let is_gpu = info.backend != "tiny-skia";
         self.is_gpu = is_gpu;
         self.renderer = Some(compositor.create_renderer());
         self.compositor = Some(compositor);
         self.report_render_caps(true);
-        self
+        Ok(())
     }
 }
 
@@ -1484,7 +1530,7 @@ where
         vsync: true,
     };
 
-    let ctx = HostContext {
+    let mut ctx = HostContext {
         application,
         runtime,
         proxy,
@@ -1493,6 +1539,7 @@ where
         renderer: None,
         surface: None,
         wpviewport: None,
+        last_buffer_scale: None,
         iced_id: IcedId::unique(),
         layer_id: None,
         window_size: Size::new(init_width, 0),
@@ -1501,6 +1548,8 @@ where
         viewport: Viewport::with_physical_size(Size::new(init_width, 1), 1.0),
         ui_cache: None,
         cursor_pos: None,
+        mouse_on_surface: false,
+        active_touches: HashSet::new(),
         modifiers: ModifiersState::default(),
         mouse_interaction: mouse::Interaction::None,
         effects: None,
@@ -1513,73 +1562,73 @@ where
         touch_tracker: TouchGestureTracker::new(),
         is_gpu: prefers_gpu,
         configured_layout_for_gpu: prefers_gpu,
+        init_failed: false,
     };
 
-    let mut host_state = HostState::Ready(Box::new(ctx));
+    let init_error: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let init_error_cb = init_error.clone();
 
-    ev.running_with_proxy(receiver, move |event, ev, lid| {
+    let loop_result = ev.running_with_proxy(receiver, move |event, ev, lid| {
         let mut ret = ReturnData::None;
-        let mut should_exit = false;
+        let mut should_exit = ctx.init_failed;
 
         match event {
             LayerShellEvent::InitRequest => {
                 ret = ReturnData::RequestBind;
             }
             LayerShellEvent::BindProvide(globals, qh) => {
-                if let HostState::Ready(ctx) = &mut host_state {
-                    let compositor = globals
-                        .bind::<WlCompositor, _, _>(qh, 1..=1, ())
-                        .expect("could not bind wl_compositor");
-                    ctx.effects = Some(WaylandEffects::bind(globals, qh, compositor));
+                match globals.bind::<WlCompositor, _, _>(qh, 1..=1, ()) {
+                    Ok(compositor) => {
+                        ctx.effects = Some(WaylandEffects::bind(globals, qh, compositor));
+                    }
+                    Err(err) => {
+                        if let Ok(mut slot) = init_error_cb.lock() {
+                            *slot = Some(format!("could not bind wl_compositor: {err}"));
+                        }
+                        ctx.init_failed = true;
+                        should_exit = true;
+                    }
                 }
             }
             LayerShellEvent::RequestMessages(ref msg) => {
-                if matches!(msg, layershellev::DispatchMessage::RequestRefresh { .. }) {
-                    // Initialize compositor synchronously once on first refresh so
-                    // async wgpu adapter/device futures can never stall on a noop waker.
-                    if let HostState::Ready(ctx) = &host_state
-                        && ctx.compositor.is_none()
+                if ctx.init_failed {
+                    should_exit = true;
+                } else if matches!(msg, layershellev::DispatchMessage::RequestRefresh { .. }) {
+                    // Initialize compositor using the runtime executor (parks properly
+                    // instead of busy-spinning on a noop waker).
+                    if ctx.compositor.is_none()
                         && let Some(ls_win) = lid.and_then(|id| ev.get_unit_with_id(id))
                     {
                         let wrapper = Arc::new(ls_win.gen_wrapper());
                         let display = ev.display_wrapper();
-                        if let HostState::Ready(ctx) =
-                            std::mem::replace(&mut host_state, HostState::None)
-                        {
-                            let mut fut = ctx.init_compositor(wrapper, display).boxed_local();
-                            let waker = futures_util::task::noop_waker();
-                            let mut cx = TaskContext::from_waker(&waker);
-                            let mut ready = loop {
-                                match Future::poll(fut.as_mut(), &mut cx) {
-                                    Poll::Ready(done) => break done,
-                                    Poll::Pending => std::thread::yield_now(),
+                        match ctx.init_compositor(wrapper, display) {
+                            Ok(()) => {
+                                if let Some(id) = lid {
+                                    ctx.handle_refresh(ev, id);
                                 }
-                            };
-                            if let Some(id) = lid {
-                                ready.handle_refresh(ev, id);
                             }
-                            host_state = HostState::Ready(Box::new(ready));
+                            Err(err) => {
+                                if let Ok(mut slot) = init_error_cb.lock() {
+                                    *slot = Some(err);
+                                }
+                                ctx.init_failed = true;
+                                should_exit = true;
+                            }
                         }
-                    } else if let HostState::Ready(ctx) = &mut host_state
-                        && let Some(id) = lid
-                    {
+                    } else if let Some(id) = lid {
                         ctx.handle_refresh(ev, id);
                     }
                 } else if matches!(msg, layershellev::DispatchMessage::Closed) {
                     should_exit = true;
-                } else if let HostState::Ready(ctx) = &mut host_state {
+                } else {
                     ctx.handle_window_message(msg);
                 }
             }
-            LayerShellEvent::UserEvent(action) => {
-                if let HostState::Ready(ctx) = &mut host_state {
-                    ctx.handle_action(ev, action, &mut should_exit);
-                }
+            LayerShellEvent::UserEvent(action) if !ctx.init_failed => {
+                ctx.handle_action(ev, action, &mut should_exit);
             }
-            LayerShellEvent::NormalDispatch => {
-                if let HostState::Ready(ctx) = &mut host_state {
-                    ctx.handle_normal_dispatch(ev);
-                }
+            LayerShellEvent::NormalDispatch if !ctx.init_failed => {
+                ctx.handle_normal_dispatch(ev);
             }
             _ => {}
         }
@@ -1589,8 +1638,11 @@ where
         } else {
             ret
         }
-    })
-    .map_err(|err| format!("layer-shell event loop error: {err}"))
+    });
+    if let Some(err) = init_error.lock().ok().and_then(|mut slot| slot.take()) {
+        return Err(err);
+    }
+    loop_result.map_err(|err| format!("layer-shell event loop error: {err}"))
 }
 
 fn map_modifiers(m: ModifiersState) -> keyboard::Modifiers {
@@ -1753,5 +1805,20 @@ mod tests {
         assert!(!rect.contains(rect.x + 100.0, 60.0)); // header
         assert!(!rect.contains(rect.x + 100.0, 680.0)); // footer
         assert!(rect.contains(rect.x + 100.0, 360.0)); // body
+    }
+
+    #[test]
+    fn compute_viewport_metrics_rounds_fractional_and_snaps_without_viewport() {
+        let (phys, scale) = compute_viewport_metrics(629, 721, 1.25, true);
+        assert_eq!(phys, Size::new(786, 901));
+        assert_eq!(scale, 1.25);
+
+        let (phys_no_vp, scale_no_vp) = compute_viewport_metrics(628, 720, 1.25, false);
+        assert_eq!(phys_no_vp, Size::new(628, 720));
+        assert_eq!(scale_no_vp, 1.0);
+
+        let (phys_no_vp_2x, scale_no_vp_2x) = compute_viewport_metrics(628, 720, 1.75, false);
+        assert_eq!(phys_no_vp_2x, Size::new(1256, 1440));
+        assert_eq!(scale_no_vp_2x, 2.0);
     }
 }

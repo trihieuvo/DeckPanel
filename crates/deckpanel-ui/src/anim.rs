@@ -283,12 +283,14 @@ impl SmoothScroll {
             self.current = self.spring.value.clamp(0.0, max);
             if !active || (self.current - self.target).abs() <= 0.4 {
                 self.current = self.target.clamp(0.0, max);
+                self.target = self.current;
                 self.spring.snap_to(self.current);
                 return false;
             }
             true
         } else {
             self.current = self.target.clamp(0.0, max);
+            self.target = self.current;
             self.spring.snap_to(self.current);
             false
         }
@@ -571,6 +573,30 @@ mod tests {
         }
         assert!((sc.current - 500.0).abs() < 1.0);
         assert!(max_seen <= 500.5, "critically damped scroll bounced: {max_seen}");
+    }
+
+    #[test]
+    fn smooth_scroll_step_syncs_target_when_clamping_to_bounds() {
+        let mut sc = SmoothScroll::new();
+        sc.sync_viewport(0.0, 1000.0, 400.0);
+        sc.scroll_to(580.0);
+        // Simulate content shrinking below the previous scroll target.
+        sc.content_height = 600.0; // max_offset() == 200.0
+        for _ in 0..60 {
+            if !sc.step(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert_eq!(sc.current, 200.0);
+        assert_eq!(sc.target, sc.current);
+        assert!(!sc.is_animating());
+
+        // Also cover the non-spring settle branch when target barely exceeds max.
+        sc.target = 200.2;
+        assert!(!sc.step(1.0 / 60.0));
+        assert_eq!(sc.current, 200.0);
+        assert_eq!(sc.target, sc.current);
+        assert!(!sc.is_animating());
     }
 
     #[test]

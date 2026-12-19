@@ -180,7 +180,9 @@ pub const WARN_BORDER: Color = rgba(255, 190, 92, 0.48);
 pub const DANGER: Color = rgba(255, 107, 122, 1.0); // #ff6b7a
 pub const DANGER_SOFT: Color = rgba(255, 107, 122, 0.22);
 pub const DANGER_SOFT_HOVER: Color = rgba(255, 107, 122, 0.32);
+pub const DANGER_SOFT_ACTIVE: Color = rgba(255, 107, 122, 0.36);
 pub const DANGER_BORDER: Color = rgba(255, 107, 122, 0.46);
+pub const DANGER_BORDER_ACTIVE: Color = rgba(255, 152, 162, 0.96);
 
 pub const SCROLL_THUMB: Color = rgba(255, 255, 255, 0.22);
 pub const SCROLL_THUMB_HOVER: Color = rgba(255, 255, 255, 0.34);
@@ -275,7 +277,8 @@ pub fn card_bg_t(focus_t: f32) -> Background {
 }
 
 pub fn edge_fade_style(top: bool, opacity: f32, blur_active: bool) -> impl Fn(&Theme) -> container::Style {
-    let a = opacity.clamp(0.0, 1.0) * if blur_active { 0.84 } else { 0.90 };
+    // Keep the overlay subtle so it does not double-darken the translucent glass sheet.
+    let a = opacity.clamp(0.0, 1.0) * if blur_active { 0.36 } else { 0.44 };
     let base = if top { SHELL_TOP } else { SHELL_BOT };
     let solid = Color::from_rgba(base.r, base.g, base.b, a);
     let clear = Color::from_rgba(base.r, base.g, base.b, 0.0);
@@ -359,6 +362,57 @@ pub fn card_style_animated(focus_t: f32, is_gpu: bool) -> impl Fn(&Theme) -> con
         shadow,
         text_color: Some(TEXT_PRIMARY),
         ..container::Style::default()
+    }
+}
+
+pub fn card_button_style(
+    focus_t: f32,
+    is_gpu: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    let base_t = focus_t.clamp(0.0, 1.0);
+    move |_theme, status| {
+        let (t, border_color, shadow_t) = match status {
+            button::Status::Pressed => (
+                (base_t * 0.4).clamp(0.0, 1.0),
+                crate::anim::lerp_color(RIM_CARD, ACCENT_BORDER, base_t.max(0.55)),
+                base_t * 0.3,
+            ),
+            button::Status::Hovered => (
+                base_t.max(0.32),
+                crate::anim::lerp_color(RIM_CARD, ACCENT_BORDER, base_t.max(0.45)),
+                base_t.max(0.25),
+            ),
+            button::Status::Active | button::Status::Disabled => (
+                base_t,
+                crate::anim::lerp_color(RIM_CARD, ACCENT_BORDER, base_t),
+                base_t,
+            ),
+        };
+        let shadow = if is_gpu && shadow_t > 0.02 {
+            Shadow {
+                color: Color::from_rgba(
+                    FOCUS_SHADOW_GPU.color.r,
+                    FOCUS_SHADOW_GPU.color.g,
+                    FOCUS_SHADOW_GPU.color.b,
+                    FOCUS_SHADOW_GPU.color.a * shadow_t,
+                ),
+                offset: Vector::new(0.0, FOCUS_SHADOW_GPU.offset.y * shadow_t),
+                blur_radius: FOCUS_SHADOW_GPU.blur_radius * shadow_t,
+            }
+        } else {
+            Shadow::default()
+        };
+        button::Style {
+            background: Some(card_bg_t(t)),
+            text_color: TEXT_PRIMARY,
+            border: Border {
+                color: border_color,
+                width: 1.5,
+                radius: RADIUS_CARD.into(),
+            },
+            shadow,
+            snap: true,
+        }
     }
 }
 
@@ -578,12 +632,19 @@ pub fn pill_button_style(
                 ButtonKind::Danger => {
                     let bg = if pressed {
                         rgba(255, 107, 122, 0.16)
+                    } else if active_ring {
+                        DANGER_SOFT_ACTIVE
                     } else if hovered {
                         DANGER_SOFT_HOVER
                     } else {
                         DANGER_SOFT
                     };
-                    (bg, DANGER_BORDER, DANGER)
+                    let border_color = if active_ring {
+                        DANGER_BORDER_ACTIVE
+                    } else {
+                        DANGER_BORDER
+                    };
+                    (bg, border_color, DANGER)
                 }
                 ButtonKind::Ghost => {
                     let bg = if pressed {
@@ -695,16 +756,6 @@ pub fn rail_icon_btn_style(danger: bool) -> impl Fn(&Theme, button::Status) -> b
             shadow: Shadow::default(),
             snap: true,
         }
-    }
-}
-
-pub fn transparent_button_style(_theme: &Theme, _status: button::Status) -> button::Style {
-    button::Style {
-        background: None,
-        text_color: TEXT_PRIMARY,
-        border: Border::default(),
-        shadow: Shadow::default(),
-        snap: true,
     }
 }
 

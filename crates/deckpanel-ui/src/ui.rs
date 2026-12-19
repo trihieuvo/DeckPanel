@@ -247,6 +247,14 @@ impl Default for Ui {
 
 impl Ui {
     pub fn new() -> Self {
+        Self::new_with_gpu(false)
+    }
+
+    pub fn new_layer_shell() -> Self {
+        Self::new_with_gpu(layer_host::prefers_gpu_backend())
+    }
+
+    fn new_with_gpu(is_gpu: bool) -> Self {
         let mut app = App::new();
         if let Some(config) = runtime::try_get() {
             app.lang = config.lang;
@@ -255,7 +263,6 @@ impl Ui {
             app.power_allowed =
                 runtime::power_actions_allowed(config.use_session_bus, &config.sysfs_root);
         }
-        let is_gpu = layer_host::prefers_gpu_backend();
         let mut anim = UiAnim::new(is_gpu);
         anim.start_entrance();
         Self {
@@ -753,6 +760,23 @@ fn card_head<'a>(kind: Icon, icon_color: Color, title: &'a str, trailing: Option
     r.into()
 }
 
+fn focus_bar<'a>(t: f32) -> El<'a> {
+    container(
+        container(space())
+            .width(Length::Fixed(4.0))
+            .height(Length::Fill)
+            .style(theme::focus_bar_style_t(t)),
+    )
+    .padding(Padding {
+        top: 17.0,
+        right: 0.0,
+        bottom: 17.0,
+        left: 1.0,
+    })
+    .height(Length::Fill)
+    .into()
+}
+
 fn card<'a>(content: impl Into<El<'a>>, focused: bool) -> El<'a> {
     let fx = current_fx();
     let t = if focused { fx.focus_t } else { 0.0 };
@@ -762,21 +786,27 @@ fn card<'a>(content: impl Into<El<'a>>, focused: bool) -> El<'a> {
         .style(theme::card_style_animated(t, fx.is_gpu))
         .into();
     if focused {
-        let bar: El<'a> = container(
-            container(space())
-                .width(Length::Fixed(4.0))
-                .height(Length::Fill)
-                .style(theme::focus_bar_style_t(t)),
-        )
-        .padding(Padding {
-            top: 17.0,
-            right: 0.0,
-            bottom: 17.0,
-            left: 1.0,
-        })
-        .height(Length::Fill)
+        stack![base, focus_bar(t)].into()
+    } else {
+        base
+    }
+}
+
+fn card_button<'a>(
+    content: impl Into<El<'a>>,
+    focused: bool,
+    on_press: Message,
+) -> El<'a> {
+    let fx = current_fx();
+    let t = if focused { fx.focus_t } else { 0.0 };
+    let base: El<'a> = button(content)
+        .width(Length::Fill)
+        .padding(theme::CARD_PAD)
+        .style(theme::card_button_style(t, fx.is_gpu))
+        .on_press(on_press)
         .into();
-        stack![base, bar].into()
+    if focused {
+        stack![base, focus_bar(t)].into()
     } else {
         base
     }
@@ -845,11 +875,7 @@ fn pill_button_sized<'a>(
     pill_button_content(txt, message, kind, enabled, active_ring, width, padding)
 }
 
-fn m3_switch<'a>(
-    t: f32,
-    enabled: bool,
-    on_press: Option<Message>,
-) -> El<'a> {
+fn m3_switch<'a>(t: f32, enabled: bool) -> El<'a> {
     let fx = current_fx();
     let t = t.clamp(0.0, 1.0);
     let track_bg = if !enabled {
@@ -909,23 +935,12 @@ fn m3_switch<'a>(
         shadow,
         ..container::Style::default()
     });
-    let mut btn = button(
-        container(track)
-            .width(Length::Fixed(theme::SWITCH_TRACK_W))
-            .height(Length::Fixed(theme::TOUCH_HEIGHT))
-            .center_x(Length::Fixed(theme::SWITCH_TRACK_W))
-            .center_y(Length::Fixed(theme::TOUCH_HEIGHT)),
-    )
-    .padding(0)
-    .width(Length::Fixed(theme::SWITCH_TRACK_W))
-    .height(Length::Fixed(theme::TOUCH_HEIGHT))
-    .style(theme::transparent_button_style);
-    if enabled
-        && let Some(msg) = on_press
-    {
-        btn = btn.on_press(msg);
-    }
-    btn.into()
+    container(track)
+        .width(Length::Fixed(theme::SWITCH_TRACK_W))
+        .height(Length::Fixed(theme::TOUCH_HEIGHT))
+        .center_x(Length::Fixed(theme::SWITCH_TRACK_W))
+        .center_y(Length::Fixed(theme::TOUCH_HEIGHT))
+        .into()
 }
 
 // ---------------------------------------------------------------------------
@@ -1290,6 +1305,7 @@ fn nav_rail(app: &App, tab_indicator_pos: f32) -> El<'_> {
             .width(Length::Fill)
             .height(Length::Fixed(theme::RAIL_TAB_HEIGHT))
             .padding([4.0, 2.0])
+            .clip(true)
             .style(move |_theme, status| {
                 let hovered = matches!(status, button::Status::Hovered);
                 let (bg, border_color, width) = if !active && hovered {
@@ -1454,6 +1470,7 @@ fn tele_chip<'a>(label: &'a str, value: String, portion: u16) -> El<'a> {
     )
     .width(Length::FillPortion(portion))
     .padding([6.0, 8.0])
+    .clip(true)
     .style(theme::tele_chip_style)
     .into()
 }
@@ -1718,24 +1735,28 @@ fn toggle_card(spec: ToggleCard<'_>) -> El<'_> {
                 None => if spec.toggled { 1.0 } else { 0.0 },
             },
             spec.enabled,
-            spec.on_press,
         ),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
-    match spec.note {
-        Some(n) => card(
-            column![
-                top,
-                text(n)
-                    .size(12)
-                    .color(theme::TEXT_SECONDARY)
-                    .wrapping(iced::widget::text::Wrapping::Word),
-            ]
-            .spacing(6),
-            spec.focused,
-        ),
-        None => card(top, spec.focused),
+    let body: El<'_> = match spec.note {
+        Some(n) => column![
+            top,
+            text(n)
+                .size(12)
+                .color(theme::TEXT_SECONDARY)
+                .wrapping(iced::widget::text::Wrapping::Word),
+        ]
+        .spacing(6)
+        .into(),
+        None => top.into(),
+    };
+    if spec.enabled
+        && let Some(msg) = spec.on_press
+    {
+        card_button(body, spec.focused, msg)
+    } else {
+        card(body, spec.focused)
     }
 }
 
@@ -2334,19 +2355,23 @@ fn tdp_section(app: &App) -> El<'_> {
     )
 }
 
+fn profile_label(lang: Lang, profile: Profile) -> &'static str {
+    let s = lang.strings();
+    match profile {
+        Profile::LowPower => s.profile_low_power,
+        Profile::Balanced => s.profile_balanced,
+        Profile::Performance => s.profile_performance,
+    }
+}
+
 fn profile_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
     let focused = app.current_row() == StateRow::Profile;
     let buttons: Vec<El<'_>> = Profile::ALL
         .into_iter()
         .map(|profile| {
-            let label = match profile {
-                Profile::LowPower => s.profile_low_power,
-                Profile::Balanced => s.profile_balanced,
-                Profile::Performance => s.profile_performance,
-            };
             pill_button(
-                label,
+                profile_label(app.lang, profile),
                 Message::Ui(UiAction::SetProfile(profile)),
                 if app.profile == profile {
                     ButtonKind::Selected
@@ -2365,7 +2390,7 @@ fn profile_section(app: &App) -> El<'_> {
                 Icon::Gauge,
                 theme::ACCENT_BRIGHT,
                 s.profile_title,
-                Some(muted_value(app.profile.as_str())),
+                Some(muted_value(profile_label(app.lang, app.profile))),
             ),
             row(buttons).spacing(theme::CONTROL_GAP).width(Length::Fill),
         ]
@@ -3397,25 +3422,39 @@ fn telemetry_section(app: &App) -> El<'_> {
 // Sheet footer
 // ---------------------------------------------------------------------------
 
-fn blade_footer(app: &App) -> El<'_> {
-    let s = app.lang.strings();
-    let (gamepad_text, gamepad_color) = match &app.gamepad_status {
+const FOOTER_STATUS_MAX_CHARS: usize = 60;
+
+fn footer_gamepad_status(lang: Lang, status: &GamepadStatus) -> (String, Color) {
+    let s = lang.strings();
+    match status {
         GamepadStatus::Pending => (s.gamepad_pending.to_owned(), theme::TEXT_SECONDARY),
         GamepadStatus::Ready => (s.gamepad_ready.to_owned(), theme::OK),
-        GamepadStatus::Unavailable(reason) => {
-            (app.lang.gamepad_unavailable(reason), theme::WARN)
-        }
-    };
-    let content = column![
+        GamepadStatus::Unavailable(reason) => (
+            truncate_label(&lang.gamepad_unavailable(reason), FOOTER_STATUS_MAX_CHARS),
+            theme::WARN,
+        ),
+    }
+}
+
+fn blade_footer(app: &App) -> El<'_> {
+    let s = app.lang.strings();
+    let (gamepad_text, gamepad_color) = footer_gamepad_status(app.lang, &app.gamepad_status);
+    let status_row = container(
         row![
             icons::icon(Icon::Gamepad, 15.0, gamepad_color),
             text(gamepad_text)
                 .size(11.5)
                 .font(FONT_BOLD)
-                .color(gamepad_color),
+                .color(gamepad_color)
+                .wrapping(iced::widget::text::Wrapping::None),
         ]
         .spacing(6)
         .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .clip(true);
+    let content = column![
+        status_row,
         text(s.footer_controls)
             .size(11)
             .color(theme::TEXT_SECONDARY)
@@ -3527,6 +3566,7 @@ pub fn view(ui: &Ui) -> El<'_> {
         left: theme::SCROLL_PAD.left,
     };
 
+    let has_many_items = items.len() >= 6;
     let scroll_content = column(items)
         .spacing(theme::CARD_GAP)
         .padding(scroll_pad)
@@ -3544,7 +3584,11 @@ pub fn view(ui: &Ui) -> El<'_> {
 
     // Soft top/bottom edge fades when scrolled content overflows.
     let top_fade = ui.anim.scroll.top_fade();
-    let bot_fade = ui.anim.scroll.bottom_fade();
+    let bot_fade = if ui.anim.scroll.viewport_height <= 0.0 && has_many_items {
+        1.0
+    } else {
+        ui.anim.scroll.bottom_fade()
+    };
     let fade_stack: El<'_> = {
         let mut layers: Vec<El<'_>> = vec![scrolling.into()];
         if top_fade > 0.02 {
@@ -3643,7 +3687,7 @@ pub fn run_floating() -> Result<(), String> {
         .style(layer_style)
         .subscription(subscription)
         .window(iced::window::Settings {
-            size: iced::Size::new(theme::LAYER_SURFACE_WIDTH as f32, 720.0),
+            size: iced::Size::new(theme::PANEL_WIDTH, 720.0),
             resizable: true,
             decorations: true,
             transparent: true,
@@ -3660,7 +3704,7 @@ pub fn run_layer_shell(target: Option<String>) -> Result<(), String> {
         namespace: "deckpanel-ui",
         target_screen: target,
         boot: || {
-            let mut ui = Ui::new();
+            let mut ui = Ui::new_layer_shell();
             ui.layer_shell_mode = true;
             ui
         },
@@ -3763,7 +3807,12 @@ mod tests {
         assert_eq!(Tab::Performance.label(Lang::En), "Performance");
         assert_eq!(Tab::Performance.label(Lang::Vi), "Hiệu năng");
         assert_eq!(Tab::Performance.rail_label(Lang::En), "Perf");
-        assert_eq!(Tab::Performance.rail_label(Lang::Vi), "Hiệu năng");
+        assert_eq!(Tab::Performance.rail_label(Lang::Vi), "H.năng");
+        assert_eq!(Tab::System.rail_label(Lang::Vi), "H.thống");
+        assert_eq!(profile_label(Lang::En, Profile::LowPower), "Low Power");
+        assert_eq!(profile_label(Lang::Vi, Profile::LowPower), "Tiết kiệm");
+        assert_eq!(profile_label(Lang::Vi, Profile::Balanced), "Cân bằng");
+        assert_eq!(profile_label(Lang::Vi, Profile::Performance), "Hiệu năng");
         assert_eq!(power_label(Lang::En, PowerAction::PowerOff), "Power off");
         assert_eq!(power_label(Lang::Vi, PowerAction::PowerOff), "Tắt máy");
         assert_eq!(fan_mode_label(Lang::En, FanMode::Custom), "Custom");
@@ -3897,5 +3946,36 @@ mod tests {
             app.tab = tab;
             let _rail = nav_rail(&app, tab_index(tab));
         }
+    }
+
+    #[test]
+    fn floating_ui_defaults_to_cpu_without_shadow_apron() {
+        let ui = Ui::new();
+        assert!(!ui.anim.is_gpu);
+        let reg = ui.blade_regions();
+        assert!(!reg.is_gpu);
+        assert_eq!((reg.pad_top, reg.pad_right, reg.pad_bottom), (0, 0, 0));
+    }
+
+    #[test]
+    fn footer_gamepad_status_truncates_long_dbus_errors() {
+        let status = GamepadStatus::Unavailable(
+            "org.freedesktop.DBus.Error.ServiceUnknown: The name org.shadowblip.InputPlumber was not provided".to_owned(),
+        );
+        let (msg, _color) = footer_gamepad_status(Lang::En, &status);
+        assert!(msg.chars().count() <= FOOTER_STATUS_MAX_CHARS);
+        assert!(msg.ends_with('…'));
+    }
+
+    #[test]
+    fn danger_button_active_ring_uses_strong_fill_and_bright_2px_border() {
+        use iced::widget::button::Status;
+        let dark = Theme::Dark;
+        let inactive = theme::pill_button_style(ButtonKind::Danger, true, false)(&dark, Status::Active);
+        let active = theme::pill_button_style(ButtonKind::Danger, true, true)(&dark, Status::Active);
+        assert_eq!(active.background, Some(theme::DANGER_SOFT_ACTIVE.into()));
+        assert_eq!(active.border.width, 2.0);
+        assert_eq!(active.border.color, theme::DANGER_BORDER_ACTIVE);
+        assert!(active.border.color.a > inactive.border.color.a);
     }
 }

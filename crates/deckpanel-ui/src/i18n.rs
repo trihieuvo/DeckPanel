@@ -544,8 +544,8 @@ const VI: Strings = Strings {
     tab_performance: "Hiệu năng",
     tab_system: "Hệ thống",
     rail_quick: "Nhanh",
-    rail_performance: "Hiệu năng",
-    rail_system: "Hệ thống",
+    rail_performance: "H.năng",
+    rail_system: "H.thống",
 
     daemon_online: "Daemon đang chạy",
     daemon_offline: "Daemon ngoại tuyến",
