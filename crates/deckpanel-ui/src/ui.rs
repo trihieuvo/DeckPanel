@@ -13,6 +13,7 @@ use iced::{
 };
 
 use crate::{
+    i18n::Lang,
     io::{self, IoHandle},
     message::Message,
     quick::{RadioState, Rotation, VrrPolicy},
@@ -20,7 +21,6 @@ use crate::{
     screen::ScreenPref,
     state::{
         App, GamepadStatus, IoCommand, MAX_PRESETS, NavAction, Row as StateRow, Tab, UiAction,
-        format_battery_time,
     },
 };
 
@@ -54,6 +54,7 @@ impl Ui {
     pub fn new() -> Self {
         let mut app = App::new();
         if let Some(config) = runtime::try_get() {
+            app.lang = config.lang;
             app.connectors = config.connectors.clone();
             app.screen = config.screen.clone();
             app.power_allowed =
@@ -470,10 +471,11 @@ fn section_title<'a>(title: &'a str, trailing: String) -> El<'a> {
 }
 
 fn header(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let (status_color, status_text) = if app.daemon_online {
-        (OK, "Daemon đang chạy")
+        (OK, s.daemon_online)
     } else {
-        (DANGER, "Daemon ngoại tuyến")
+        (DANGER, s.daemon_offline)
     };
     row![
         column![
@@ -503,12 +505,13 @@ fn header(app: &App) -> El<'_> {
 }
 
 fn brightness_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::Brightness;
     let content: El<'_> = match app.brightness {
         Some(percent) => {
             let percent = percent.clamp(1, 100);
             let head = row![
-                text("Độ sáng").size(16).color(MUTED_COLOR),
+                text(s.brightness).size(16).color(MUTED_COLOR),
                 space().width(Length::Fill),
                 text(format!("{percent}%")).size(20).color(TEXT_COLOR),
             ]
@@ -521,8 +524,8 @@ fn brightness_section(app: &App) -> El<'_> {
             column![head, bar].spacing(8).into()
         }
         None => column![
-            text("Độ sáng").size(16).color(MUTED_COLOR),
-            text("Không có đèn nền").size(14).color(MUTED_COLOR),
+            text(s.brightness).size(16).color(MUTED_COLOR),
+            text(s.no_backlight).size(14).color(MUTED_COLOR),
         ]
         .spacing(6)
         .into(),
@@ -531,17 +534,18 @@ fn brightness_section(app: &App) -> El<'_> {
 }
 
 fn volume_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::Volume;
     let content: El<'_> = match app.volume {
         Some(percent) => {
             let percent = percent.min(100);
             let trailing = if app.volume_muted {
-                format!("Tắt tiếng • {percent}%")
+                app.lang.muted_percent(percent)
             } else {
                 format!("{percent}%")
             };
             let head = row![
-                text("Âm lượng").size(16).color(MUTED_COLOR),
+                text(s.volume).size(16).color(MUTED_COLOR),
                 space().width(Length::Fill),
                 text(trailing).size(20).color(TEXT_COLOR),
             ]
@@ -552,11 +556,7 @@ fn volume_section(app: &App) -> El<'_> {
             .step(1u8)
             .width(Length::Fill);
             let mute = action_button(
-                if app.volume_muted {
-                    "Bật tiếng"
-                } else {
-                    "Tắt tiếng"
-                },
+                if app.volume_muted { s.unmute } else { s.mute },
                 Message::Ui(UiAction::ToggleMute),
                 if app.volume_muted {
                     ButtonKind::Selected
@@ -571,8 +571,8 @@ fn volume_section(app: &App) -> El<'_> {
                 .into()
         }
         None => column![
-            text("Âm lượng").size(16).color(MUTED_COLOR),
-            text("Không có âm thanh").size(14).color(MUTED_COLOR),
+            text(s.volume).size(16).color(MUTED_COLOR),
+            text(s.no_audio).size(14).color(MUTED_COLOR),
         ]
         .spacing(6)
         .into(),
@@ -591,13 +591,14 @@ fn truncate_label(name: &str, max_chars: usize) -> String {
 }
 
 fn audio_output_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::AudioOutput;
     let content: El<'_> = match app.current_audio_output() {
         Some(output) => {
             let switchable = app.audio_outputs.len() > 1;
             let label = truncate_label(&output.name, 26);
             column![
-                text("Đầu ra âm thanh").size(16).color(MUTED_COLOR),
+                text(s.audio_output).size(16).color(MUTED_COLOR),
                 row![
                     action_button(
                         "<",
@@ -630,8 +631,8 @@ fn audio_output_section(app: &App) -> El<'_> {
             .into()
         }
         None => column![
-            text("Đầu ra âm thanh").size(16).color(MUTED_COLOR),
-            text("Không có âm thanh").size(14).color(MUTED_COLOR),
+            text(s.audio_output).size(16).color(MUTED_COLOR),
+            text(s.no_audio).size(14).color(MUTED_COLOR),
         ]
         .spacing(6)
         .into(),
@@ -640,11 +641,12 @@ fn audio_output_section(app: &App) -> El<'_> {
 }
 
 fn mic_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::MicMute;
     let (status, color, enabled, toggled) = match app.mic_muted {
-        None => ("Không có micro", MUTED_COLOR, false, false),
-        Some(true) => ("Đã tắt tiếng", MUTED_COLOR, true, false),
-        Some(false) => ("Đang bật", OK, true, true),
+        None => (s.no_mic, MUTED_COLOR, false, false),
+        Some(true) => (s.mic_muted, MUTED_COLOR, true, false),
+        Some(false) => (s.mic_active, OK, true, true),
     };
     let switch = toggler(toggled)
         .size(30)
@@ -654,7 +656,7 @@ fn mic_section(app: &App) -> El<'_> {
         .style(toggler_style);
     let content: El<'_> = row![
         column![
-            text("Micro").size(16).color(MUTED_COLOR),
+            text(s.mic).size(16).color(MUTED_COLOR),
             text(status).size(14).color(color),
         ]
         .spacing(4),
@@ -667,13 +669,14 @@ fn mic_section(app: &App) -> El<'_> {
 }
 
 fn refresh_rate_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::RefreshRate;
     let locked = app.display_busy(Instant::now());
     let content: El<'_> = if app.display.available {
         let output = if app.display.output.is_empty() {
-            "Không rõ màn hình".to_owned()
+            s.display_unknown.to_owned()
         } else {
-            format!("Màn hình ({})", app.display.output)
+            app.lang.display_named(&app.display.output)
         };
         let buttons: Vec<El<'_>> = [60u32, 120]
             .into_iter()
@@ -695,7 +698,7 @@ fn refresh_rate_section(app: &App) -> El<'_> {
             })
             .collect();
         column![
-            text(format!("Tần số quét • {output}"))
+            text(app.lang.refresh_rate_heading(&output))
                 .size(16)
                 .color(MUTED_COLOR),
             row(buttons).spacing(8).width(Length::Fill),
@@ -704,8 +707,8 @@ fn refresh_rate_section(app: &App) -> El<'_> {
         .into()
     } else {
         column![
-            text("Tần số quét").size(16).color(MUTED_COLOR),
-            text("Không hỗ trợ").size(14).color(MUTED_COLOR),
+            text(s.refresh_rate).size(16).color(MUTED_COLOR),
+            text(s.unsupported).size(14).color(MUTED_COLOR),
         ]
         .spacing(6)
         .into()
@@ -714,6 +717,7 @@ fn refresh_rate_section(app: &App) -> El<'_> {
 }
 
 fn vrr_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::Vrr;
     let locked = app.display_busy(Instant::now());
     let content: El<'_> = if app.display.available && app.display.vrr_supported {
@@ -722,7 +726,7 @@ fn vrr_section(app: &App) -> El<'_> {
             .map(|policy| {
                 let selected = app.display.vrr == Some(policy);
                 action_button(
-                    policy.label(),
+                    policy.label(app.lang),
                     Message::Ui(UiAction::SetVrr(policy)),
                     if selected {
                         ButtonKind::Selected
@@ -736,15 +740,15 @@ fn vrr_section(app: &App) -> El<'_> {
             })
             .collect();
         column![
-            text("VRR").size(16).color(MUTED_COLOR),
+            text(s.vrr).size(16).color(MUTED_COLOR),
             row(buttons).spacing(8).width(Length::Fill),
         ]
         .spacing(8)
         .into()
     } else {
         column![
-            text("VRR").size(16).color(MUTED_COLOR),
-            text("Không hỗ trợ").size(14).color(MUTED_COLOR),
+            text(s.vrr).size(16).color(MUTED_COLOR),
+            text(s.unsupported).size(14).color(MUTED_COLOR),
         ]
         .spacing(6)
         .into()
@@ -753,6 +757,7 @@ fn vrr_section(app: &App) -> El<'_> {
 }
 
 fn rotation_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let focused = app.current_row() == StateRow::Rotation;
     let locked = app.display_busy(Instant::now());
     let content: El<'_> = if app.display.available && app.display.rotation.is_some() {
@@ -761,7 +766,7 @@ fn rotation_section(app: &App) -> El<'_> {
             .map(|rotation| {
                 let selected = app.display.rotation == Some(rotation);
                 action_button_sized(
-                    rotation.label(),
+                    rotation.label(app.lang),
                     Message::Ui(UiAction::SetRotation(rotation)),
                     if selected {
                         ButtonKind::Selected
@@ -777,15 +782,15 @@ fn rotation_section(app: &App) -> El<'_> {
             })
             .collect();
         column![
-            text("Xoay màn hình").size(16).color(MUTED_COLOR),
+            text(s.rotation).size(16).color(MUTED_COLOR),
             row(buttons).spacing(8).width(Length::Fill),
         ]
         .spacing(8)
         .into()
     } else {
         column![
-            text("Xoay màn hình").size(16).color(MUTED_COLOR),
-            text("Không hỗ trợ").size(14).color(MUTED_COLOR),
+            text(s.rotation).size(16).color(MUTED_COLOR),
+            text(s.unsupported).size(14).color(MUTED_COLOR),
         ]
         .spacing(6)
         .into()
@@ -794,14 +799,13 @@ fn rotation_section(app: &App) -> El<'_> {
 }
 
 fn rotation_confirm_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::RotationConfirm;
     let content = column![
-        text("Xoay màn hình mới?").size(16).color(TEXT_COLOR),
-        text("Tự trả lại sau 10 giây nếu không xác nhận")
-            .size(13)
-            .color(MUTED_COLOR),
+        text(s.rotation_confirm_title).size(16).color(TEXT_COLOR),
+        text(s.rotation_confirm_hint).size(13).color(MUTED_COLOR),
         action_button(
-            "Xác nhận",
+            s.confirm,
             Message::Ui(UiAction::ConfirmRotation),
             ButtonKind::Primary,
             true,
@@ -813,14 +817,15 @@ fn rotation_confirm_section(app: &App) -> El<'_> {
 }
 
 fn input_mode_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::InputMode;
     let enabled = app.daemon_online && app.input_mode_available;
     let trailing = if !app.input_mode_available {
-        "Không hỗ trợ".to_owned()
+        s.unsupported.to_owned()
     } else if app.input_mouse_mode {
-        "Chuột + phím".to_owned()
+        s.input_mouse.to_owned()
     } else {
-        "Tay cầm".to_owned()
+        s.input_gamepad.to_owned()
     };
     let gamepad_kind = if app.input_mouse_mode {
         ButtonKind::Secondary
@@ -833,17 +838,17 @@ fn input_mode_section(app: &App) -> El<'_> {
         ButtonKind::Secondary
     };
     let content = column![
-        section_title("Chế độ tay cầm", trailing),
+        section_title(s.input_mode, trailing),
         row![
             action_button(
-                "Tay cầm",
+                s.input_gamepad,
                 Message::Ui(UiAction::SetInputMode(false)),
                 gamepad_kind,
                 enabled,
                 Length::Fill,
             ),
             action_button(
-                "Chuột + phím",
+                s.input_mouse,
                 Message::Ui(UiAction::SetInputMode(true)),
                 mouse_kind,
                 enabled,
@@ -852,22 +857,21 @@ fn input_mode_section(app: &App) -> El<'_> {
         ]
         .spacing(8)
         .width(Length::Fill),
-        text("Armoury Crate vẫn mở bảng")
-            .size(13)
-            .color(MUTED_COLOR),
+        text(s.input_armoury_hint).size(13).color(MUTED_COLOR),
     ]
     .spacing(8);
     card(content, highlighted)
 }
 
 fn mangohud_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::MangoHud;
     let status = if !app.mangohud_available {
-        "Không có MangoHud.conf"
+        s.mangohud_missing
     } else if app.mangohud_visible {
-        "Đang hiện"
+        s.mangohud_shown
     } else {
-        "Đang ẩn"
+        s.mangohud_hidden
     };
     let switch = toggler(app.mangohud_visible)
         .size(30)
@@ -893,20 +897,19 @@ fn mangohud_section(app: &App) -> El<'_> {
             switch,
         ]
         .align_y(Alignment::Center),
-        text("Chỉ áp dụng với game chạy kèm MangoHud")
-            .size(13)
-            .color(MUTED_COLOR),
+        text(s.mangohud_hint).size(13).color(MUTED_COLOR),
     ]
     .spacing(6);
     card(content, highlighted)
 }
 
 fn tools_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::Tools;
     let selected_tool = app.current_row() == StateRow::Tools;
     let content = row![
         action_button(
-            "Bàn phím ảo",
+            s.virtual_keyboard,
             Message::Ui(UiAction::OpenVirtualKeyboard),
             if selected_tool && app.tool_selected == 0 {
                 ButtonKind::Selected
@@ -917,7 +920,7 @@ fn tools_section(app: &App) -> El<'_> {
             Length::Fill,
         ),
         action_button(
-            "Chụp màn hình",
+            s.screenshot,
             Message::Ui(UiAction::TakeScreenshot),
             if selected_tool && app.tool_selected == 1 {
                 ButtonKind::Selected
@@ -930,22 +933,23 @@ fn tools_section(app: &App) -> El<'_> {
     ]
     .spacing(8)
     .width(Length::Fill);
-    card(column![text("Công cụ").size(16).color(MUTED_COLOR), content].spacing(8), highlighted)
+    card(column![text(s.tools).size(16).color(MUTED_COLOR), content].spacing(8), highlighted)
 }
 
-fn radio_status(state: RadioState) -> String {
+fn radio_status(lang: Lang, state: RadioState) -> String {
+    let s = lang.strings();
     if !state.available {
-        "Không có".to_owned()
+        s.unavailable.to_owned()
     } else if state.busy {
-        "Đang xử lý…".to_owned()
+        s.working.to_owned()
     } else if state.hardware_blocked {
-        "Bị khoá phần cứng".to_owned()
+        s.hardware_blocked.to_owned()
     } else if state.enabled {
-        "Bật".to_owned()
+        s.on.to_owned()
     } else if state.soft_blocked {
-        "Tắt (khoá mềm)".to_owned()
+        s.soft_blocked.to_owned()
     } else {
-        "Tắt".to_owned()
+        s.off.to_owned()
     }
 }
 
@@ -984,12 +988,13 @@ fn toggler_style(_theme: &Theme, status: toggler::Status) -> toggler::Style {
 }
 
 fn radio_section<'a>(
+    lang: Lang,
     title: &'a str,
     state: RadioState,
     highlighted: bool,
     on_toggle: impl Fn(bool) -> UiAction + 'a,
 ) -> El<'a> {
-    let status = radio_status(state);
+    let status = radio_status(lang, state);
     let status_color = if !state.available || state.hardware_blocked {
         MUTED_COLOR
     } else if state.enabled {
@@ -1017,6 +1022,7 @@ fn radio_section<'a>(
 
 fn wifi_section(app: &App) -> El<'_> {
     radio_section(
+        app.lang,
         "Wi-Fi",
         app.wifi,
         app.current_row() == StateRow::Wifi,
@@ -1026,6 +1032,7 @@ fn wifi_section(app: &App) -> El<'_> {
 
 fn bluetooth_section(app: &App) -> El<'_> {
     radio_section(
+        app.lang,
         "Bluetooth",
         app.bluetooth,
         app.current_row() == StateRow::Bluetooth,
@@ -1043,10 +1050,11 @@ fn preset_button_label(name: &str, spl: u32, active: bool) -> String {
 }
 
 fn preset_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::Preset;
     let mut items: Vec<El<'_>> = Vec::new();
     if app.presets.is_empty() {
-        items.push(text("Chưa có preset").size(15).color(MUTED_COLOR).into());
+        items.push(text(s.no_presets).size(15).color(MUTED_COLOR).into());
     }
     for (index, preset) in app.presets.iter().enumerate() {
         let selected = index == app.selected_preset;
@@ -1097,11 +1105,12 @@ fn preset_section(app: &App) -> El<'_> {
         },
         app.presets.len()
     );
-    let content = column![section_title("Preset", counter), list].spacing(8);
+    let content = column![section_title(s.presets, counter), list].spacing(8);
     card(content, highlighted)
 }
 
 fn tdp_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let current_row = app.current_row();
     let highlighted = current_row == StateRow::Tdp;
     let editable = app.can_edit_tdp();
@@ -1147,14 +1156,14 @@ fn tdp_section(app: &App) -> El<'_> {
         );
     } else if !app.daemon_online {
         controls.push(
-            text("Chờ daemon để chỉnh TDP")
+            text(s.wait_daemon_tdp)
                 .size(14)
                 .color(MUTED_COLOR)
                 .into(),
         );
     } else {
         controls.push(
-            text(format!("Dải TDP {}–{} W", lo, hi))
+            text(app.lang.tdp_range(lo, hi))
                 .size(14)
                 .color(MUTED_COLOR)
                 .into(),
@@ -1162,9 +1171,9 @@ fn tdp_section(app: &App) -> El<'_> {
     }
 
     let expand_label = if app.tdp_expanded {
-        "Thu gọn SPL/SPPT/FPPT"
+        s.tdp_collapse
     } else {
-        "Chi tiết SPL/SPPT/FPPT"
+        s.tdp_expand
     };
     controls.push(
         action_button(
@@ -1249,32 +1258,35 @@ fn tdp_section(app: &App) -> El<'_> {
 }
 
 fn profile_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::Profile;
     let buttons: Vec<El<'_>> = Profile::ALL
         .into_iter()
         .map(|profile| {
             let label = match profile {
-                Profile::LowPower => "Tiết kiệm",
-                Profile::Balanced => "Cân bằng",
-                Profile::Performance => "Hiệu năng",
+                Profile::LowPower => s.profile_low_power,
+                Profile::Balanced => s.profile_balanced,
+                Profile::Performance => s.profile_performance,
             };
             let kind = if app.profile == profile {
                 ButtonKind::Selected
             } else {
                 ButtonKind::Secondary
             };
-            action_button(
+            action_button_sized(
                 label,
                 Message::Ui(UiAction::SetProfile(profile)),
                 kind,
                 app.daemon_online,
                 Length::Fill,
+                14.0,
+                [8.0, 4.0],
             )
             .into()
         })
         .collect();
     let content = column![
-        section_title("Chế độ điện", app.profile.as_str().to_owned()),
+        section_title(s.profile_title, app.profile.as_str().to_owned()),
         row(buttons).spacing(8).width(Length::Fill),
     ]
     .spacing(8);
@@ -1282,14 +1294,15 @@ fn profile_section(app: &App) -> El<'_> {
 }
 
 fn cpu_boost_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::CpuBoost;
     let enabled = app.daemon_online && app.cpu_boost_supported;
     let status = if !app.cpu_boost_supported {
-        "Không hỗ trợ"
+        s.unsupported
     } else if app.cpu_boost {
-        "Bật"
+        s.on
     } else {
-        "Tắt"
+        s.off
     };
     let status_color = if enabled && app.cpu_boost {
         OK
@@ -1304,7 +1317,7 @@ fn cpu_boost_section(app: &App) -> El<'_> {
         .style(toggler_style);
     let content = row![
         column![
-            text("CPU Boost").size(16).color(MUTED_COLOR),
+            text(s.cpu_boost).size(16).color(MUTED_COLOR),
             text(status).size(14).color(status_color),
         ]
         .spacing(4),
@@ -1316,16 +1329,17 @@ fn cpu_boost_section(app: &App) -> El<'_> {
 }
 
 fn gpu_clock_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let current_row = app.current_row();
     let highlighted = matches!(current_row, StateRow::GpuClock | StateRow::GpuClockValue);
     let enabled = app.daemon_online && app.gpu_supported;
     let (min, max) = app.gpu_clock_bounds();
     let trailing = if !app.gpu_supported {
-        "Không hỗ trợ".to_owned()
+        s.unsupported.to_owned()
     } else if app.gpu_manual {
         format!("{} MHz", app.gpu_clock_mhz)
     } else {
-        "Tự động".to_owned()
+        s.auto.to_owned()
     };
     let selected_lock = app.selected_gpu_lock();
     let auto_kind = if selected_lock {
@@ -1339,17 +1353,17 @@ fn gpu_clock_section(app: &App) -> El<'_> {
         ButtonKind::Secondary
     };
     let mut lines: Vec<El<'_>> = vec![
-        section_title("Khoá xung GPU", trailing),
+        section_title(s.gpu_clock, trailing),
         row![
             action_button(
-                "Tự động",
+                s.auto,
                 Message::Ui(UiAction::SetGpuMode(false)),
                 auto_kind,
                 enabled,
                 Length::Fill,
             ),
             action_button(
-                "Khoá xung",
+                s.gpu_lock,
                 Message::Ui(UiAction::SetGpuMode(true)),
                 lock_kind,
                 enabled,
@@ -1362,7 +1376,7 @@ fn gpu_clock_section(app: &App) -> El<'_> {
     ];
     if !app.gpu_supported {
         lines.push(
-            text("Máy không hỗ trợ khoá xung GPU")
+            text(s.gpu_unsupported)
                 .size(14)
                 .color(MUTED_COLOR)
                 .into(),
@@ -1427,28 +1441,30 @@ fn gpu_clock_section(app: &App) -> El<'_> {
     card(column(lines).spacing(8), highlighted)
 }
 
-fn fan_mode_label(mode: FanMode) -> &'static str {
+fn fan_mode_label(lang: Lang, mode: FanMode) -> &'static str {
+    let s = lang.strings();
     match mode {
-        FanMode::Auto => "Tự động",
-        FanMode::Quiet => "Yên tĩnh",
-        FanMode::Cool => "Mát",
-        FanMode::Custom => "Tuỳ chỉnh",
+        FanMode::Auto => s.fan_mode_auto,
+        FanMode::Quiet => s.fan_mode_quiet,
+        FanMode::Cool => s.fan_mode_cool,
+        FanMode::Custom => s.fan_mode_custom,
     }
 }
 
 fn fan_mode_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::FanMode;
     let enabled = app.daemon_online && app.fan_available;
     let trailing = if app.fan_available {
-        fan_mode_label(app.fan_mode).to_owned()
+        fan_mode_label(app.lang, app.fan_mode).to_owned()
     } else {
-        "Không hỗ trợ".to_owned()
+        s.unsupported.to_owned()
     };
     let selected_mode = app.selected_fan_mode();
-    let mut lines: Vec<El<'_>> = vec![section_title("Đường cong quạt", trailing)];
+    let mut lines: Vec<El<'_>> = vec![section_title(s.fan_curve, trailing)];
     if !app.fan_available {
         lines.push(
-            text("Máy không hỗ trợ đường cong quạt")
+            text(s.fan_unsupported)
                 .size(14)
                 .color(MUTED_COLOR)
                 .into(),
@@ -1463,7 +1479,7 @@ fn fan_mode_section(app: &App) -> El<'_> {
                     ButtonKind::Secondary
                 };
                 action_button_sized(
-                    fan_mode_label(mode),
+                    fan_mode_label(app.lang, mode),
                     Message::Ui(UiAction::SetFanMode(mode)),
                     kind,
                     enabled,
@@ -1503,6 +1519,7 @@ fn fan_chip<'a>(index: usize, point: (u8, u8), selected: bool, enabled: bool) ->
 }
 
 fn fan_curve_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::FanCurve;
     let selected = app.fan_selected_point.min(7);
     let editable = app.daemon_online && app.fan_available;
@@ -1511,12 +1528,12 @@ fn fan_curve_section(app: &App) -> El<'_> {
         .collect();
     let (temp, pct) = app.fan_custom[selected];
     let hint = if app.fan_editing {
-        text("Đang chỉnh mốc • B để thoát").size(13).color(ACCENT)
+        text(s.fan_edit_active).size(13).color(ACCENT)
     } else {
-        text("A để chỉnh mốc").size(13).color(MUTED_COLOR)
+        text(s.fan_edit_hint).size(13).color(MUTED_COLOR)
     };
     let head = row![
-        text(format!("Mốc {}/8 • {temp}°C • {pct}%", selected + 1))
+        text(app.lang.fan_point_status(selected + 1, temp, pct))
             .size(14)
             .color(TEXT_COLOR),
         space().width(Length::Fill),
@@ -1529,7 +1546,7 @@ fn fan_curve_section(app: &App) -> El<'_> {
     .step(5u8)
     .width(Length::Fill);
     let content = column![
-        section_title("Tuỳ chỉnh 8 mốc", "kéo để đổi %".to_owned()),
+        section_title(s.fan_custom_title, s.fan_custom_hint.to_owned()),
         row(chips).spacing(4).width(Length::Fill),
         head,
         bar,
@@ -1538,21 +1555,22 @@ fn fan_curve_section(app: &App) -> El<'_> {
     card(content, highlighted)
 }
 
-fn ac_preset_label(name: &str) -> String {
+fn ac_preset_label(lang: Lang, name: &str) -> String {
     if name.is_empty() {
-        "Không đổi".to_owned()
+        lang.strings().ac_unchanged.to_owned()
     } else {
         name.to_owned()
     }
 }
 
 fn ac_policy_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let enabled = app.daemon_online;
     let policy_highlighted = app.current_row() == StateRow::AcPolicy;
     let source = match app.ac_on {
-        1 => "Đang cắm sạc",
-        0 => "Đang dùng pin",
-        _ => "Không rõ nguồn",
+        1 => s.ac_source_ac,
+        0 => s.ac_source_battery,
+        _ => s.ac_source_unknown,
     };
     let switch = toggler(app.ac_enabled)
         .size(30)
@@ -1563,9 +1581,7 @@ fn ac_policy_section(app: &App) -> El<'_> {
     let policy_card = card(
         row![
             column![
-                text("Tự đổi preset theo nguồn điện")
-                    .size(16)
-                    .color(MUTED_COLOR),
+                text(s.ac_policy_title).size(16).color(MUTED_COLOR),
                 text(source).size(14).color(TEXT_COLOR),
             ]
             .spacing(4),
@@ -1576,11 +1592,13 @@ fn ac_policy_section(app: &App) -> El<'_> {
         policy_highlighted,
     );
     let ac_label = truncate_label(
-        &format!("Khi cắm sạc: {}", ac_preset_label(&app.ac_preset)),
+        &app.lang
+            .when_on_ac(&ac_preset_label(app.lang, &app.ac_preset)),
         32,
     );
     let battery_label = truncate_label(
-        &format!("Khi dùng pin: {}", ac_preset_label(&app.battery_preset)),
+        &app.lang
+            .when_on_battery(&ac_preset_label(app.lang, &app.battery_preset)),
         32,
     );
     let ac_card = card(
@@ -1612,27 +1630,29 @@ fn ac_policy_section(app: &App) -> El<'_> {
         .into()
 }
 
-fn rgb_color_label(color: u32) -> &'static str {
+fn rgb_color_label(lang: Lang, color: u32) -> &'static str {
+    let s = lang.strings();
     match color & 0x00FF_FFFF {
-        0xFF_FF_FF => "Trắng",
-        0xFF_00_00 => "Đỏ",
-        0x00_FF_00 => "Xanh lá",
-        0x00_00_FF => "Xanh dương",
-        0x80_00_FF => "Tím",
-        0xFF_80_00 => "Vàng",
-        _ => "Màu",
+        0xFF_FF_FF => s.rgb_color_white,
+        0xFF_00_00 => s.rgb_color_red,
+        0x00_FF_00 => s.rgb_color_green,
+        0x00_00_FF => s.rgb_color_blue,
+        0x80_00_FF => s.rgb_color_purple,
+        0xFF_80_00 => s.rgb_color_yellow,
+        _ => s.rgb_color_other,
     }
 }
 
 fn rgb_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::Rgb;
     let content: El<'_> = if !app.rgb_available {
         column![
-            text("Đèn RGB").size(16).color(MUTED_COLOR),
+            text(s.rgb_title).size(16).color(MUTED_COLOR),
             text(if app.daemon_online {
-                "Không có LED RGB"
+                s.rgb_missing
             } else {
-                "Chờ daemon"
+                s.wait_daemon
             })
             .size(14)
             .color(MUTED_COLOR),
@@ -1641,7 +1661,7 @@ fn rgb_section(app: &App) -> El<'_> {
         .into()
     } else {
         let enabled = app.daemon_online;
-        let status = if app.rgb_enabled { "Bật" } else { "Tắt" };
+        let status = if app.rgb_enabled { s.on } else { s.off };
         let switch = toggler(app.rgb_enabled)
             .size(30)
             .on_toggle_maybe(
@@ -1650,7 +1670,7 @@ fn rgb_section(app: &App) -> El<'_> {
             .style(toggler_style);
         row![
             column![
-                text("Đèn RGB").size(16).color(MUTED_COLOR),
+                text(s.rgb_title).size(16).color(MUTED_COLOR),
                 text(status)
                     .size(14)
                     .color(if app.rgb_enabled { OK } else { TEXT_COLOR }),
@@ -1666,11 +1686,11 @@ fn rgb_section(app: &App) -> El<'_> {
 }
 
 fn rgb_effect_section(app: &App) -> El<'_> {
-    const LABELS: [&str; 4] = ["Tĩnh", "Thở", "Cầu vồng", "Theo % pin"];
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::RgbEffect;
     let enabled = app.daemon_online && app.rgb_available;
     let mut rows: Vec<El<'_>> = Vec::new();
-    for (index, pair) in LABELS.chunks(2).enumerate() {
+    for (index, pair) in s.rgb_effects.chunks(2).enumerate() {
         let buttons: Vec<El<'_>> = pair
             .iter()
             .enumerate()
@@ -1695,21 +1715,18 @@ fn rgb_effect_section(app: &App) -> El<'_> {
         rows.push(row(buttons).spacing(8).width(Length::Fill).into());
     }
     let mut content = column![
-        text("Hiệu ứng đèn").size(16).color(MUTED_COLOR),
+        text(s.rgb_effect_title).size(16).color(MUTED_COLOR),
         column(rows).spacing(8),
     ]
     .spacing(8);
     if app.rgb_effect == 3 {
-        content = content.push(
-            text("Xanh trên 50% • Vàng 21–50% • Đỏ từ 20%")
-                .size(13)
-                .color(MUTED_COLOR),
-        );
+        content = content.push(text(s.rgb_battery_hint).size(13).color(MUTED_COLOR));
     }
     card(El::from(content), highlighted)
 }
 
 fn rgb_color_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::RgbColor;
     let enabled = app.daemon_online && app.rgb_available;
     let mut rows: Vec<El<'_>> = Vec::new();
@@ -1719,7 +1736,7 @@ fn rgb_color_section(app: &App) -> El<'_> {
             .map(|color| {
                 let selected = app.rgb_color == *color;
                 action_button_sized(
-                    rgb_color_label(*color),
+                    rgb_color_label(app.lang, *color),
                     Message::Ui(UiAction::SetRgbColor(*color)),
                     if selected {
                         ButtonKind::Selected
@@ -1737,7 +1754,10 @@ fn rgb_color_section(app: &App) -> El<'_> {
         rows.push(row(buttons).spacing(8).width(Length::Fill).into());
     }
     let content = column![
-        section_title("Màu RGB", rgb_color_label(app.rgb_color).to_owned()),
+        section_title(
+            s.rgb_color_title,
+            rgb_color_label(app.lang, app.rgb_color).to_owned(),
+        ),
         column(rows).spacing(8),
     ]
     .spacing(8);
@@ -1745,10 +1765,11 @@ fn rgb_color_section(app: &App) -> El<'_> {
 }
 
 fn rgb_brightness_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::RgbBrightness;
     let percent = app.rgb_brightness.clamp(1, 100);
     let head = row![
-        text("Độ sáng RGB").size(16).color(MUTED_COLOR),
+        text(s.rgb_brightness).size(16).color(MUTED_COLOR),
         space().width(Length::Fill),
         text(format!("{percent}%")).size(20).color(TEXT_COLOR),
     ]
@@ -1762,6 +1783,7 @@ fn rgb_brightness_section(app: &App) -> El<'_> {
 }
 
 fn firmware_section<'a>(
+    lang: Lang,
     title: &'a str,
     supported: bool,
     value: bool,
@@ -1769,13 +1791,14 @@ fn firmware_section<'a>(
     highlighted: bool,
     action: impl Fn(bool) -> UiAction + 'a,
 ) -> El<'a> {
+    let s = lang.strings();
     let enabled = daemon_online && supported;
     let status = if !supported {
-        "Không hỗ trợ"
+        s.unsupported
     } else if value {
-        "Bật"
+        s.on
     } else {
-        "Tắt"
+        s.off
     };
     let status_color = if !supported {
         MUTED_COLOR
@@ -1803,7 +1826,8 @@ fn firmware_section<'a>(
 
 fn boot_sound_section(app: &App) -> El<'_> {
     firmware_section(
-        "Âm thanh khởi động",
+        app.lang,
+        app.lang.strings().boot_sound,
         app.boot_sound_supported,
         app.boot_sound,
         app.daemon_online,
@@ -1814,7 +1838,8 @@ fn boot_sound_section(app: &App) -> El<'_> {
 
 fn mcu_powersave_section(app: &App) -> El<'_> {
     firmware_section(
-        "Tiết kiệm nguồn MCU",
+        app.lang,
+        app.lang.strings().mcu_powersave,
         app.mcu_powersave_supported,
         app.mcu_powersave,
         app.daemon_online,
@@ -1824,12 +1849,13 @@ fn mcu_powersave_section(app: &App) -> El<'_> {
 }
 
 fn charge_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::Charge;
     let supported = app.charge_limit != 0;
     let enabled = app.daemon_online && supported;
 
     let body: El<'_> = if !supported && app.daemon_online {
-        text("Máy không hỗ trợ giới hạn sạc")
+        text(s.charge_unsupported)
             .size(14)
             .color(MUTED_COLOR)
             .into()
@@ -1857,7 +1883,7 @@ fn charge_section(app: &App) -> El<'_> {
 
     let content = column![
         section_title(
-            "Giới hạn sạc",
+            s.charge_limit,
             if supported {
                 format!("{}%", app.charge_limit)
             } else {
@@ -1871,6 +1897,7 @@ fn charge_section(app: &App) -> El<'_> {
 }
 
 fn actions_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let save_row = app.current_row() == StateRow::SavePreset;
     let actions_focused = app.current_row() == StateRow::PresetActions;
     let add_row = actions_focused && app.preset_action_selected == 0;
@@ -1884,11 +1911,11 @@ fn actions_section(app: &App) -> El<'_> {
     let save_enabled = app.daemon_online && !app.presets.is_empty();
     let save = card(
         column![
-            text(format!("Preset đang chọn: {selected_name}"))
+            text(app.lang.selected_preset(&selected_name))
                 .size(13)
                 .color(MUTED_COLOR),
             action_button(
-                "Lưu vào preset này",
+                s.save_to_preset,
                 Message::Ui(UiAction::SavePreset),
                 ButtonKind::Primary,
                 save_enabled,
@@ -1902,7 +1929,7 @@ fn actions_section(app: &App) -> El<'_> {
     let add_enabled = app.daemon_online && app.presets.len() < MAX_PRESETS;
     let add = card(
         action_button(
-            "Thêm preset",
+            s.add_preset,
             Message::Ui(UiAction::AddPreset),
             ButtonKind::Secondary,
             add_enabled,
@@ -1914,9 +1941,9 @@ fn actions_section(app: &App) -> El<'_> {
     let delete = card(
         action_button_sized(
             if app.confirm_delete.is_some() {
-                "Bấm lại để xoá"
+                s.delete_preset_confirm
             } else {
-                "Xoá preset"
+                s.delete_preset
             },
             Message::Ui(UiAction::DeletePreset),
             ButtonKind::Danger,
@@ -1962,12 +1989,13 @@ fn fmt_temp(value: Option<f32>) -> String {
     value.map_or_else(|| "—".to_owned(), |temp| format!("{temp:.0} °C"))
 }
 
-fn battery_status_label(status: BatteryStatus) -> &'static str {
+fn battery_status_label(lang: Lang, status: BatteryStatus) -> &'static str {
+    let s = lang.strings();
     match status {
-        BatteryStatus::Charging => "Đang sạc",
-        BatteryStatus::Discharging => "Đang xả",
-        BatteryStatus::Full => "Đã đầy",
-        BatteryStatus::NotCharging => "Không sạc",
+        BatteryStatus::Charging => s.battery_charging,
+        BatteryStatus::Discharging => s.battery_discharging,
+        BatteryStatus::Full => s.battery_full,
+        BatteryStatus::NotCharging => s.battery_not_charging,
     }
 }
 
@@ -1977,12 +2005,12 @@ fn fmt_battery(app: &App) -> String {
     };
     let mut parts = vec![format!("{percent}%")];
     if let Some(status) = app.battery_status() {
-        parts.push(battery_status_label(status).to_owned());
+        parts.push(battery_status_label(app.lang, status).to_owned());
     } else if app.telemetry.on_ac == Some(true) {
         parts.push("AC".to_owned());
     }
     if let Some(secs) = app.battery_time_secs() {
-        parts.push(format_battery_time(secs));
+        parts.push(app.lang.format_battery_time(secs));
     }
     parts.join(" • ")
 }
@@ -2002,14 +2030,15 @@ fn fmt_fan(app: &App) -> String {
 }
 
 fn screen_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::Screen;
     let buttons: Vec<El<'_>> = app
         .screen_options()
         .into_iter()
         .map(|option| {
             let label = match &option {
-                ScreenPref::Handheld => "Màn máy".to_owned(),
-                ScreenPref::Active => "Đang dùng".to_owned(),
+                ScreenPref::Handheld => s.screen_handheld.to_owned(),
+                ScreenPref::Active => s.screen_active.to_owned(),
                 ScreenPref::Named(name) => truncate_label(name, 16),
             };
             let kind = if app.screen == option {
@@ -2030,22 +2059,24 @@ fn screen_section(app: &App) -> El<'_> {
         })
         .collect();
     let content = column![
-        section_title("Màn hình mở bảng", "từ lần mở sau".to_owned()),
+        section_title(s.screen_title, s.screen_hint.to_owned()),
         row(buttons).spacing(8).width(Length::Fill),
     ]
     .spacing(8);
     card(content, highlighted)
 }
 
-fn power_label(action: PowerAction) -> &'static str {
+fn power_label(lang: Lang, action: PowerAction) -> &'static str {
+    let s = lang.strings();
     match action {
-        PowerAction::Suspend => "Ngủ",
-        PowerAction::Reboot => "Khởi động lại",
-        PowerAction::PowerOff => "Tắt máy",
+        PowerAction::Suspend => s.power_suspend,
+        PowerAction::Reboot => s.power_reboot,
+        PowerAction::PowerOff => s.power_off,
     }
 }
 
 fn power_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let highlighted = app.current_row() == StateRow::Power;
     let enabled = app.daemon_online && app.power_allowed && !app.power_busy;
     let buttons: Vec<El<'_>> = PowerAction::ALL
@@ -2057,7 +2088,7 @@ fn power_section(app: &App) -> El<'_> {
                 ButtonKind::Secondary
             };
             action_button_sized(
-                power_label(action),
+                power_label(app.lang, action),
                 Message::Ui(UiAction::PowerPress(action)),
                 kind,
                 enabled,
@@ -2070,18 +2101,18 @@ fn power_section(app: &App) -> El<'_> {
         .collect();
     let now = Instant::now();
     let mut body: Vec<El<'_>> = vec![
-        section_title("Nguồn", power_label(app.power_choice).to_owned()),
+        section_title(s.power_title, power_label(app.lang, app.power_choice).to_owned()),
         row(buttons).spacing(8).width(Length::Fill).into(),
     ];
     if let Some(error) = &app.power_error {
         body.push(status_banner(
-            format!("Không thể thực hiện lệnh nguồn: {error}"),
+            app.lang.power_error(error),
             Color::from_rgb8(66, 28, 28),
         ));
     }
     if let Some(action) = app.power_confirmation(now) {
         body.push(
-            text(format!("Bấm lần nữa để {}", power_label(action)))
+            text(app.lang.power_confirm(power_label(app.lang, action)))
                 .size(14)
                 .color(TEXT_COLOR)
                 .into(),
@@ -2092,9 +2123,9 @@ fn power_section(app: &App) -> El<'_> {
     }
     if app.power_updating(now) {
         let warning = match app.power_choice {
-            PowerAction::Suspend => "Đang cập nhật: ngủ vẫn được nhưng nên tránh",
-            PowerAction::Reboot => "Đang cập nhật: không thể khởi động lại",
-            PowerAction::PowerOff => "Đang cập nhật: không thể tắt máy",
+            PowerAction::Suspend => s.power_updating_suspend,
+            PowerAction::Reboot => s.power_updating_reboot,
+            PowerAction::PowerOff => s.power_updating_off,
         };
         body.push(status_banner(
             warning.to_owned(),
@@ -2105,21 +2136,22 @@ fn power_section(app: &App) -> El<'_> {
 }
 
 fn telemetry_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let trailing = if app.telemetry_seen {
-        "1 giây/lần".to_owned()
+        s.telemetry_interval.to_owned()
     } else {
-        "Đang đọc...".to_owned()
+        s.telemetry_reading.to_owned()
     };
     let content = column![
-        section_title("Thông số", trailing),
+        section_title(s.telemetry_title, trailing),
         row![
-            metric_card("Công suất", fmt_watts(app.telemetry.apu_watts)),
-            metric_card("Nhiệt độ", fmt_temp(app.telemetry.temp_c)),
+            metric_card(s.metric_power, fmt_watts(app.telemetry.apu_watts)),
+            metric_card(s.metric_temp, fmt_temp(app.telemetry.temp_c)),
         ]
         .spacing(8),
         row![
-            metric_card("Pin", fmt_battery(app)),
-            metric_card("Quạt", fmt_fan(app)),
+            metric_card(s.metric_battery, fmt_battery(app)),
+            metric_card(s.metric_fan, fmt_fan(app)),
         ]
         .spacing(8),
     ]
@@ -2164,7 +2196,7 @@ fn summary_line(app: &App) -> String {
     };
     let mut parts = vec![battery];
     if let Some(secs) = app.battery_time_secs() {
-        parts.push(format_battery_time(secs));
+        parts.push(app.lang.format_battery_time(secs));
     }
     parts.extend([watts, temp, fan]);
     parts.join(" • ")
@@ -2200,12 +2232,14 @@ fn tab_bar(app: &App) -> El<'_> {
             } else {
                 ButtonKind::Secondary
             };
-            action_button(
-                tab.label(),
+            action_button_sized(
+                tab.label(app.lang),
                 Message::Ui(UiAction::SelectTab(tab)),
                 kind,
                 true,
                 Length::Fill,
+                14.0,
+                [8.0, 4.0],
             )
             .into()
         })
@@ -2214,16 +2248,15 @@ fn tab_bar(app: &App) -> El<'_> {
 }
 
 fn footer(app: &App) -> El<'_> {
+    let s = app.lang.strings();
     let gamepad = match &app.gamepad_status {
-        GamepadStatus::Pending => "Tay cầm: đang dò".to_owned(),
-        GamepadStatus::Ready => "Tay cầm: sẵn sàng".to_owned(),
-        GamepadStatus::Unavailable(reason) => format!("Tay cầm: không khả dụng ({reason})"),
+        GamepadStatus::Pending => s.gamepad_pending.to_owned(),
+        GamepadStatus::Ready => s.gamepad_ready.to_owned(),
+        GamepadStatus::Unavailable(reason) => app.lang.gamepad_unavailable(reason),
     };
     column![
         text(gamepad).size(13).color(MUTED_COLOR),
-        text("LB/RB đổi tab • ↑↓ chọn • ←→ chỉnh • A chọn • B/Esc đóng")
-            .size(13)
-            .color(MUTED_COLOR),
+        text(s.footer_controls).size(13).color(MUTED_COLOR),
     ]
     .spacing(4)
     .into()
@@ -2231,15 +2264,16 @@ fn footer(app: &App) -> El<'_> {
 
 pub fn view(ui: &Ui) -> El<'_> {
     let app = &ui.app;
+    let s = app.lang.strings();
     let mut items: Vec<El<'_>> = Vec::new();
 
     if let Some(error) = &app.daemon_error {
         items.push(status_banner(
-            format!("Daemon chưa chạy: {error}"),
+            app.lang.daemon_offline_error(error),
             Color::from_rgb8(66, 28, 28),
         ));
     } else if !app.daemon_online {
-        items.push(status_banner("Đang kết nối daemon...".to_owned(), WARN_BG));
+        items.push(status_banner(s.daemon_connecting.to_owned(), WARN_BG));
     }
     if let Some(notice) = &app.notice {
         items.push(status_banner(notice.clone(), WARN_BG));
@@ -2296,10 +2330,14 @@ pub fn view(ui: &Ui) -> El<'_> {
 
     let mut top_items: Vec<El<'_>> = vec![header(app), summary_bar(app)];
     if let Some((percent, severe)) = app.weak_battery() {
-        let title = if severe { "Pin rất yếu" } else { "Pin yếu" };
+        let title = if severe {
+            s.battery_critical
+        } else {
+            s.battery_low
+        };
         let time = app
             .battery_time_secs()
-            .map(|secs| format!(" — còn {}", format_battery_time(secs)))
+            .map(|secs| app.lang.weak_battery_time(secs))
             .unwrap_or_default();
         let background = if severe {
             Color::from_rgb8(66, 28, 28)
@@ -2406,21 +2444,18 @@ mod tests {
         });
         let _ = update(
             &mut ui,
-            Message::DaemonNotice("không hỗ trợ đường cong quạt".into()),
+            Message::DaemonNotice("fan curve not supported".into()),
         );
         assert!(ui.app.daemon_online);
-        assert_eq!(
-            ui.app.notice.as_deref(),
-            Some("không hỗ trợ đường cong quạt")
-        );
+        assert_eq!(ui.app.notice.as_deref(), Some("fan curve not supported"));
     }
 
     #[test]
     fn power_error_keeps_the_panel_open() {
         let mut ui = Ui::new();
-        let _ = update(&mut ui, Message::PowerError("đang cập nhật".into()));
+        let _ = update(&mut ui, Message::PowerError("update in progress".into()));
         assert!(!ui.app.closing);
-        assert_eq!(ui.app.power_error.as_deref(), Some("đang cập nhật"));
+        assert_eq!(ui.app.power_error.as_deref(), Some("update in progress"));
     }
 
     #[test]
@@ -2454,9 +2489,18 @@ mod tests {
         });
         assert_eq!(
             summary_line(&app),
+            "79% • ~2h15m • 9.3 W • 54 °C • 3200 RPM"
+        );
+        assert_eq!(fmt_battery(&app), "79% • Discharging • ~2h15m");
+
+        // Vietnamese keeps the localized wording and duration units.
+        app.lang = Lang::Vi;
+        assert_eq!(
+            summary_line(&app),
             "79% • ~2g15p • 9.3 W • 54 °C • 3200 RPM"
         );
         assert_eq!(fmt_battery(&app), "79% • Đang xả • ~2g15p");
+        app.lang = Lang::En;
 
         // UPower's bogus estimate must not appear anywhere.
         app.apply_upower_battery(Some(deckpanel_core::BatteryReading {
@@ -2465,7 +2509,19 @@ mod tests {
             watts: Some(0.015),
         }));
         assert_eq!(summary_line(&app), "79% • 9.3 W • 54 °C • 3200 RPM");
-        assert_eq!(fmt_battery(&app), "79% • Đang xả");
+        assert_eq!(fmt_battery(&app), "79% • Discharging");
+    }
+
+    #[test]
+    fn localized_labels_switch_between_en_and_vi() {
+        assert_eq!(Tab::Performance.label(Lang::En), "Performance");
+        assert_eq!(Tab::Performance.label(Lang::Vi), "Hiệu năng");
+        assert_eq!(power_label(Lang::En, PowerAction::PowerOff), "Power off");
+        assert_eq!(power_label(Lang::Vi, PowerAction::PowerOff), "Tắt máy");
+        assert_eq!(fan_mode_label(Lang::En, FanMode::Custom), "Custom");
+        assert_eq!(fan_mode_label(Lang::Vi, FanMode::Custom), "Tuỳ chỉnh");
+        assert_eq!(rgb_color_label(Lang::En, 0xFF_80_00), "Yellow");
+        assert_eq!(rgb_color_label(Lang::Vi, 0xFF_80_00), "Vàng");
     }
 
     #[test]

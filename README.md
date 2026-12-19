@@ -32,7 +32,11 @@ cargo run -p deckpanelctl -- input-mode
 agent, InputPlumber `CompositeDevice0`/`InterceptMode`, polkit, các điều khiển sysfs
 (kể cả LED RGB và firmware-attributes), `wpctl`/`pactl`/`kscreen-doctor`,
 power-profiles-daemon, steamos-manager và bản cài trùng.
-Mỗi mục in một dòng `OK` / `CẢNH BÁO` / `LỖI` kèm cách sửa; mã thoát khác 0 chỉ khi có `LỖI`.
+Mỗi mục in một dòng `OK` / `WARN` / `ERROR` kèm cách sửa; mã thoát khác 0 chỉ khi có `ERROR`.
+
+Giao diện `deckpanel-ui` mặc định dùng tiếng Anh (không tự theo locale hệ thống);
+chọn ngôn ngữ bằng `--lang en|vi` hoặc biến môi trường `DECKPANEL_LANG`
+(`--lang` ưu tiên hơn `DECKPANEL_LANG`).
 
 ## Đèn RGB, tuỳ chọn firmware, xoay màn hình, chuột + phím, MangoHud
 
@@ -41,7 +45,7 @@ Mỗi mục in một dòng `OK` / `CẢNH BÁO` / `LỖI` kèm cách sửa; mã 
   sáng. Độ sáng giảm bằng cách giảm giá trị màu. Bộ điều khiển không đọc lại được
   nên trạng thái là lựa chọn đã lưu; chưa từng chỉnh thì không đụng đèn.
   `deckpanelctl rgb`, `rgb on|off`, `rgb color <tên|RRGGBB>`, `rgb brightness <1-100>`,
-  `rgb effect <tinh|tho|cau-vong|pin>`. Hiệu ứng "theo % pin": xanh lá trên 50%,
+  `rgb effect <static|breathing|rainbow|battery>` (vẫn nhận `cycle`, `tinh`, `tho`, `cau-vong`, `pin` và tên màu tiếng Việt). Hiệu ứng "theo % pin": xanh lá trên 50%,
   vàng 21–50%, đỏ từ 20% trở xuống; daemon kiểm tra mỗi phút. Cầu vồng chỉ có
   3 mức sáng.
 - **Tuỳ chọn firmware** (`boot_sound`, `mcu_powersave` trong

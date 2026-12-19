@@ -23,12 +23,12 @@ const RGB_REPORT_ITEM: [u8; 2] = [0x85, 0x5A];
 const RGB_PACKET_LEN: usize = 64;
 /// Preset colors offered by the UI and `deckpanelctl`.
 pub const RGB_PRESET_COLORS: [u32; 6] = [
-    0xFF_FF_FF, // Trắng
-    0xFF_00_00, // Đỏ
-    0x00_FF_00, // Xanh lá
-    0x00_00_FF, // Xanh dương
-    0x80_00_FF, // Tím
-    0xFF_80_00, // Vàng
+    0xFF_FF_FF, // White
+    0xFF_00_00, // Red
+    0x00_FF_00, // Green
+    0x00_00_FF, // Blue
+    0x80_00_FF, // Purple
+    0xFF_80_00, // Yellow
 ];
 pub const RGB_DEFAULT_COLOR: u32 = 0xFF_FF_FF;
 pub const RGB_DEFAULT_BRIGHTNESS: u8 = 50;
@@ -57,11 +57,11 @@ impl RgbEffect {
     }
 
     pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "tinh" => Some(Self::Static),
-            "tho" => Some(Self::Breathing),
-            "cau-vong" => Some(Self::Cycle),
-            "pin" => Some(Self::Battery),
+        match name.trim().to_ascii_lowercase().as_str() {
+            "static" | "tinh" => Some(Self::Static),
+            "breathing" | "tho" => Some(Self::Breathing),
+            "cycle" | "rainbow" | "cau-vong" => Some(Self::Cycle),
+            "battery" | "pin" => Some(Self::Battery),
             _ => None,
         }
     }
@@ -354,7 +354,18 @@ mod tests {
         assert_eq!(parse_rgb_color("12345"), None);
         assert_eq!(parse_rgb_preset("red"), Some(0xFF_00_00));
         assert_eq!(parse_rgb_preset("vang"), Some(0xFF_80_00));
+        assert_eq!(parse_rgb_preset("yellow"), Some(0xFF_80_00));
         assert_eq!(parse_rgb_preset("Tím"), Some(0x80_00_FF));
         assert_eq!(parse_rgb_preset("#010203"), Some(0x01_02_03));
+        assert_eq!(RgbEffect::parse("static"), Some(RgbEffect::Static));
+        assert_eq!(RgbEffect::parse("tinh"), Some(RgbEffect::Static));
+        assert_eq!(RgbEffect::parse("breathing"), Some(RgbEffect::Breathing));
+        assert_eq!(RgbEffect::parse("tho"), Some(RgbEffect::Breathing));
+        assert_eq!(RgbEffect::parse("rainbow"), Some(RgbEffect::Cycle));
+        assert_eq!(RgbEffect::parse("cycle"), Some(RgbEffect::Cycle));
+        assert_eq!(RgbEffect::parse("cau-vong"), Some(RgbEffect::Cycle));
+        assert_eq!(RgbEffect::parse("battery"), Some(RgbEffect::Battery));
+        assert_eq!(RgbEffect::parse("pin"), Some(RgbEffect::Battery));
+        assert_eq!(RgbEffect::parse("unknown"), None);
     }
 }

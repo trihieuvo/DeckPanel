@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use crate::i18n::Lang;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendChoice {
     Auto,
@@ -16,7 +18,7 @@ impl BackendChoice {
             "layer-shell" => Ok(Self::LayerShell),
             "floating" => Ok(Self::Floating),
             other => Err(format!(
-                "giá trị --backend không hợp lệ: {other} (dùng auto|layer-shell|floating)"
+                "invalid --backend value: {other} (use auto|layer-shell|floating)"
             )),
         }
     }
@@ -25,6 +27,7 @@ impl BackendChoice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cli {
     pub backend: BackendChoice,
+    pub lang: Option<Lang>,
     pub session_bus: bool,
     pub sysfs_root: Option<PathBuf>,
     pub help: bool,
@@ -34,6 +37,7 @@ impl Default for Cli {
     fn default() -> Self {
         Self {
             backend: BackendChoice::Auto,
+            lang: None,
             session_bus: false,
             sysfs_root: None,
             help: false,
@@ -57,25 +61,32 @@ impl Cli {
             } else if arg == "--backend" {
                 let value = args
                     .next()
-                    .ok_or_else(|| "thiếu giá trị cho --backend".to_owned())?;
+                    .ok_or_else(|| "missing value for --backend".to_owned())?;
                 cli.backend = BackendChoice::parse(&value)?;
             } else if let Some(value) = arg.strip_prefix("--backend=") {
                 cli.backend = BackendChoice::parse(value)?;
+            } else if arg == "--lang" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "missing value for --lang".to_owned())?;
+                cli.lang = Some(Lang::parse(&value)?);
+            } else if let Some(value) = arg.strip_prefix("--lang=") {
+                cli.lang = Some(Lang::parse(value)?);
             } else if arg == "--sysfs-root" {
                 let value = args
                     .next()
-                    .ok_or_else(|| "thiếu đường dẫn cho --sysfs-root".to_owned())?;
+                    .ok_or_else(|| "missing path for --sysfs-root".to_owned())?;
                 if value.is_empty() {
-                    return Err("--sysfs-root rỗng".to_owned());
+                    return Err("--sysfs-root is empty".to_owned());
                 }
                 cli.sysfs_root = Some(PathBuf::from(value));
             } else if let Some(value) = arg.strip_prefix("--sysfs-root=") {
                 if value.is_empty() {
-                    return Err("--sysfs-root rỗng".to_owned());
+                    return Err("--sysfs-root is empty".to_owned());
                 }
                 cli.sysfs_root = Some(PathBuf::from(value));
             } else {
-                return Err(format!("tham số không nhận ra: {arg}"));
+                return Err(format!("unrecognized argument: {arg}"));
             }
         }
         Ok(cli)
@@ -83,15 +94,16 @@ impl Cli {
 }
 
 pub fn help_text() -> &'static str {
-    "deckpanel-ui - bảng điều khiển nổi cho ROG Ally\n\
+    "deckpanel-ui - floating quick panel for ROG Ally\n\
      \n\
-     Cách dùng: deckpanel-ui [--backend auto|layer-shell|floating] [--session-bus] [--sysfs-root <dir>]\n\
+     Usage: deckpanel-ui [--backend auto|layer-shell|floating] [--lang en|vi] [--session-bus] [--sysfs-root <dir>]\n\
      \n\
-       --backend auto         layer-shell trên Wayland không phải GNOME, còn lại cửa sổ thường (mặc định)\n\
-       --backend layer-shell  luôn dùng wlr-layer-shell\n\
-       --backend floating     luôn dùng cửa sổ thường\n\
-       --session-bus          dùng session D-Bus thay cho system bus (để test)\n\
-       --sysfs-root <dir>     đọc telemetry từ cây sysfs khác (để test)\n"
+       --backend auto         layer-shell on Wayland except GNOME, otherwise floating (default)\n\
+       --backend layer-shell  always use wlr-layer-shell\n\
+       --backend floating     always use a regular window\n\
+       --lang en|vi           UI language (default: DECKPANEL_LANG or en; ignores system locale)\n\
+       --session-bus          use the session D-Bus instead of the system bus (for testing)\n\
+       --sysfs-root <dir>     read telemetry from an alternate sysfs tree (for testing)\n"
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +164,8 @@ mod tests {
             [
                 "--backend",
                 "floating",
+                "--lang",
+                "vi",
                 "--session-bus",
                 "--sysfs-root",
                 "/tmp/sys",
@@ -161,6 +175,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cli.backend, BackendChoice::Floating);
+        assert_eq!(cli.lang, Some(Lang::Vi));
         assert!(cli.session_bus);
         assert_eq!(cli.sysfs_root, Some(PathBuf::from("/tmp/sys")));
     }
@@ -168,12 +183,13 @@ mod tests {
     #[test]
     fn parse_equals_forms() {
         let cli = Cli::parse(
-            ["--backend=layer-shell", "--sysfs-root=/x"]
+            ["--backend=layer-shell", "--lang=en", "--sysfs-root=/x"]
                 .into_iter()
                 .map(str::to_owned),
         )
         .unwrap();
         assert_eq!(cli.backend, BackendChoice::LayerShell);
+        assert_eq!(cli.lang, Some(Lang::En));
         assert_eq!(cli.sysfs_root, Some(PathBuf::from("/x")));
     }
 
@@ -181,6 +197,8 @@ mod tests {
     fn parse_rejects_bad_values() {
         assert!(Cli::parse(["--backend".to_owned()]).is_err());
         assert!(Cli::parse(["--backend=nope".to_owned()]).is_err());
+        assert!(Cli::parse(["--lang".to_owned()]).is_err());
+        assert!(Cli::parse(["--lang=fr".to_owned()]).is_err());
         assert!(Cli::parse(["--sysfs-root".to_owned()]).is_err());
         assert!(Cli::parse(["--what".to_owned()]).is_err());
     }

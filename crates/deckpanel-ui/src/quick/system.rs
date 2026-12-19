@@ -246,12 +246,12 @@ fn run_command(
         .stderr(Stdio::piped());
     let mut child = command
         .spawn()
-        .map_err(|error| format!("không chạy được {program}: {error}"))?;
+        .map_err(|error| format!("failed to run {program}: {error}"))?;
     let started = Instant::now();
     loop {
         if stop.is_some_and(StopLatch::is_stopped) {
             kill_reap(&mut child);
-            return Err("đã dừng".into());
+            return Err("stopped".into());
         }
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -271,12 +271,12 @@ fn run_command(
             }
             Ok(None) if started.elapsed() >= timeout => {
                 kill_reap(&mut child);
-                return Err(format!("{program} quá hạn sau {timeout:?}"));
+                return Err(format!("{program} timed out after {timeout:?}"));
             }
             Ok(None) => thread::sleep(PROCESS_POLL),
             Err(error) => {
                 kill_reap(&mut child);
-                return Err(format!("không chờ được {program}: {error}"));
+                return Err(format!("failed to wait for {program}: {error}"));
             }
         }
     }
@@ -307,8 +307,8 @@ async fn command_with_stop(
     let mut stopped = std::pin::pin!(stop.wait());
     match select(rx.as_mut(), stopped.as_mut()).await {
         Either::Left((Ok(result), _)) => result,
-        Either::Left((Err(_), _)) => Err("rfkill đã dừng".into()),
-        Either::Right(_) => Err("đã dừng".into()),
+        Either::Left((Err(_), _)) => Err("rfkill stopped".into()),
+        Either::Right(_) => Err("stopped".into()),
     }
 }
 
@@ -415,11 +415,11 @@ impl RadioShared {
                 None => {}
             }
             if self.stop.is_stopped() {
-                return Err("D-Bus đã dừng".into());
+                return Err("D-Bus stopped".into());
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err("D-Bus chưa sẵn sàng".into());
+                return Err("D-Bus not ready".into());
             }
             let (guard, _) = self
                 .connection_cv
@@ -480,7 +480,7 @@ impl WirelessRuntime {
         if let Err(error) = self.requests.unbounded_send(request)
             && let RadioRequest::Set { done, .. } = error.into_inner()
         {
-            done(Err("worker Wi-Fi/Bluetooth đã dừng".into()));
+            done(Err("Wi-Fi/Bluetooth worker stopped".into()));
         }
     }
 
@@ -698,8 +698,8 @@ async fn service_owned(conn: &zbus::Connection, name: &str) -> Option<bool> {
 async fn require_service(conn: &zbus::Connection, name: &str, label: &str) -> Result<(), String> {
     match service_owned(conn, name).await {
         Some(true) => Ok(()),
-        Some(false) => Err(format!("{label} không chạy")),
-        None => Err(format!("không đọc được trạng thái {label}")),
+        Some(false) => Err(format!("{label} is not running")),
+        None => Err(format!("failed to read {label} state")),
     }
 }
 
@@ -828,7 +828,7 @@ async fn enable_bluetooth_retry(conn: &zbus::Connection, stop: &StopLatch) -> Re
     let mut last_error;
     loop {
         if stop.is_stopped() {
-            return Err("đã dừng".into());
+            return Err("stopped".into());
         }
         let objects = managed_objects(conn).await;
         match objects.as_ref().and_then(adapter_from_objects) {
@@ -839,9 +839,9 @@ async fn enable_bluetooth_retry(conn: &zbus::Connection, stop: &StopLatch) -> Re
             },
             None => {
                 last_error = if objects.is_none() {
-                    "không đọc được adapter Bluetooth".into()
+                    "failed to read Bluetooth adapter".into()
                 } else {
-                    "không có adapter Bluetooth".into()
+                    "no Bluetooth adapter".into()
                 };
             }
         }
@@ -851,7 +851,7 @@ async fn enable_bluetooth_retry(conn: &zbus::Connection, stop: &StopLatch) -> Re
         let delay = std::pin::pin!(delay(BLUETOOTH_RETRY));
         let mut stopped = std::pin::pin!(stop.wait());
         if matches!(select(delay, stopped.as_mut()).await, Either::Right(_)) {
-            return Err("đã dừng".into());
+            return Err("stopped".into());
         }
     }
 }
@@ -866,7 +866,7 @@ async fn set_bluetooth_state(
     let rfkill = sysfs.rfkill("bluetooth");
     if enabled {
         if rfkill.is_some_and(|state| state.hard_blocked) {
-            return Err("bị khoá phần cứng (rfkill)".into());
+            return Err("hardware blocked (rfkill)".into());
         }
         if rfkill.is_some_and(|state| state.soft_blocked) {
             let mut command = Command::new("rfkill");
@@ -883,9 +883,9 @@ async fn set_bluetooth_state(
     }
     let objects = managed_objects(conn)
         .await
-        .ok_or_else(|| "không đọc được adapter Bluetooth".to_owned())?;
+        .ok_or_else(|| "failed to read Bluetooth adapter".to_owned())?;
     let Some((path, _)) = adapter_from_objects(&objects) else {
-        return Err("không có adapter Bluetooth".into());
+        return Err("no Bluetooth adapter".into());
     };
     set_adapter_powered(conn, &path, false).await
 }
@@ -1007,7 +1007,7 @@ async fn handle_radio_request(
         done,
     } = request;
     if shared.stop.is_stopped() {
-        done(Err("đã dừng".into()));
+        done(Err("stopped".into()));
         return;
     }
     let result = match kind {
@@ -1171,7 +1171,7 @@ fn spawn_radio_thread(
                         return;
                     }
                     None => {
-                        shared.publish_connection(Err("D-Bus đã dừng".into()));
+                        shared.publish_connection(Err("D-Bus stopped".into()));
                         return;
                     }
                 };
@@ -1223,12 +1223,12 @@ impl SystemBackend {
         let device = self
             .sysfs
             .backlight()
-            .ok_or_else(|| "không có đèn nền".to_owned())?;
+            .ok_or_else(|| "no backlight".to_owned())?;
         let raw = brightness_to_raw(percent, device.max_brightness);
         let connection = self
             .wireless
             .as_ref()
-            .ok_or_else(|| "chưa theo dõi D-Bus".to_owned())?
+            .ok_or_else(|| "D-Bus watcher not started".to_owned())?
             .connection()?;
         zbus::block_on(set_brightness_logind(&connection, &device.device, raw))
             .map_err(|error| format!("logind: {error}"))
@@ -1344,7 +1344,7 @@ impl QuickBackend for SystemBackend {
 
     fn set_mangohud_visible(&mut self, visible: bool) -> Result<(), String> {
         let path = mangohud::config_path()
-            .ok_or_else(|| "không tìm thấy thư mục cấu hình MangoHud".to_owned())?;
+            .ok_or_else(|| "MangoHud config directory not found".to_owned())?;
         mangohud::set_visible_at(&path, visible)
     }
 
@@ -1368,7 +1368,7 @@ impl QuickBackend for SystemBackend {
         if let Some(runtime) = &self.wireless {
             runtime.send(RadioKind::Wifi, enabled, done);
         } else {
-            done(Err("chưa theo dõi Wi-Fi".into()));
+            done(Err("Wi-Fi watcher not started".into()));
         }
     }
 
@@ -1376,7 +1376,7 @@ impl QuickBackend for SystemBackend {
         if let Some(runtime) = &self.wireless {
             runtime.send(RadioKind::Bluetooth, enabled, done);
         } else {
-            done(Err("chưa theo dõi Bluetooth".into()));
+            done(Err("Bluetooth watcher not started".into()));
         }
     }
 

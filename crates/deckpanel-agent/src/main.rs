@@ -313,10 +313,13 @@ async fn send_alert(
     }
     let (summary, body) = match alert {
         Alert::Low => (
-            "Pin yếu",
-            format!("Pin còn {percent}%. Cắm sạc để tránh tắt máy."),
+            "Low battery",
+            format!("Battery at {percent}%. Plug in to avoid shutting down."),
         ),
-        Alert::Critical => ("Pin rất yếu", format!("Pin còn {percent}%. Cắm sạc ngay!")),
+        Alert::Critical => (
+            "Critical battery",
+            format!("Battery at {percent}%. Plug in now!"),
+        ),
     };
     let hints: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
     session
@@ -352,7 +355,7 @@ async fn run_battery_alerts() -> zbus::Result<()> {
     {
         Ok(connection) => Some(connection),
         Err(error) => {
-            eprintln!("deckpanel-agent: session bus cho thông báo pin: {error}");
+            eprintln!("deckpanel-agent: session bus for battery notification: {error}");
             None
         }
     };
@@ -365,7 +368,7 @@ async fn run_battery_alerts() -> zbus::Result<()> {
         if let Some(session) = &session
             && let Err(error) = send_alert(session, alert, percent).await
         {
-            eprintln!("deckpanel-agent: thông báo pin: {error}");
+            eprintln!("deckpanel-agent: battery notification: {error}");
         }
     }
     while let Some(message) = events.next().await {
@@ -382,7 +385,7 @@ async fn run_battery_alerts() -> zbus::Result<()> {
             if let Some(session) = &session
                 && let Err(error) = send_alert(session, alert, percent).await
             {
-                eprintln!("deckpanel-agent: thông báo pin: {error}");
+                eprintln!("deckpanel-agent: battery notification: {error}");
             }
         }
     }

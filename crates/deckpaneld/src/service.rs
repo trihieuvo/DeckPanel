@@ -285,7 +285,7 @@ impl Service {
         let mut inner = self.inner.lock().await;
         if !self.sysfs.has_fan_curve() {
             return Err(ServiceError::InvalidInput(
-                "Không hỗ trợ đường cong quạt".into(),
+                "Fan curve not supported".into(),
             ));
         }
         let mut config = inner.config.clone();
@@ -318,13 +318,13 @@ impl Service {
         self.authorize(sender).await?;
         let points: [(u8, u8); 8] = points
             .try_into()
-            .map_err(|_| ServiceError::InvalidInput("cần đúng 8 điểm đường cong quạt".into()))?;
+            .map_err(|_| ServiceError::InvalidInput("exactly 8 fan curve points are required".into()))?;
         let safe = enforce_fan_safety(points);
         let _hardware = self.hardware.lock().await;
         let mut inner = self.inner.lock().await;
         if !self.sysfs.has_fan_curve() {
             return Err(ServiceError::InvalidInput(
-                "Không hỗ trợ đường cong quạt".into(),
+                "Fan curve not supported".into(),
             ));
         }
         self.sysfs.set_fan_curve(safe).map_err(io_error)?;
@@ -484,7 +484,7 @@ impl Service {
         let _hardware = self.hardware.lock().await;
         let mut inner = self.inner.lock().await;
         if !self.sysfs.cpu_boost_supported() {
-            return Err(ServiceError::InvalidInput("Không hỗ trợ CPU Boost".into()));
+            return Err(ServiceError::InvalidInput("CPU Boost not supported".into()));
         }
         self.sysfs.set_cpu_boost(enabled).map_err(io_error)?;
         let mut config = inner.config.clone();
@@ -500,7 +500,7 @@ impl Service {
         let mut inner = self.inner.lock().await;
         if !self.sysfs.gpu_supported() {
             return Err(ServiceError::InvalidInput(
-                "Không hỗ trợ khoá xung GPU".into(),
+                "GPU clock lock not supported".into(),
             ));
         }
         let applied = self.sysfs.set_gpu_clock(mhz).map_err(io_error)?;
@@ -538,16 +538,16 @@ impl Service {
     ) -> Result<(), ServiceError> {
         self.authorize(sender).await?;
         let effect = RgbEffect::from_u8(effect).ok_or_else(|| {
-            ServiceError::InvalidInput(format!("hiệu ứng đèn không hợp lệ: {effect}"))
+            ServiceError::InvalidInput(format!("invalid RGB effect: {effect}"))
         })?;
         if !(1..=100).contains(&brightness) {
             return Err(ServiceError::InvalidInput(
-                "độ sáng RGB phải trong khoảng 1..=100".into(),
+                "RGB brightness must be in 1..=100".into(),
             ));
         }
         let _hardware = self.hardware.lock().await;
         if !self.sysfs.rgb_supported() {
-            return Err(ServiceError::InvalidInput("Không hỗ trợ đèn RGB".into()));
+            return Err(ServiceError::InvalidInput("RGB LED not supported".into()));
         }
         let mut inner = self.inner.lock().await;
         let rgb = RgbConfig {
@@ -618,7 +618,7 @@ impl Service {
         let _hardware = self.hardware.lock().await;
         if !self.sysfs.firmware_supported(option) {
             return Err(ServiceError::InvalidInput(format!(
-                "Không hỗ trợ tuỳ chọn firmware {}",
+                "Firmware option {} is not supported",
                 option.as_str()
             )));
         }
@@ -840,7 +840,7 @@ impl Service {
             .input_mode
             .read_state()
             .await
-            .map_err(|e| format!("không đọc được InputPlumber: {e}"))?;
+            .map_err(|e| format!("failed to read InputPlumber: {e}"))?;
         let saved = SavedInputMode {
             target_ids: if original.target_ids.is_empty() {
                 DEFAULT_TARGETS.iter().map(|id| (*id).to_owned()).collect()
@@ -860,13 +860,13 @@ impl Service {
             self.saved_state_path(),
             format!("{}\n{}\n", saved.profile_path, saved.target_ids.join(",")),
         )
-        .map_err(|e| format!("không lưu được chế độ cũ: {e}"))?;
+        .map_err(|e| format!("failed to save previous mode: {e}"))?;
 
         let mut failure: Option<String> = None;
         if let Err(err) = self.input_mode.load_profile_path(&custom_path).await {
-            failure = Some(format!("không nạp hồ sơ chuột + phím: {err}"));
+            failure = Some(format!("failed to load mouse + keyboard profile: {err}"));
         } else if let Err(err) = self.input_mode.set_target_devices(&mouse_targets).await {
-            failure = Some(format!("không đặt target chuột + bàn phím: {err}"));
+            failure = Some(format!("failed to set mouse + keyboard targets: {err}"));
         }
         if let Some(error) = failure {
             // Roll back anything that may have changed.
@@ -876,20 +876,20 @@ impl Service {
                 .load_profile_path(&saved.profile_path)
                 .await
             {
-                rollback_errors.push(format!("hồ sơ cũ: {err}"));
+                rollback_errors.push(format!("previous profile: {err}"));
             }
             if let Err(err) = self
                 .input_mode
                 .set_target_devices(&saved.target_ids)
                 .await
             {
-                rollback_errors.push(format!("target cũ: {err}"));
+                rollback_errors.push(format!("previous targets: {err}"));
             }
             return Err(if rollback_errors.is_empty() {
                 error
             } else {
                 format!(
-                    "{error}; rollback thất bại: {}",
+                    "{error}; rollback failed: {}",
                     rollback_errors.join(", ")
                 )
             });
@@ -912,14 +912,14 @@ impl Service {
             .load_profile_path(&saved.profile_path)
             .await
         {
-            errors.push(format!("hồ sơ cũ: {err}"));
+            errors.push(format!("previous profile: {err}"));
         }
         if let Err(err) = self
             .input_mode
             .set_target_devices(&saved.target_ids)
             .await
         {
-            errors.push(format!("target cũ: {err}"));
+            errors.push(format!("previous targets: {err}"));
         }
         if errors.is_empty() {
             let _ = std::fs::remove_file(self.saved_state_path());
@@ -962,10 +962,10 @@ impl Service {
             .load_profile_path(profile)
             .await
         {
-            errors.push(format!("hồ sơ mặc định: {err}"));
+            errors.push(format!("default profile: {err}"));
         }
         if let Err(err) = self.input_mode.set_target_devices(&targets).await {
-            errors.push(format!("target mặc định: {err}"));
+            errors.push(format!("default targets: {err}"));
         }
         if errors.is_empty() {
             let _ = std::fs::remove_file(self.saved_state_path());
@@ -982,7 +982,7 @@ impl Service {
             "mouse" => true,
             other => {
                 return Err(ServiceError::InvalidInput(format!(
-                    "chế độ nhập không hợp lệ: {other}"
+                    "invalid input mode: {other}"
                 )));
             }
         };
@@ -990,7 +990,7 @@ impl Service {
             let has_agent = !self.owners.lock().await.hotkey.is_empty();
             if !has_agent {
                 return Err(ServiceError::Failed(
-                    "deckpanel-agent chưa kết nối; chưa thể chuyển sang chuột + phím".into(),
+                    "deckpanel-agent is not connected; cannot switch to mouse + keyboard".into(),
                 ));
             }
         }
@@ -1172,7 +1172,7 @@ impl Service {
                 .any(is_update_inhibitor);
             if self.update_lock.exists() || update_inhibitor {
                 return Err(ServiceError::Failed(
-                    "Không thể khởi động lại hoặc tắt máy khi đang cập nhật".into(),
+                    "Cannot reboot or power off while an update is in progress".into(),
                 ));
             }
         }

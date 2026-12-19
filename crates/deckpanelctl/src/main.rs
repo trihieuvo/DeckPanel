@@ -13,46 +13,46 @@ use deckpanel_ipc::{
 use zbus::Connection;
 
 const HELP: &str = "\
-deckpanelctl - điều khiển DeckPanel
+deckpanelctl - control DeckPanel
 
-Cách dùng:
-  deckpanelctl [TÙY CHỌN] <LỆNH>
+Usage:
+  deckpanelctl [OPTIONS] <COMMAND>
 
-Lệnh:
-  status                                          Xem trạng thái hiện tại
-  doctor                                          Kiểm tra hệ thống (chỉ đọc, không cần sudo)
-  tdp <W>                                         Đặt TDP cho cả 3 giới hạn
-  limits <spl> <sppt> <fppt>                      Đặt từng giới hạn công suất (W)
-  profile <low-power|balanced|performance>        Đổi chế độ điện
-  charge <40-100>                                 Đặt giới hạn sạc pin (%)
-  fan                                             Xem đường cong quạt
-  fan <auto|quiet|cool|custom>                    Đổi chế độ quạt
-  fan curve <p1> ... <p8>                         Đặt 8 điểm % (10-100, hoặc temp:pct)
-  ac                                              Xem tự đổi preset theo nguồn
-  ac <on|off> [preset cắm] [preset pin]           Bật/tắt (dùng - để bỏ gán)
-  cpu-boost                                       Xem CPU Boost
-  cpu-boost <on|off>                              Bật/tắt CPU Boost
-  gpu-clock                                       Xem khoá xung GPU
-  gpu-clock <auto|MHz>                            Tự động hoặc khoá xung (MHz)
-  rgb                                             Xem đèn RGB
-  rgb <on|off>                                    Bật/tắt đèn RGB
-  rgb color <tên|RRGGBB>                          Đổi màu (trang, do, xanh-la, xanh-duong, tim, vang)
-  rgb effect <tinh|tho|cau-vong|pin>              Hiệu ứng (pin: màu theo % pin)
-  rgb brightness <1-100>                          Đặt độ sáng RGB (%)
-  firmware                                        Xem công tắc firmware
-  firmware <boot-sound|mcu-powersave> <on|off>    Bật/tắt tuỳ chọn firmware
-  input-mode                                      Xem chế độ tay cầm / chuột + phím
-  input-mode <gamepad|mouse>                      Đổi chế độ (gamepad = trả về tay cầm)
-  preset list                                    Liệt kê preset
-  preset apply <name>                             Áp dụng preset
+Commands:
+  status                                          Show current status
+  doctor                                          Check system health (read-only, no sudo)
+  tdp <W>                                         Set TDP for all 3 power limits
+  limits <spl> <sppt> <fppt>                      Set individual power limits (W)
+  profile <low-power|balanced|performance>        Set power profile
+  charge <40-100>                                 Set battery charge limit (%)
+  fan                                             Show fan curve
+  fan <auto|quiet|cool|custom>                    Set fan mode
+  fan curve <p1> ... <p8>                         Set 8 curve points % (10-100, or temp:pct)
+  ac                                              Show AC/battery preset policy
+  ac <on|off> [ac-preset] [battery-preset]        Enable/disable (use - to clear)
+  cpu-boost                                       Show CPU Boost state
+  cpu-boost <on|off>                              Enable/disable CPU Boost
+  gpu-clock                                       Show GPU clock lock
+  gpu-clock <auto|MHz>                            Auto or lock GPU clock (MHz)
+  rgb                                             Show RGB ring state
+  rgb <on|off>                                    Turn RGB rings on/off
+  rgb color <name|RRGGBB>                         Set color (white, red, green, blue, purple, yellow; Vietnamese aliases supported)
+  rgb effect <static|breathing|rainbow|battery>   Set effect (aliases: cycle, tinh, tho, cau-vong, pin)
+  rgb brightness <1-100>                          Set RGB brightness (%)
+  firmware                                        Show firmware toggles
+  firmware <boot-sound|mcu-powersave> <on|off>    Enable/disable firmware option
+  input-mode                                      Show gamepad / mouse + keyboard mode
+  input-mode <gamepad|mouse>                      Switch mode (gamepad = restore controller)
+  preset list                                     List presets
+  preset apply <name>                             Apply a preset
   preset save <name> <spl> <sppt> <fppt> <profile>
-                                                  Lưu preset (thêm hoặc ghi đè)
-  preset delete <name>                            Xoá preset
-  --help                                          Hiện trợ giúp này
+                                                  Save preset (add or overwrite)
+  preset delete <name>                            Delete a preset
+  --help                                          Show this help
 
-Tùy chọn:
-  --session-bus          Dùng session bus thay vì system bus (để thử nghiệm)
-  --sysfs-root <dir>     Đọc sysfs từ thư mục gốc khác (mặc định /sys)
+Options:
+  --session-bus          Use the session bus instead of the system bus (for testing)
+  --sysfs-root <dir>     Read sysfs from an alternate root directory (default /sys)
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,22 +123,22 @@ enum PresetCommand {
 
 fn parse_u32(s: &str, what: &str) -> Result<u32, String> {
     s.parse::<u32>()
-        .map_err(|_| format!("{what} phải là số nguyên không âm: {s}"))
+        .map_err(|_| format!("{what} must be a non-negative integer: {s}"))
 }
 
 fn parse_profile(s: &str) -> Result<Profile, String> {
     s.parse::<Profile>().map_err(|_| {
-        format!("profile không hợp lệ: {s} (chọn low-power, balanced hoặc performance)")
+        format!("invalid profile: {s} (use low-power, balanced, or performance)")
     })
 }
 
 fn parse_charge(s: &str) -> Result<u8, String> {
     let value = s
         .parse::<u8>()
-        .map_err(|_| format!("charge phải là số nguyên từ 40 đến 100: {s}"))?;
+        .map_err(|_| format!("charge must be an integer between 40 and 100: {s}"))?;
     if !CHARGE_LIMIT_RANGE.contains(&value) {
         return Err(format!(
-            "charge phải nằm trong khoảng {}..={}: {s}",
+            "charge must be in {}..={}: {s}",
             CHARGE_LIMIT_RANGE.start(),
             CHARGE_LIMIT_RANGE.end()
         ));
@@ -149,23 +149,23 @@ fn parse_charge(s: &str) -> Result<u8, String> {
 fn parse_fan_pct(s: &str) -> Result<u8, String> {
     let value = s
         .parse::<u8>()
-        .map_err(|_| format!("phần trăm quạt phải là số nguyên 10..=100: {s}"))?;
+        .map_err(|_| format!("fan percentage must be an integer in 10..=100: {s}"))?;
     if !(10..=100).contains(&value) {
-        return Err(format!("phần trăm quạt phải nằm trong 10..=100: {s}"));
+        return Err(format!("fan percentage must be in 10..=100: {s}"));
     }
     Ok(value)
 }
 
 fn parse_fan_curve(args: &[String]) -> Result<[(u8, u8); 8], String> {
     if args.len() != 8 {
-        return Err("cách dùng: fan curve <p1> ... <p8> (hoặc temp:pct)".to_owned());
+        return Err("usage: fan curve <p1> ... <p8> (or temp:pct)".to_owned());
     }
     let mut points = [(0u8, 0u8); 8];
     for (index, raw) in args.iter().enumerate() {
         points[index] = if let Some((temp, pct)) = raw.split_once(':') {
             let temp = temp
                 .parse::<u8>()
-                .map_err(|_| format!("nhiệt độ quạt phải là số nguyên 0..=255: {temp}"))?;
+                .map_err(|_| format!("fan temperature must be an integer in 0..=255: {temp}"))?;
             (temp, parse_fan_pct(pct)?)
         } else {
             (FAN_TEMPS[index], parse_fan_pct(raw)?)
@@ -198,7 +198,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
             "--sysfs-root" => {
                 let value = args
                     .get(i + 1)
-                    .ok_or_else(|| "thiếu giá trị cho --sysfs-root".to_owned())?;
+                    .ok_or_else(|| "missing value for --sysfs-root".to_owned())?;
                 sysfs_root = Some(PathBuf::from(value));
                 i += 2;
             }
@@ -207,7 +207,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 i += 1;
             }
             arg if arg.starts_with('-') => {
-                return Err(format!("tùy chọn không hợp lệ: {arg}"));
+                return Err(format!("invalid option: {arg}"));
             }
             _ => {
                 rest.push(args[i].clone());
@@ -217,31 +217,31 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
     }
 
     if rest.is_empty() {
-        return Err("thiếu lệnh (xem --help)".to_owned());
+        return Err("missing command (see --help)".to_owned());
     }
 
     let command = match rest[0].as_str() {
         "status" => {
             if rest.len() != 1 {
-                return Err("status không nhận tham số".to_owned());
+                return Err("status takes no arguments".to_owned());
             }
             Command::Status
         }
         "doctor" => {
             if rest.len() != 1 {
-                return Err("doctor không nhận tham số".to_owned());
+                return Err("doctor takes no arguments".to_owned());
             }
             Command::Doctor
         }
         "tdp" => {
             if rest.len() != 2 {
-                return Err("cách dùng: tdp <W>".to_owned());
+                return Err("usage: tdp <W>".to_owned());
             }
             Command::Tdp(parse_u32(&rest[1], "W")?)
         }
         "limits" => {
             if rest.len() != 4 {
-                return Err("cách dùng: limits <spl> <sppt> <fppt>".to_owned());
+                return Err("usage: limits <spl> <sppt> <fppt>".to_owned());
             }
             Command::Limits {
                 spl: parse_u32(&rest[1], "spl")?,
@@ -251,13 +251,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         }
         "profile" => {
             if rest.len() != 2 {
-                return Err("cách dùng: profile <low-power|balanced|performance>".to_owned());
+                return Err("usage: profile <low-power|balanced|performance>".to_owned());
             }
             Command::Profile(parse_profile(&rest[1])?)
         }
         "charge" => {
             if rest.len() != 2 {
-                return Err("cách dùng: charge <40-100>".to_owned());
+                return Err("usage: charge <40-100>".to_owned());
             }
             Command::Charge(parse_charge(&rest[1])?)
         }
@@ -270,7 +270,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 Some("curve") => FanCommand::Curve(parse_fan_curve(&rest[2..])?),
                 Some(_) => {
                     return Err(
-                        "cách dùng: fan [auto|quiet|cool|custom|curve <p1> ... <p8>]".to_owned(),
+                        "usage: fan [auto|quiet|cool|custom|curve <p1> ... <p8>]".to_owned(),
                     );
                 }
             };
@@ -284,7 +284,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                     "on" => true,
                     "off" => false,
                     _ => {
-                        return Err("cách dùng: ac [on|off [preset cắm] [preset pin]]".to_owned());
+                        return Err("usage: ac [on|off [ac-preset] [battery-preset]]".to_owned());
                     }
                 };
                 let preset = |value: &str| {
@@ -300,7 +300,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                     battery_preset: rest.get(3).map(|value| preset(value)),
                 }
             } else {
-                return Err("cách dùng: ac [on|off [preset cắm] [preset pin]]".to_owned());
+                return Err("usage: ac [on|off [ac-preset] [battery-preset]]".to_owned());
             };
             Command::Ac(command)
         }
@@ -310,9 +310,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 [_, value] => match value.as_str() {
                     "on" => Some(true),
                     "off" => Some(false),
-                    _ => return Err("cách dùng: cpu-boost [on|off]".to_owned()),
+                    _ => return Err("usage: cpu-boost [on|off]".to_owned()),
                 },
-                _ => return Err("cách dùng: cpu-boost [on|off]".to_owned()),
+                _ => return Err("usage: cpu-boost [on|off]".to_owned()),
             };
             Command::CpuBoost(command)
         }
@@ -321,7 +321,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 [_] => None,
                 [_, value] if value == "auto" => Some(0),
                 [_, value] => Some(parse_u32(value, "MHz")?),
-                _ => return Err("cách dùng: gpu-clock [auto|<MHz>]".to_owned()),
+                _ => return Err("usage: gpu-clock [auto|<MHz>]".to_owned()),
             };
             Command::GpuClock(command)
         }
@@ -332,24 +332,24 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 [_, value] if value == "off" => RgbCommand::Enabled(false),
                 [_, sub, value] if sub == "effect" => RgbCommand::Effect(
                     RgbEffect::parse(value)
-                        .ok_or_else(|| format!("hiệu ứng RGB không hợp lệ: {value}"))?,
+                        .ok_or_else(|| format!("invalid RGB effect: {value}"))?,
                 ),
                 [_, sub, value] if sub == "color" => RgbCommand::Color(
                     parse_rgb_preset(value)
-                        .ok_or_else(|| format!("màu RGB không hợp lệ: {value}"))?,
+                        .ok_or_else(|| format!("invalid RGB color: {value}"))?,
                 ),
                 [_, sub, value] if sub == "brightness" => {
                     let percent = value.parse::<u8>().map_err(|_| {
-                        format!("độ sáng RGB phải là số nguyên 1..=100: {value}")
+                        format!("RGB brightness must be an integer in 1..=100: {value}")
                     })?;
                     if !(1..=100).contains(&percent) {
-                        return Err(format!("độ sáng RGB phải nằm trong 1..=100: {value}"));
+                        return Err(format!("RGB brightness must be in 1..=100: {value}"));
                     }
                     RgbCommand::Brightness(percent)
                 }
                 _ => {
                     return Err(
-                        "cách dùng: rgb [on|off|color <tên|RRGGBB>|effect <tinh|tho|cau-vong|pin>|brightness <1-100>]".to_owned(),
+                        "usage: rgb [on|off|color <name|RRGGBB>|effect <static|breathing|rainbow|battery>|brightness <1-100>]".to_owned(),
                     );
                 }
             };
@@ -361,22 +361,20 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 [_, option, value] => {
                     let option: FirmwareOption = option
                         .parse()
-                        .map_err(|_| format!("tuỳ chọn firmware không hợp lệ: {option}"))?;
+                        .map_err(|_| format!("invalid firmware option: {option}"))?;
                     let enabled = match value.as_str() {
                         "on" => true,
                         "off" => false,
                         _ => {
                             return Err(
-                                "cách dùng: firmware [boot-sound|mcu-powersave on|off]".to_owned(),
+                                "usage: firmware [boot-sound|mcu-powersave on|off]".to_owned(),
                             );
                         }
                     };
                     Some((option, enabled))
                 }
                 _ => {
-                    return Err(
-                        "cách dùng: firmware [boot-sound|mcu-powersave on|off]".to_owned(),
-                    );
+                    return Err("usage: firmware [boot-sound|mcu-powersave on|off]".to_owned());
                 }
             };
             Command::Firmware(command)
@@ -386,32 +384,32 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 [_] => None,
                 [_, mode] if mode == "gamepad" || mode == "mouse" => Some(mode.clone()),
                 _ => {
-                    return Err("cách dùng: input-mode [gamepad|mouse]".to_owned());
+                    return Err("usage: input-mode [gamepad|mouse]".to_owned());
                 }
             };
             Command::InputMode(command)
         }
         "preset" => {
             if rest.len() < 2 {
-                return Err("cách dùng: preset list|apply|save|delete ...".to_owned());
+                return Err("usage: preset list|apply|save|delete ...".to_owned());
             }
             let sub = match rest[1].as_str() {
                 "list" => {
                     if rest.len() != 2 {
-                        return Err("cách dùng: preset list".to_owned());
+                        return Err("usage: preset list".to_owned());
                     }
                     PresetCommand::List
                 }
                 "apply" => {
                     if rest.len() != 3 {
-                        return Err("cách dùng: preset apply <name>".to_owned());
+                        return Err("usage: preset apply <name>".to_owned());
                     }
                     PresetCommand::Apply(rest[2].clone())
                 }
                 "save" => {
                     if rest.len() != 7 {
                         return Err(
-                            "cách dùng: preset save <name> <spl> <sppt> <fppt> <profile>"
+                            "usage: preset save <name> <spl> <sppt> <fppt> <profile>"
                                 .to_owned(),
                         );
                     }
@@ -425,15 +423,15 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 }
                 "delete" => {
                     if rest.len() != 3 {
-                        return Err("cách dùng: preset delete <name>".to_owned());
+                        return Err("usage: preset delete <name>".to_owned());
                     }
                     PresetCommand::Delete(rest[2].clone())
                 }
-                other => return Err(format!("lệnh con preset không hợp lệ: {other}")),
+                other => return Err(format!("invalid preset subcommand: {other}")),
             };
             Command::Preset(sub)
         }
-        other => return Err(format!("lệnh không hợp lệ: {other}")),
+        other => return Err(format!("invalid command: {other}")),
     };
 
     Ok(Cli {
@@ -453,7 +451,7 @@ async fn connect(cli: &Cli) -> Result<Connection, String> {
     } else {
         Connection::system().await
     };
-    result.map_err(|e| format!("không kết nối được D-Bus: {}", one_line(e)))
+    result.map_err(|e| format!("failed to connect to D-Bus: {}", one_line(e)))
 }
 
 fn print_state(state: &State) {
@@ -473,12 +471,12 @@ fn print_state(state: &State) {
     println!("TDP: {limits}");
     println!("Profile: {}", state.profile);
     if state.charge_limit == 0 {
-        println!("Charge limit: không hỗ trợ");
+        println!("Charge limit: unsupported");
     } else {
         println!("Charge limit: {}%", state.charge_limit);
     }
     if state.active_preset.is_empty() {
-        println!("Active preset: (không có)");
+        println!("Active preset: (none)");
     } else {
         println!("Active preset: {}", state.active_preset);
     }
@@ -487,7 +485,7 @@ fn print_state(state: &State) {
 
 fn print_presets(presets: &[PresetDto], indent: &str) {
     if presets.is_empty() {
-        println!("{indent}(không có preset)");
+        println!("{indent}(no presets)");
         return;
     }
     for p in presets {
@@ -508,7 +506,7 @@ fn format_fan_points(points: &[(u8, u8)]) -> String {
 
 fn print_fan_state(state: &FanStateDto) {
     if !state.available {
-        println!("Fan: không hỗ trợ đường cong quạt");
+        println!("Fan: fan curve not supported");
         return;
     }
     println!("Fan mode: {}", state.mode);
@@ -518,7 +516,7 @@ fn print_fan_state(state: &FanStateDto) {
 
 fn preset_or_default(name: &str) -> &str {
     if name.is_empty() {
-        "không đổi"
+        "unchanged"
     } else {
         name
     }
@@ -526,55 +524,55 @@ fn preset_or_default(name: &str) -> &str {
 
 fn print_cpu_boost(state: &TuningStateDto) {
     if !state.cpu_boost_supported {
-        println!("CPU Boost: không hỗ trợ");
+        println!("CPU Boost: unsupported");
     } else if state.cpu_boost {
-        println!("CPU Boost: bật");
+        println!("CPU Boost: on");
     } else {
-        println!("CPU Boost: tắt");
+        println!("CPU Boost: off");
     }
 }
 
 fn print_gpu_clock(state: &TuningStateDto) {
     if !state.gpu_supported {
-        println!("GPU clock: không hỗ trợ");
+        println!("GPU clock: unsupported");
         return;
     }
     if state.gpu_manual {
-        println!("GPU clock: khoá {} MHz", state.gpu_clock_mhz);
+        println!("GPU clock: locked {} MHz", state.gpu_clock_mhz);
     } else {
-        println!("GPU clock: tự động");
+        println!("GPU clock: auto");
     }
     println!("GPU range: {}–{} MHz", state.gpu_min_mhz, state.gpu_max_mhz);
 }
 
 fn print_rgb_state(state: &RgbStateDto) {
     if !state.available {
-        println!("RGB: không có LED RGB");
+        println!("RGB: no RGB LED");
         return;
     }
-    println!("RGB: {}", if state.enabled { "bật" } else { "tắt" });
-    println!("Màu RGB: #{:06X}", state.color & 0x00FF_FFFF);
-    println!("Độ sáng RGB: {}%", state.brightness);
+    println!("RGB: {}", if state.enabled { "on" } else { "off" });
+    println!("RGB color: #{:06X}", state.color & 0x00FF_FFFF);
+    println!("RGB brightness: {}%", state.brightness);
     let effect = match RgbEffect::from_u8(state.effect) {
-        Some(RgbEffect::Breathing) => "thở",
-        Some(RgbEffect::Cycle) => "cầu vồng",
-        Some(RgbEffect::Battery) => "theo % pin",
-        _ => "tĩnh",
+        Some(RgbEffect::Breathing) => "breathing",
+        Some(RgbEffect::Cycle) => "rainbow",
+        Some(RgbEffect::Battery) => "battery",
+        _ => "static",
     };
-    println!("Hiệu ứng RGB: {effect}");
+    println!("RGB effect: {effect}");
 }
 
 fn print_firmware_state(state: &FirmwareStateDto) {
     let show = |label: &str, supported: bool, enabled: bool| {
         if !supported {
-            println!("{label}: không hỗ trợ");
+            println!("{label}: unsupported");
         } else {
-            println!("{label}: {}", if enabled { "bật" } else { "tắt" });
+            println!("{label}: {}", if enabled { "on" } else { "off" });
         }
     };
-    show("Âm thanh khởi động", state.boot_sound_supported, state.boot_sound);
+    show("Boot sound", state.boot_sound_supported, state.boot_sound);
     show(
-        "Tiết kiệm nguồn MCU",
+        "MCU power save",
         state.mcu_powersave_supported,
         state.mcu_powersave,
     );
@@ -582,27 +580,27 @@ fn print_firmware_state(state: &FirmwareStateDto) {
 
 fn print_input_mode(mode: &InputModeDto) {
     if !mode.available {
-        println!("Chế độ tay cầm: không hỗ trợ InputPlumber");
+        println!("Controller mode: InputPlumber not supported");
     } else if mode.mode == "mouse" {
-        println!("Chế độ tay cầm: chuột + phím");
+        println!("Controller mode: mouse + keyboard");
     } else {
-        println!("Chế độ tay cầm: gamepad");
+        println!("Controller mode: gamepad");
     }
 }
 
 fn print_ac_policy(policy: &AcPolicyDto) {
-    println!("AC policy: {}", if policy.enabled { "bật" } else { "tắt" });
-    println!("Khi cắm sạc: {}", preset_or_default(&policy.ac_preset));
+    println!("AC policy: {}", if policy.enabled { "on" } else { "off" });
+    println!("On AC: {}", preset_or_default(&policy.ac_preset));
     println!(
-        "Khi dùng pin: {}",
+        "On battery: {}",
         preset_or_default(&policy.battery_preset)
     );
     let source = match policy.on_ac {
-        1 => "đang cắm sạc",
-        0 => "đang dùng pin",
-        _ => "không rõ",
+        1 => "AC power",
+        0 => "battery",
+        _ => "unknown",
     };
-    println!("Nguồn hiện tại: {source}");
+    println!("Power source: {source}");
 }
 
 fn run_status_direct(cli: &Cli) -> Result<(), String> {
@@ -613,32 +611,32 @@ fn run_status_direct(cli: &Cli) -> Result<(), String> {
     );
     let limits = sysfs.power_limits().map_err(|e| {
         format!(
-            "không đọc được giới hạn công suất từ sysfs: {}",
+            "failed to read power limits from sysfs: {}",
             one_line(e)
         )
     })?;
     let profile = sysfs
         .profile()
-        .map_err(|e| format!("không đọc được profile từ sysfs: {}", one_line(e)))?;
-    println!("(daemon không chạy — đọc trực tiếp từ sysfs)");
+        .map_err(|e| format!("failed to read profile from sysfs: {}", one_line(e)))?;
+    println!("(daemon not running — reading directly from sysfs)");
     println!(
         "TDP: spl={}W sppt={}W fppt={}W",
         limits[0].current, limits[1].current, limits[2].current
     );
     println!("Profile: {}", profile.as_str());
     match sysfs.charge_limit() {
-        Ok(0) => println!("Charge limit: không hỗ trợ"),
+        Ok(0) => println!("Charge limit: unsupported"),
         Ok(v) => println!("Charge limit: {v}%"),
-        Err(_) => println!("Charge limit: không hỗ trợ"),
+        Err(_) => println!("Charge limit: unsupported"),
     }
-    println!("Active preset: không rõ (daemon không chạy)");
+    println!("Active preset: unknown (daemon not running)");
     Ok(())
 }
 
 async fn run_status(conn: &Connection, cli: &Cli) -> Result<(), String> {
     let proxy = DaemonProxy::new(conn)
         .await
-        .map_err(|e| format!("không tạo được proxy D-Bus: {}", one_line(e)))?;
+        .map_err(|e| format!("failed to create D-Bus proxy: {}", one_line(e)))?;
     match proxy.get_state().await {
         Ok(state) => {
             print_state(&state);
@@ -665,7 +663,7 @@ async fn run(cli: &Cli) -> Result<(), String> {
     let conn = connect(cli).await?;
     let proxy = DaemonProxy::new(&conn)
         .await
-        .map_err(|e| format!("không tạo được proxy D-Bus: {}", one_line(e)))?;
+        .map_err(|e| format!("failed to create D-Bus proxy: {}", one_line(e)))?;
 
     match &cli.command {
         Command::Help | Command::Status | Command::Doctor => unreachable!(),
@@ -673,28 +671,28 @@ async fn run(cli: &Cli) -> Result<(), String> {
             let (spl, sppt, fppt) = proxy
                 .set_tdp(*watts)
                 .await
-                .map_err(|e| format!("không đặt được TDP: {}", one_line(e)))?;
+                .map_err(|e| format!("failed to set TDP: {}", one_line(e)))?;
             println!("TDP: spl={spl}W sppt={sppt}W fppt={fppt}W");
         }
         Command::Limits { spl, sppt, fppt } => {
             let (spl, sppt, fppt) = proxy
                 .set_power_limits(*spl, *sppt, *fppt)
                 .await
-                .map_err(|e| format!("không đặt được giới hạn công suất: {}", one_line(e)))?;
+                .map_err(|e| format!("failed to set power limits: {}", one_line(e)))?;
             println!("TDP: spl={spl}W sppt={sppt}W fppt={fppt}W");
         }
         Command::Profile(profile) => {
             proxy
                 .set_profile(profile.as_str())
                 .await
-                .map_err(|e| format!("không đổi được profile: {}", one_line(e)))?;
+                .map_err(|e| format!("failed to set profile: {}", one_line(e)))?;
             println!("Profile: {}", profile.as_str());
         }
         Command::Charge(percent) => {
             proxy
                 .set_charge_limit(*percent)
                 .await
-                .map_err(|e| format!("không đặt được giới hạn sạc: {}", one_line(e)))?;
+                .map_err(|e| format!("failed to set charge limit: {}", one_line(e)))?;
             println!("Charge limit: {percent}%");
         }
         Command::Fan(cmd) => match cmd {
@@ -702,21 +700,21 @@ async fn run(cli: &Cli) -> Result<(), String> {
                 let state = proxy
                     .get_fan_state()
                     .await
-                    .map_err(|e| format!("không đọc được trạng thái quạt: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to read fan state: {}", one_line(e)))?;
                 print_fan_state(&state);
             }
             FanCommand::Mode(mode) => {
                 proxy
                     .set_fan_mode(mode.as_str())
                     .await
-                    .map_err(|e| format!("không đổi được chế độ quạt: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to set fan mode: {}", one_line(e)))?;
                 println!("Fan mode: {}", mode.as_str());
             }
             FanCommand::Curve(points) => {
                 let applied = proxy
                     .set_custom_fan_curve(points.to_vec())
                     .await
-                    .map_err(|e| format!("không đặt được đường cong quạt: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to set fan curve: {}", one_line(e)))?;
                 println!("Fan curve: {}", format_fan_points(&applied));
             }
         },
@@ -725,7 +723,7 @@ async fn run(cli: &Cli) -> Result<(), String> {
                 let policy = proxy
                     .get_ac_policy()
                     .await
-                    .map_err(|e| format!("không đọc được chính sách AC: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to read AC policy: {}", one_line(e)))?;
                 print_ac_policy(&policy);
             }
             AcCommand::Set {
@@ -736,16 +734,16 @@ async fn run(cli: &Cli) -> Result<(), String> {
                 let current = proxy
                     .get_ac_policy()
                     .await
-                    .map_err(|e| format!("không đọc được chính sách AC: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to read AC policy: {}", one_line(e)))?;
                 let ac = ac_preset.clone().unwrap_or(current.ac_preset);
                 let battery = battery_preset.clone().unwrap_or(current.battery_preset);
                 proxy
                     .set_ac_policy(*enabled, &ac, &battery)
                     .await
-                    .map_err(|e| format!("không đặt được chính sách AC: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to set AC policy: {}", one_line(e)))?;
                 println!(
-                    "AC policy: {} (cắm: {}, pin: {})",
-                    if *enabled { "bật" } else { "tắt" },
+                    "AC policy: {} (AC: {}, battery: {})",
+                    if *enabled { "on" } else { "off" },
                     preset_or_default(&ac),
                     preset_or_default(&battery)
                 );
@@ -756,15 +754,15 @@ async fn run(cli: &Cli) -> Result<(), String> {
                 let state = proxy
                     .get_tuning_state()
                     .await
-                    .map_err(|e| format!("không đọc được CPU Boost: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to read CPU Boost: {}", one_line(e)))?;
                 print_cpu_boost(&state);
             }
             Some(enabled) => {
                 proxy
                     .set_cpu_boost(*enabled)
                     .await
-                    .map_err(|e| format!("không đặt được CPU Boost: {}", one_line(e)))?;
-                println!("CPU Boost: {}", if *enabled { "bật" } else { "tắt" });
+                    .map_err(|e| format!("failed to set CPU Boost: {}", one_line(e)))?;
+                println!("CPU Boost: {}", if *enabled { "on" } else { "off" });
             }
         },
         Command::GpuClock(mhz) => match mhz {
@@ -772,18 +770,18 @@ async fn run(cli: &Cli) -> Result<(), String> {
                 let state = proxy
                     .get_tuning_state()
                     .await
-                    .map_err(|e| format!("không đọc được xung GPU: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to read GPU clock: {}", one_line(e)))?;
                 print_gpu_clock(&state);
             }
             Some(mhz) => {
                 let applied = proxy
                     .set_gpu_clock(*mhz)
                     .await
-                    .map_err(|e| format!("không đặt được xung GPU: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to set GPU clock: {}", one_line(e)))?;
                 if applied == 0 {
-                    println!("GPU clock: tự động");
+                    println!("GPU clock: auto");
                 } else {
-                    println!("GPU clock: khoá {applied} MHz");
+                    println!("GPU clock: locked {applied} MHz");
                 }
             }
         },
@@ -792,52 +790,52 @@ async fn run(cli: &Cli) -> Result<(), String> {
                 let state = proxy
                     .get_rgb_state()
                     .await
-                    .map_err(|e| format!("không đọc được trạng thái RGB: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to read RGB state: {}", one_line(e)))?;
                 print_rgb_state(&state);
             }
             RgbCommand::Enabled(enabled) => {
                 let state = proxy
                     .get_rgb_state()
                     .await
-                    .map_err(|e| format!("không đọc được trạng thái RGB: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to read RGB state: {}", one_line(e)))?;
                 proxy
                     .set_rgb(*enabled, state.color, state.brightness, state.effect)
                     .await
-                    .map_err(|e| format!("không đặt được đèn RGB: {}", one_line(e)))?;
-                println!("RGB: {}", if *enabled { "bật" } else { "tắt" });
+                    .map_err(|e| format!("failed to set RGB: {}", one_line(e)))?;
+                println!("RGB: {}", if *enabled { "on" } else { "off" });
             }
             RgbCommand::Effect(effect) => {
                 let state = proxy
                     .get_rgb_state()
                     .await
-                    .map_err(|e| format!("không đọc được trạng thái RGB: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to read RGB state: {}", one_line(e)))?;
                 proxy
                     .set_rgb(state.enabled, state.color, state.brightness, effect.to_u8())
                     .await
-                    .map_err(|e| format!("không đặt được hiệu ứng RGB: {}", one_line(e)))?;
-                println!("Đã đổi hiệu ứng RGB");
+                    .map_err(|e| format!("failed to set RGB effect: {}", one_line(e)))?;
+                println!("RGB effect updated");
             }
             RgbCommand::Color(color) => {
                 let state = proxy
                     .get_rgb_state()
                     .await
-                    .map_err(|e| format!("không đọc được trạng thái RGB: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to read RGB state: {}", one_line(e)))?;
                 proxy
                     .set_rgb(state.enabled, *color, state.brightness, state.effect)
                     .await
-                    .map_err(|e| format!("không đặt được màu RGB: {}", one_line(e)))?;
-                println!("Màu RGB: #{color:06X}");
+                    .map_err(|e| format!("failed to set RGB color: {}", one_line(e)))?;
+                println!("RGB color: #{color:06X}");
             }
             RgbCommand::Brightness(percent) => {
                 let state = proxy
                     .get_rgb_state()
                     .await
-                    .map_err(|e| format!("không đọc được trạng thái RGB: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to read RGB state: {}", one_line(e)))?;
                 proxy
                     .set_rgb(state.enabled, state.color, *percent, state.effect)
                     .await
-                    .map_err(|e| format!("không đặt được độ sáng RGB: {}", one_line(e)))?;
-                println!("Độ sáng RGB: {percent}%");
+                    .map_err(|e| format!("failed to set RGB brightness: {}", one_line(e)))?;
+                println!("RGB brightness: {percent}%");
             }
         },
         Command::Firmware(change) => match change {
@@ -845,18 +843,18 @@ async fn run(cli: &Cli) -> Result<(), String> {
                 let state = proxy
                     .get_firmware_state()
                     .await
-                    .map_err(|e| format!("không đọc được công tắc firmware: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to read firmware state: {}", one_line(e)))?;
                 print_firmware_state(&state);
             }
             Some((option, enabled)) => {
                 proxy
                     .set_firmware_option(option.as_str(), *enabled)
                     .await
-                    .map_err(|e| format!("không đặt được công tắc firmware: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to set firmware option: {}", one_line(e)))?;
                 println!(
                     "{}: {}",
                     option.cli_name(),
-                    if *enabled { "bật" } else { "tắt" }
+                    if *enabled { "on" } else { "off" }
                 );
             }
         },
@@ -865,18 +863,18 @@ async fn run(cli: &Cli) -> Result<(), String> {
                 let mode = proxy
                     .get_input_mode()
                     .await
-                    .map_err(|e| format!("không đọc được chế độ tay cầm: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to read controller mode: {}", one_line(e)))?;
                 print_input_mode(&mode);
             }
             Some(mode) => {
                 proxy
                     .set_input_mode(mode)
                     .await
-                    .map_err(|e| format!("không đặt được chế độ tay cầm: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to set controller mode: {}", one_line(e)))?;
                 if mode == "mouse" {
-                    println!("Chế độ tay cầm: chuột + phím");
+                    println!("Controller mode: mouse + keyboard");
                 } else {
-                    println!("Chế độ tay cầm: gamepad");
+                    println!("Controller mode: gamepad");
                 }
             }
         },
@@ -885,19 +883,19 @@ async fn run(cli: &Cli) -> Result<(), String> {
                 let state = proxy
                     .get_state()
                     .await
-                    .map_err(|e| format!("không đọc được trạng thái: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to read state: {}", one_line(e)))?;
                 print_presets(&state.presets, "");
             }
             PresetCommand::Apply(name) => {
                 proxy
                     .apply_preset(name)
                     .await
-                    .map_err(|e| format!("không áp dụng được preset: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to apply preset: {}", one_line(e)))?;
                 let state = proxy
                     .get_state()
                     .await
-                    .map_err(|e| format!("không đọc được trạng thái: {}", one_line(e)))?;
-                println!("Áp dụng preset '{}':", name);
+                    .map_err(|e| format!("failed to read state: {}", one_line(e)))?;
+                println!("Applied preset '{name}':");
                 print_state(&state);
             }
             PresetCommand::Save {
@@ -917,9 +915,9 @@ async fn run(cli: &Cli) -> Result<(), String> {
                 proxy
                     .save_preset(dto)
                     .await
-                    .map_err(|e| format!("không lưu được preset: {}", one_line(e)))?;
+                    .map_err(|e| format!("failed to save preset: {}", one_line(e)))?;
                 println!(
-                    "Đã lưu preset '{}': spl={}W sppt={}W fppt={}W profile={}",
+                    "Saved preset '{}': spl={}W sppt={}W fppt={}W profile={}",
                     name,
                     spl,
                     sppt,
@@ -931,8 +929,8 @@ async fn run(cli: &Cli) -> Result<(), String> {
                 proxy
                     .delete_preset(name)
                     .await
-                    .map_err(|e| format!("không xoá được preset: {}", one_line(e)))?;
-                println!("Đã xoá preset '{name}'");
+                    .map_err(|e| format!("failed to delete preset: {}", one_line(e)))?;
+                println!("Deleted preset '{name}'");
             }
         },
     }
@@ -943,7 +941,7 @@ fn main() -> ExitCode {
     let cli = match parse_args(std::env::args().skip(1)) {
         Ok(cli) => cli,
         Err(msg) => {
-            eprintln!("lỗi: {msg}");
+            eprintln!("error: {msg}");
             return ExitCode::from(2);
         }
     };
@@ -961,7 +959,7 @@ fn main() -> ExitCode {
     match zbus::block_on(run(&cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
-            eprintln!("lỗi: {msg}");
+            eprintln!("error: {msg}");
             ExitCode::from(1)
         }
     }
@@ -976,7 +974,7 @@ mod tests {
     }
 
     fn ok(args: &[&str]) -> Cli {
-        parse(args).unwrap_or_else(|e| panic!("không parse được {args:?}: {e}"))
+        parse(args).unwrap_or_else(|e| panic!("failed to parse {args:?}: {e}"))
     }
 
     #[test]
@@ -1128,6 +1126,22 @@ mod tests {
         assert_eq!(
             ok(&["rgb", "effect", "pin"]).command,
             Command::Rgb(RgbCommand::Effect(RgbEffect::Battery))
+        );
+        assert_eq!(
+            ok(&["rgb", "effect", "battery"]).command,
+            Command::Rgb(RgbCommand::Effect(RgbEffect::Battery))
+        );
+        assert_eq!(
+            ok(&["rgb", "effect", "rainbow"]).command,
+            Command::Rgb(RgbCommand::Effect(RgbEffect::Cycle))
+        );
+        assert_eq!(
+            ok(&["rgb", "color", "vang"]).command,
+            Command::Rgb(RgbCommand::Color(0xFF_80_00))
+        );
+        assert_eq!(
+            ok(&["rgb", "color", "yellow"]).command,
+            Command::Rgb(RgbCommand::Color(0xFF_80_00))
         );
         assert!(parse(&["rgb", "effect", "disco"]).is_err());
         assert!(parse(&["rgb", "maybe"]).is_err());

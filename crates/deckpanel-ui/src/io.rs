@@ -115,6 +115,7 @@ fn stream() -> impl Stream<Item = Message> {
         let preferred_output = config.screen.target(&config.connectors);
         quick::spawn_with_backend(
             quick::backend_for(use_session, &sysfs_root, preferred_output),
+            config.lang,
             move |event| {
             match event {
                 QuickEvent::State(state) => {
@@ -346,7 +347,7 @@ async fn find_upower_path(conn: &zbus::Connection) -> zbus::Result<(String, UPow
     let kind = battery.device_type().await.ok();
     if !present || kind.is_some_and(|kind| !usable_display_device(present, kind)) {
         return Err(zbus::Error::Failure(
-            "UPower không có pin hiện diện".into(),
+            "UPower reports no battery present".into(),
         ));
     }
     battery.state().await?;
@@ -535,7 +536,7 @@ async fn listen_input(out: &UnboundedSender<Message>, use_session: bool) -> zbus
         .receive_name_owner_changed_with_args(&[(0, INPUT_PLUMBER_NAME)])
         .await?;
     if !bus.name_has_owner(INPUT_PLUMBER_NAME.try_into()?).await? {
-        return Err(zbus::Error::Failure("InputPlumber không chạy".into()));
+        return Err(zbus::Error::Failure("InputPlumber is not running".into()));
     }
     let proxy = InputPlumberDeviceProxy::new(&conn).await?;
     let mut events = proxy.receive_input_event().await?;
@@ -836,7 +837,7 @@ impl WorkerState {
             }
             IoCommand::SaveScreen(pref) => {
                 if let Err(error) = screen::save(&pref) {
-                    eprintln!("deckpanel-ui: không lưu được lựa chọn màn hình: {error}");
+                    eprintln!("deckpanel-ui: failed to save display selection: {error}");
                 }
             }
             IoCommand::ListInhibitors(request_id) => self.list_inhibitors(request_id),
@@ -1005,7 +1006,7 @@ mod tests {
         // The daemon's own rejections (updating, denied, bad arguments) stay
         // business errors shown in the power section.
         assert!(!is_transport_error(&fdo(zbus::fdo::Error::Failed(
-            "đang cập nhật".into()
+            "update in progress".into()
         ))));
         assert!(!is_transport_error(&fdo(zbus::fdo::Error::AccessDenied(
             "denied".into()

@@ -9,7 +9,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use crate::{quick::COMMAND_TIMEOUT, quick::system::command_with_timeout, screen::is_builtin};
+use crate::{
+    i18n::Lang, quick::COMMAND_TIMEOUT, quick::system::command_with_timeout, screen::is_builtin,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VrrPolicy {
@@ -29,11 +31,12 @@ impl VrrPolicy {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
+        let s = lang.strings();
         match self {
-            Self::Never => "Tắt",
-            Self::Automatic => "Tự động",
-            Self::Always => "Luôn bật",
+            Self::Never => s.vrr_never,
+            Self::Automatic => s.vrr_auto,
+            Self::Always => s.vrr_always,
         }
     }
 }
@@ -59,12 +62,13 @@ impl Rotation {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
+        let s = lang.strings();
         match self {
-            Self::Normal => "Ngang",
-            Self::Left => "Trái",
-            Self::Inverted => "Ngược",
-            Self::Right => "Phải",
+            Self::Normal => s.rotation_normal,
+            Self::Left => s.rotation_left,
+            Self::Inverted => s.rotation_inverted,
+            Self::Right => s.rotation_right,
         }
     }
 
@@ -386,7 +390,7 @@ impl KScreenBackend {
     fn run_rotation(&self, rotation: Rotation) -> Result<(), String> {
         let outputs = self.read_outputs()?;
         let output =
-            builtin_output(&outputs).ok_or_else(|| "không tìm thấy màn hình máy".to_owned())?;
+            builtin_output(&outputs).ok_or_else(|| "built-in display not found".to_owned())?;
         self.run_kscreen(format!(
             "output.{}.rotation.{}",
             output.name,
@@ -409,10 +413,10 @@ impl DisplayBackend for KScreenBackend {
     fn set_refresh_rate(&mut self, hz: u32) -> Result<(), String> {
         let outputs = self.read_outputs()?;
         let output = choose_output(&outputs, self.preferred.as_deref())
-            .ok_or_else(|| "không tìm thấy màn hình".to_owned())?;
+            .ok_or_else(|| "display not found".to_owned())?;
         let mode = mode_for_hz(output, hz).ok_or_else(|| {
             format!(
-                "{} không có mode {} Hz cho độ phân giải hiện tại",
+                "{} has no {} Hz mode for the current resolution",
                 output.name, hz
             )
         })?;
@@ -422,9 +426,9 @@ impl DisplayBackend for KScreenBackend {
     fn set_vrr(&mut self, policy: VrrPolicy) -> Result<(), String> {
         let outputs = self.read_outputs()?;
         let output = choose_output(&outputs, self.preferred.as_deref())
-            .ok_or_else(|| "không tìm thấy màn hình".to_owned())?;
+            .ok_or_else(|| "display not found".to_owned())?;
         if output.vrr.is_none() {
-            return Err(format!("{} không hỗ trợ VRR", output.name));
+            return Err(format!("{} does not support VRR", output.name));
         }
         self.run_kscreen(format!(
             "output.{}.vrrpolicy.{}",
@@ -523,7 +527,7 @@ impl DisplayBackend for FakeDisplayBackend {
         }
         let mut state = self.state.lock().expect("display state poisoned");
         if !state.available || !state.hz_available(hz) {
-            return Err(format!("không có mode {hz} Hz"));
+            return Err(format!("no {hz} Hz mode available"));
         }
         state.current_hz = Some(hz as f32);
         drop(state);
@@ -537,7 +541,7 @@ impl DisplayBackend for FakeDisplayBackend {
         }
         let mut state = self.state.lock().expect("display state poisoned");
         if !state.available || !state.vrr_supported {
-            return Err("VRR không hỗ trợ".into());
+            return Err("VRR not supported".into());
         }
         state.vrr = Some(policy);
         drop(state);
@@ -556,7 +560,7 @@ impl DisplayBackend for FakeDisplayBackend {
         }
         let mut state = self.state.lock().expect("display state poisoned");
         if !state.available || state.rotation.is_none() {
-            return Err("màn hình không hỗ trợ xoay".into());
+            return Err("display does not support rotation".into());
         }
         state.rotation = Some(rotation);
         drop(state);
@@ -659,8 +663,8 @@ mod tests {
         assert!(fake.set_vrr(VrrPolicy::Automatic).is_err());
 
         let mut failing = FakeDisplayBackend::new();
-        failing.fail_refresh("mode bận");
-        assert_eq!(failing.set_refresh_rate(60).unwrap_err(), "mode bận");
+        failing.fail_refresh("mode busy");
+        assert_eq!(failing.set_refresh_rate(60).unwrap_err(), "mode busy");
     }
 
     #[test]
@@ -734,8 +738,8 @@ Output: 2 eDP-1 panel
         fake.set_rotation(Rotation::Left).unwrap();
         assert_eq!(fake.snapshot().rotation, Some(Rotation::Left));
         assert_eq!(fake.writes(), vec!["rotation:left"]);
-        fake.fail_rotation("xoay bận");
-        assert_eq!(fake.set_rotation(Rotation::Normal).unwrap_err(), "xoay bận");
+        fake.fail_rotation("rotation busy");
+        assert_eq!(fake.set_rotation(Rotation::Normal).unwrap_err(), "rotation busy");
         let mut fake = FakeDisplayBackend::new();
         fake.set_state(DisplayState {
             available: true,

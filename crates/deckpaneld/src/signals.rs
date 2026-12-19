@@ -307,7 +307,7 @@ pub async fn watch_upower(service: Arc<Service>, conn: Connection) {
 
 async fn watch_upower_once(service: &Service, conn: &Connection) -> zbus::Result<()> {
     if !name_has_owner(conn, UPOWER_BUS).await.unwrap_or(false) {
-        eprintln!("deckpaneld: UPower chưa chạy; chưa thể tự đổi preset theo nguồn điện");
+        eprintln!("deckpaneld: UPower is not running; automatic AC/battery preset switching is disabled");
     }
     let rule = MatchRule::builder()
         .msg_type(MessageType::Signal)

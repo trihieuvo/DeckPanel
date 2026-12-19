@@ -3,6 +3,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::i18n::Lang;
+
 use super::{
     ADJUST_SUPPRESS, COMMAND_TIMEOUT, QuickBackend, QuickCommand, QuickEvent, QuickSnapshot,
     ROTATION_CONFIRM_TIMEOUT, RadioKind, RadioState, TRANSITION_TIMEOUT, VOLUME_DEBOUNCE,
@@ -60,6 +62,7 @@ pub(super) struct PendingRotation {
 
 pub(super) struct Worker {
     backend: Box<dyn QuickBackend>,
+    lang: Lang,
     emit: Box<dyn FnMut(QuickEvent) + Send>,
     tx: mpsc::Sender<WorkerInput>,
     snapshot: Option<QuickSnapshot>,
@@ -80,6 +83,7 @@ pub(super) struct Worker {
 impl Worker {
     pub(super) fn new(
         mut backend: Box<dyn QuickBackend>,
+        lang: Lang,
         emit: Box<dyn FnMut(QuickEvent) + Send>,
         tx: mpsc::Sender<WorkerInput>,
     ) -> Self {
@@ -104,6 +108,7 @@ impl Worker {
         };
         Self {
             backend,
+            lang,
             emit,
             tx,
             snapshot: Some(snapshot),
@@ -206,7 +211,7 @@ impl Worker {
         match self.backend.set_refresh_rate(hz) {
             Ok(()) => self.refresh_display(false),
             Err(error) => {
-                self.emit(QuickEvent::Notice(format!("Tần số quét: {error}")));
+                self.emit(QuickEvent::Notice(self.lang.notice_refresh_rate(&error)));
                 self.refresh_display(true);
             }
         }
@@ -250,7 +255,7 @@ impl Worker {
                 self.refresh_display(false);
             }
             Err(error) => {
-                self.emit(QuickEvent::Notice(format!("Xoay màn hình: {error}")));
+                self.emit(QuickEvent::Notice(self.lang.notice_rotation(&error)));
                 self.refresh_display(true);
             }
         }
@@ -269,11 +274,11 @@ impl Worker {
         if pending.current != pending.original {
             match self.backend.set_rotation(pending.original) {
                 Ok(()) => self.emit(QuickEvent::Notice(
-                    "Đã trả lại hướng màn hình cũ do không xác nhận".into(),
+                    self.lang.strings().notice_rotation_reverted.into(),
                 )),
-                Err(error) => self.emit(QuickEvent::Notice(format!(
-                    "Không trả lại được hướng màn hình: {error}"
-                ))),
+                Err(error) => self.emit(QuickEvent::Notice(
+                    self.lang.notice_rotation_revert_failed(&error),
+                )),
             }
         }
         self.refresh_display(true);
@@ -386,7 +391,7 @@ impl Worker {
                 self.update_snapshot(|snapshot| snapshot.audio_outputs = audio_outputs);
             }
             Err(error) => {
-                self.emit(QuickEvent::Notice(format!("Đầu ra âm thanh: {error}")));
+                self.emit(QuickEvent::Notice(self.lang.notice_audio_output(&error)));
                 self.refresh_audio_meta(true);
             }
         }
@@ -430,10 +435,9 @@ impl Worker {
         }
         if state.hardware_blocked {
             if enabled {
-                self.emit(QuickEvent::Notice(format!(
-                    "{} đang bị khoá phần cứng",
-                    kind.label()
-                )));
+                self.emit(QuickEvent::Notice(
+                    self.lang.notice_hardware_blocked(kind.label()),
+                ));
             }
             return;
         }
@@ -517,9 +521,9 @@ impl Worker {
             match self.backend.set_brightness(percent) {
                 Ok(()) => self.update_snapshot(|snapshot| snapshot.brightness = Some(percent)),
                 Err(error) => {
-                    self.emit(QuickEvent::Notice(format!(
-                        "Độ sáng: không ghi được ({error})"
-                    )));
+                    self.emit(QuickEvent::Notice(
+                        self.lang.notice_brightness_write(&error),
+                    ));
                     self.refresh_brightness(true);
                 }
             }
@@ -528,9 +532,9 @@ impl Worker {
             match self.backend.set_volume(percent) {
                 Ok(()) => self.update_snapshot(|snapshot| snapshot.volume = Some(percent)),
                 Err(error) => {
-                    self.emit(QuickEvent::Notice(format!(
-                        "Âm lượng: không ghi được ({error})"
-                    )));
+                    self.emit(QuickEvent::Notice(
+                        self.lang.notice_volume_write(&error),
+                    ));
                     self.refresh_volume(true);
                 }
             }
@@ -539,9 +543,9 @@ impl Worker {
             match self.backend.set_mute(muted) {
                 Ok(()) => self.update_snapshot(|snapshot| snapshot.volume_muted = muted),
                 Err(error) => {
-                    self.emit(QuickEvent::Notice(format!(
-                        "Tắt tiếng: không ghi được ({error})"
-                    )));
+                    self.emit(QuickEvent::Notice(
+                        self.lang.notice_mute_write(&error),
+                    ));
                     self.refresh_volume(true);
                 }
             }
@@ -615,25 +619,25 @@ impl Worker {
             && Instant::now() < deadline
             && let Err(error) = self.backend.set_brightness(percent)
         {
-            self.emit(QuickEvent::Notice(format!(
-                "Độ sáng: không ghi được ({error})"
-            )));
+            self.emit(QuickEvent::Notice(
+                self.lang.notice_brightness_write(&error),
+            ));
         }
         if let Some(percent) = self.volume_write.take_now()
             && Instant::now() < deadline
             && let Err(error) = self.backend.set_volume(percent)
         {
-            self.emit(QuickEvent::Notice(format!(
-                "Âm lượng: không ghi được ({error})"
-            )));
+            self.emit(QuickEvent::Notice(
+                self.lang.notice_volume_write(&error),
+            ));
         }
         if let Some(muted) = self.mute_write.take_now()
             && Instant::now() < deadline
             && let Err(error) = self.backend.set_mute(muted)
         {
-            self.emit(QuickEvent::Notice(format!(
-                "Tắt tiếng: không ghi được ({error})"
-            )));
+            self.emit(QuickEvent::Notice(
+                self.lang.notice_mute_write(&error),
+            ));
         }
     }
 

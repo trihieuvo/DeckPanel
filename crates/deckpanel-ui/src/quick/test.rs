@@ -20,6 +20,8 @@ use super::system::{
     properties_changed_relevant, until_stopped, wifi_rules, wifi_state,
 };
 use super::worker::{LatestWrite, Worker};
+use crate::i18n::Lang;
+
 use super::{
     AudioOutput, DisplayState, FakeBackend, MangoHudState, QuickBackend, QuickCommand, QuickEvent,
     QuickSnapshot, ROTATION_CONFIRM_TIMEOUT, RadioState, Rotation, TRANSITION_TIMEOUT,
@@ -212,7 +214,7 @@ fn timeout_kills_and_reaps_child() {
     command.arg("10");
     let started = Instant::now();
     let error = command_with_timeout(command, Duration::from_millis(80)).unwrap_err();
-    assert!(error.contains("quá hạn"), "{error}");
+    assert!(error.contains("timed out"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(2));
 }
 
@@ -278,7 +280,7 @@ fn flush_writes_pending_slider_values_immediately() {
     let fake = FakeBackend::new();
     let probe = fake.clone();
     let (events_tx, events_rx) = mpsc::channel();
-    let handle = spawn_with_backend(Box::new(fake), move |event| {
+    let handle = spawn_with_backend(Box::new(fake), Lang::En, move |event| {
         let _ = events_tx.send(event);
     });
     let _ = events_rx.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -296,7 +298,7 @@ fn worker_writes_latest_value_on_shutdown_and_acks() {
     let fake = FakeBackend::new();
     let probe = fake.clone();
     let (events_tx, events_rx) = mpsc::channel();
-    let handle = spawn_with_backend(Box::new(fake), move |event| {
+    let handle = spawn_with_backend(Box::new(fake), Lang::En, move |event| {
         let _ = events_tx.send(event);
     });
     let initial = events_rx.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -340,7 +342,7 @@ fn worker_polls_brightness_and_only_emits_changes() {
     let fake = FakeBackend::new();
     let probe = fake.clone();
     let (events_tx, events_rx) = mpsc::channel();
-    let handle = spawn_with_backend(Box::new(fake), move |event| {
+    let handle = spawn_with_backend(Box::new(fake), Lang::En, move |event| {
         let _ = events_tx.send(event);
     });
     let initial = events_rx.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -400,7 +402,7 @@ fn worker_ignores_commands_when_control_missing() {
     let fake = FakeBackend::without_audio();
     let probe = fake.clone();
     let (events_tx, events_rx) = mpsc::channel();
-    let handle = spawn_with_backend(Box::new(fake), move |event| {
+    let handle = spawn_with_backend(Box::new(fake), Lang::En, move |event| {
         let _ = events_tx.send(event);
     });
     let initial = events_rx.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -446,6 +448,7 @@ fn started_worker(
     let (event_tx, event_rx) = mpsc::channel();
     let mut worker = Worker::new(
         Box::new(fake),
+        Lang::En,
         Box::new(move |event| {
             let _ = event_tx.send(event);
         }),
@@ -554,8 +557,8 @@ fn worker_reports_radio_error_and_restores_real_state() {
         bluetooth: fake_bluetooth(true),
         ..FakeState::default()
     });
-    fake.fail_wifi("NetworkManager từ chối");
-    fake.fail_bluetooth("BlueZ từ chối");
+    fake.fail_wifi("NetworkManager refused");
+    fake.fail_bluetooth("BlueZ refused");
     let probe = fake.clone();
     let (mut worker, input_rx, events_rx) = started_worker(fake);
     let _initial = events_rx.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -743,7 +746,7 @@ fn worker_changes_audio_output_and_mic_and_reports_errors() {
     assert_eq!(probe.writes().last().map(String::as_str), Some("mic-mute:true"));
 
     // A failed change reports a notice and keeps the real backend state.
-    probe.fail_audio_output("sink đã rút");
+    probe.fail_audio_output("sink unplugged");
     worker.handle_command(QuickCommand::SetAudioOutput(52), t0);
     let mut notice = None;
     let mut last = None;
@@ -754,10 +757,10 @@ fn worker_changes_audio_output_and_mic_and_reports_errors() {
             QuickEvent::ShutdownComplete => {}
         }
     }
-    assert!(notice.as_deref().is_some_and(|m| m.contains("sink đã rút")));
+    assert!(notice.as_deref().is_some_and(|m| m.contains("sink unplugged")));
     assert!(last.expect("refreshed state").audio_outputs[1].is_default);
 
-    probe.fail_mic_mute("micro bận");
+    probe.fail_mic_mute("mic busy");
     worker.handle_command(QuickCommand::SetMicMute(false), t0);
     let mut notice = None;
     let mut last = None;
@@ -768,7 +771,7 @@ fn worker_changes_audio_output_and_mic_and_reports_errors() {
             QuickEvent::ShutdownComplete => {}
         }
     }
-    assert!(notice.as_deref().is_some_and(|m| m.contains("micro bận")));
+    assert!(notice.as_deref().is_some_and(|m| m.contains("mic busy")));
     assert_eq!(last.expect("refreshed state").mic_muted, Some(true));
 }
 
@@ -889,7 +892,7 @@ fn worker_changes_display_modes_and_reports_errors() {
     );
     assert_eq!(display.writes().last().map(String::as_str), Some("vrr:always"));
 
-    display.fail_refresh("mode bận");
+    display.fail_refresh("mode busy");
     worker.handle_command(QuickCommand::SetRefreshRate(120), t0);
     let mut notice = None;
     let mut last = None;
@@ -900,14 +903,14 @@ fn worker_changes_display_modes_and_reports_errors() {
             QuickEvent::ShutdownComplete => {}
         }
     }
-    assert!(notice.as_deref().is_some_and(|m| m.contains("mode bận")));
+    assert!(notice.as_deref().is_some_and(|m| m.contains("mode busy")));
     assert!(
         last.expect("refreshed display")
             .display
             .is_current_hz(60)
     );
 
-    display.fail_vrr("VRR bận");
+    display.fail_vrr("VRR busy");
     worker.handle_command(QuickCommand::SetVrr(VrrPolicy::Never), t0);
     let mut notice = None;
     let mut last = None;
@@ -918,7 +921,7 @@ fn worker_changes_display_modes_and_reports_errors() {
             QuickEvent::ShutdownComplete => {}
         }
     }
-    assert!(notice.as_deref().is_some_and(|m| m.contains("VRR bận")));
+    assert!(notice.as_deref().is_some_and(|m| m.contains("VRR busy")));
     assert_eq!(
         last.expect("refreshed display").display.vrr,
         Some(VrrPolicy::Always)
@@ -1017,9 +1020,9 @@ fn worker_updates_snapshot_after_writes_so_radio_event_keeps_values() {
 #[test]
 fn worker_write_errors_force_real_values_back_to_the_ui() {
     let fake = FakeBackend::new();
-    fake.fail_brightness("không ghi được");
-    fake.fail_volume("không ghi được");
-    fake.fail_mute("không ghi được");
+    fake.fail_brightness("write failed");
+    fake.fail_volume("write failed");
+    fake.fail_mute("write failed");
     let (mut worker, _input_rx, events_rx) = started_worker(fake);
     let _initial = events_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
@@ -1059,7 +1062,7 @@ fn quick_shutdown_does_not_wait_for_pending_radio_transition() {
     fake.hold_wireless();
     let probe = fake.clone();
     let (events_tx, events_rx) = mpsc::channel();
-    let handle = spawn_with_backend(Box::new(fake), move |event| {
+    let handle = spawn_with_backend(Box::new(fake), Lang::En, move |event| {
         let _ = events_tx.send(event);
     });
     let _initial = events_rx.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -1326,6 +1329,7 @@ fn request_shutdown_does_not_block_surface_and_wait_finishes_cleanup() {
             release: Arc::clone(&release),
             finished: Arc::clone(&finished),
         }),
+        Lang::En,
         |_| {},
     );
     let started = Instant::now();
@@ -1409,7 +1413,7 @@ fn worker_requires_rotation_confirmation_and_reverts_on_timeout_or_close() {
             QuickEvent::ShutdownComplete => {}
         }
     }
-    assert!(notice.as_deref().is_some_and(|m| m.contains("trả lại")));
+    assert!(notice.as_deref().is_some_and(|m| m.contains("Reverted")));
     assert!(!last.expect("state after revert").display.rotation_pending);
 
     // Closing the panel while a rotation is unconfirmed also reverts it.
@@ -1432,7 +1436,7 @@ fn worker_rotation_errors_restore_state_and_external_output_is_ignored() {
     let _initial = events_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
     let t0 = Instant::now();
-    display.fail_rotation("xoay bận");
+    display.fail_rotation("rotation busy");
     worker.handle_command(QuickCommand::SetRotation(Rotation::Left), t0);
     let mut notice = None;
     let mut last = None;
@@ -1443,7 +1447,7 @@ fn worker_rotation_errors_restore_state_and_external_output_is_ignored() {
             QuickEvent::ShutdownComplete => {}
         }
     }
-    assert!(notice.as_deref().is_some_and(|m| m.contains("xoay bận")));
+    assert!(notice.as_deref().is_some_and(|m| m.contains("rotation busy")));
     let snapshot = last.expect("refreshed display");
     assert_eq!(snapshot.display.rotation, Some(Rotation::Normal));
     assert!(!snapshot.display.rotation_pending);
@@ -1488,7 +1492,7 @@ fn worker_toggles_mangohud_and_reports_write_errors_with_real_state() {
     assert!(!last.expect("state after hide").mangohud.visible);
     assert_eq!(probe.writes(), vec!["mangohud:false"]);
 
-    probe.fail_mangohud("không ghi được");
+    probe.fail_mangohud("write failed");
     worker.handle_command(QuickCommand::SetMangoHudVisible(true), Instant::now());
     let mut notice = None;
     let mut last = None;

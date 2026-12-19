@@ -256,10 +256,10 @@ impl FakeBackend {
             RadioKind::Bluetooth => &mut state.bluetooth,
         };
         if !radio.available {
-            return Err("không có adapter".into());
+            return Err("no adapter".into());
         }
         if radio.hardware_blocked {
-            return Err("bị khoá phần cứng".into());
+            return Err("hardware blocked".into());
         }
         radio.enabled = enabled;
         if kind == RadioKind::Bluetooth && enabled {
@@ -279,11 +279,11 @@ impl FakeBackend {
             RadioKind::Bluetooth => self.state().bluetooth,
         };
         if !radio.available {
-            done(Err("không có adapter".into()));
+            done(Err("no adapter".into()));
             return;
         }
         if radio.hardware_blocked {
-            done(Err("bị khoá phần cứng".into()));
+            done(Err("hardware blocked".into()));
             return;
         }
         let prefix = match kind {
@@ -318,7 +318,7 @@ impl QuickBackend for FakeBackend {
         let percent = percent.clamp(1, 100);
         let mut state = self.state.lock().expect("fake state poisoned");
         if state.brightness.is_none() {
-            return Err("không có đèn nền".into());
+            return Err("no backlight".into());
         }
         state.brightness = Some(percent);
         drop(state);
@@ -335,7 +335,7 @@ impl QuickBackend for FakeBackend {
         let percent = percent.min(100);
         let mut state = self.state.lock().expect("fake state poisoned");
         let Some(volume) = state.volume.as_mut() else {
-            return Err("không có âm thanh".into());
+            return Err("no audio".into());
         };
         volume.percent = percent;
         drop(state);
@@ -347,7 +347,7 @@ impl QuickBackend for FakeBackend {
         Self::failure(&self.fail_mute)?;
         let mut state = self.state.lock().expect("fake state poisoned");
         let Some(volume) = state.volume.as_mut() else {
-            return Err("không có âm thanh".into());
+            return Err("no audio".into());
         };
         volume.muted = muted;
         drop(state);
@@ -363,7 +363,7 @@ impl QuickBackend for FakeBackend {
         Self::failure(&self.fail_audio_output)?;
         let mut state = self.state.lock().expect("fake state poisoned");
         if !state.audio_outputs.iter().any(|output| output.id == id) {
-            return Err("không có đầu ra âm thanh".into());
+            return Err("no audio output".into());
         }
         for output in &mut state.audio_outputs {
             output.is_default = output.id == id;
@@ -381,7 +381,7 @@ impl QuickBackend for FakeBackend {
         Self::failure(&self.fail_mic_mute)?;
         let mut state = self.state.lock().expect("fake state poisoned");
         if state.mic_muted.is_none() {
-            return Err("không có micro".into());
+            return Err("no microphone".into());
         }
         state.mic_muted = Some(muted);
         drop(state);
@@ -413,7 +413,7 @@ impl QuickBackend for FakeBackend {
         Self::failure(&self.fail_mangohud)?;
         let mut state = self.state.lock().expect("fake state poisoned");
         if !state.mangohud.available {
-            return Err("không có MangoHud.conf".into());
+            return Err("no MangoHud.conf".into());
         }
         state.mangohud.visible = visible;
         drop(state);

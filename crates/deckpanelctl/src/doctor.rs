@@ -31,8 +31,8 @@ impl CheckStatus {
     pub fn label(self) -> &'static str {
         match self {
             Self::Ok => "OK",
-            Self::Warn => "CẢNH BÁO",
-            Self::Error => "LỖI",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
         }
     }
 }
@@ -55,7 +55,7 @@ impl Check {
             one_line(&self.detail)
         );
         if let Some(fix) = &self.fix {
-            line.push_str(" — sửa: ");
+            line.push_str(" — fix: ");
             line.push_str(&one_line(fix));
         }
         line
@@ -179,44 +179,44 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
         .map(|e| format!(" ({e})"))
         .unwrap_or_default();
     match (facts.daemon_systemd_active, facts.daemon_bus_ok) {
-        (Some(true), true) => checks.push(ok("deckpaneld", "đang chạy và trả lời D-Bus")),
+        (Some(true), true) => checks.push(ok("deckpaneld", "running and answering D-Bus")),
         (Some(true), false) => checks.push(error(
             "deckpaneld",
-            format!("service đang chạy nhưng không trả lời D-Bus{bus_error}"),
-            "journalctl -u deckpaneld -b rồi: sudo systemctl restart deckpaneld.service",
+            format!("service is running but not answering D-Bus{bus_error}"),
+            "journalctl -u deckpaneld -b then: sudo systemctl restart deckpaneld.service",
         )),
         (Some(false), true) => checks.push(warn(
             "deckpaneld",
-            "D-Bus trả lời nhưng service systemd chưa active",
+            "D-Bus answers but systemd service is not active",
             "sudo systemctl enable --now deckpaneld.service",
         )),
         (Some(false), false) => checks.push(error(
             "deckpaneld",
-            format!("chưa chạy và không trả lời D-Bus{bus_error}"),
+            format!("not running and not answering D-Bus{bus_error}"),
             "sudo systemctl enable --now deckpaneld.service",
         )),
         (None, true) => checks.push(ok(
             "deckpaneld",
-            "trả lời D-Bus (không đọc được trạng thái systemd)",
+            "answering D-Bus (could not read systemd state)",
         )),
         (None, false) => checks.push(error(
             "deckpaneld",
-            format!("không kiểm tra được service, D-Bus không trả lời{bus_error}"),
+            format!("could not check service, D-Bus not answering{bus_error}"),
             "sudo systemctl enable --now deckpaneld.service",
         )),
     }
 
     // 2. User agent.
     match facts.agent_user_active {
-        Some(true) => checks.push(ok("deckpanel-agent", "đang chạy (user unit)")),
+        Some(true) => checks.push(ok("deckpanel-agent", "running (user unit)")),
         Some(false) => checks.push(error(
             "deckpanel-agent",
-            "chưa chạy trong phiên người dùng",
+            "not running in the user session",
             "systemctl --user enable --now deckpanel-agent.service",
         )),
         None => checks.push(warn(
             "deckpanel-agent",
-            "không kiểm tra được systemd --user",
+            "could not check systemd --user",
             "systemctl --user enable --now deckpanel-agent.service",
         )),
     }
@@ -225,16 +225,16 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
     match facts.inputplumber_bus {
         Some(false) => checks.push(warn(
             "InputPlumber",
-            "không thấy bus name org.shadowblip.InputPlumber",
-            "cài/bật inputplumber.service (nút Armoury Crate cần dịch vụ này)",
+            "bus name org.shadowblip.InputPlumber not found",
+            "install/enable inputplumber.service (needed for the Armoury Crate button)",
         )),
         None => checks.push(warn(
             "InputPlumber",
             facts
                 .inputplumber_error
                 .clone()
-                .unwrap_or_else(|| "không kiểm tra được D-Bus".to_owned()),
-            "kiểm tra inputplumber.service và D-Bus system",
+                .unwrap_or_else(|| "could not check D-Bus".to_owned()),
+            "check inputplumber.service and the system D-Bus",
         )),
         Some(true) => match facts.intercept_mode {
             Some(mode) => checks.push(ok(
@@ -245,11 +245,11 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
                 let detail = facts
                     .inputplumber_error
                     .clone()
-                    .unwrap_or_else(|| "không đọc được CompositeDevice0.InterceptMode".to_owned());
+                    .unwrap_or_else(|| "could not read CompositeDevice0.InterceptMode".to_owned());
                 checks.push(warn(
                     "InputPlumber",
                     detail,
-                    "kiểm tra phiên bản inputplumber và object CompositeDevice0",
+                    "check inputplumber version and the CompositeDevice0 object",
                 ));
             }
         },
@@ -266,17 +266,17 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
         };
         match facts.polkit_policy.as_deref() {
             Some(xml) if policy_has_action(xml, action) => {
-                checks.push(ok(name, format!("đã cài action {action}")));
+                checks.push(ok(name, format!("action {action} installed")));
             }
             Some(_) => checks.push(error(
                 name,
-                format!("thiếu action {action} trong {POLKIT_POLICY}"),
-                "cài lại gói deckpanel hoặc chép packaging/io.github.deckpanel.policy vào /usr/share/polkit-1/actions/",
+                format!("missing action {action} in {POLKIT_POLICY}"),
+                "reinstall the deckpanel package or copy packaging/io.github.deckpanel.policy to /usr/share/polkit-1/actions/",
             )),
             None => checks.push(error(
                 name,
-                format!("chưa cài {POLKIT_POLICY}"),
-                "cài lại gói deckpanel hoặc chép packaging/io.github.deckpanel.policy vào /usr/share/polkit-1/actions/",
+                format!("{POLKIT_POLICY} not installed"),
+                "reinstall the deckpanel package or copy packaging/io.github.deckpanel.policy to /usr/share/polkit-1/actions/",
             )),
         }
     }
@@ -286,49 +286,49 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
         (
             "sysfs TDP",
             facts.sysfs_tdp,
-            "kiểm tra driver asus-armoury (firmware-attributes/asus-armoury)",
+            "check the asus-armoury driver (firmware-attributes/asus-armoury)",
         ),
         (
-            "sysfs quạt",
+            "sysfs fan",
             facts.sysfs_fan_curve,
-            "kiểm tra driver asus_custom_fan_curve (hwmon)",
+            "check the asus_custom_fan_curve driver (hwmon)",
         ),
         (
             "sysfs GPU",
             facts.sysfs_gpu,
-            "kiểm tra amdgpu và pp_od_clk_voltage",
+            "check amdgpu and pp_od_clk_voltage",
         ),
         (
             "sysfs CPU boost",
             facts.sysfs_cpu_boost,
-            "kiểm tra cpufreq/boost hoặc intel_pstate/no_turbo",
+            "check cpufreq/boost or intel_pstate/no_turbo",
         ),
         (
-            "sysfs đèn nền",
+            "sysfs backlight",
             facts.sysfs_backlight,
-            "kiểm tra /sys/class/backlight và driver màn hình",
+            "check /sys/class/backlight and the display driver",
         ),
         (
-            "sysfs giới hạn sạc",
+            "sysfs charge limit",
             facts.sysfs_charge_limit,
-            "kiểm tra pin BAT* có charge_control_end_threshold",
+            "check BAT* battery for charge_control_end_threshold",
         ),
         (
             "sysfs RGB",
             facts.sysfs_rgb,
-            "kiểm tra hidraw của tay cầm 0b05:1abe",
+            "check hidraw node for controller 0b05:1abe",
         ),
         (
             "sysfs firmware",
             facts.sysfs_firmware,
-            "kiểm tra boot_sound/mcu_powersave trong asus-armoury",
+            "check boot_sound/mcu_powersave in asus-armoury",
         ),
     ];
     for (name, present, fix) in sysfs_checks {
         if present {
-            checks.push(ok(name, "có"));
+            checks.push(ok(name, "present"));
         } else {
-            checks.push(warn(name, "không tìm thấy (máy có thể không hỗ trợ)", fix));
+            checks.push(warn(name, "not found (hardware may not support it)", fix));
         }
     }
 
@@ -339,27 +339,27 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
         ("kscreen-doctor", facts.kscreen_doctor, "kscreen"),
     ] {
         if present {
-            checks.push(ok(name, "có trong PATH"));
+            checks.push(ok(name, "found in PATH"));
         } else {
             checks.push(warn(
                 name,
-                "không có trong PATH",
-                format!("cài gói {package}"),
+                "not found in PATH",
+                format!("install package {package}"),
             ));
         }
     }
 
     // 7. power-profiles-daemon.
     match facts.power_profiles_daemon {
-        Some(true) => checks.push(ok("power-profiles-daemon", "đang chạy")),
+        Some(true) => checks.push(ok("power-profiles-daemon", "running")),
         Some(false) => checks.push(warn(
             "power-profiles-daemon",
-            "không chạy (chuyển sang ghi sysfs platform_profile)",
+            "not running (falling back to sysfs platform_profile)",
             "sudo systemctl enable --now power-profiles-daemon.service",
         )),
         None => checks.push(warn(
             "power-profiles-daemon",
-            "không kiểm tra được trạng thái",
+            "could not check status",
             "sudo systemctl enable --now power-profiles-daemon.service",
         )),
     }
@@ -370,29 +370,29 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
     match (steamos_system_running, steamos_user_running) {
         (true, true) => checks.push(warn(
             "steamos-manager",
-            "đang chạy ở cả system và user — có thể ghi đè TDP/GPU khi Steam gọi",
+            "running at both system and user — may override TDP/GPU when Steam calls it",
             "sudo systemctl mask --now steamos-manager.service; systemctl --user mask --now steamos-manager.service",
         )),
         (true, false) => checks.push(warn(
             "steamos-manager",
-            "đang chạy ở system — có thể ghi đè TDP/GPU khi Steam gọi",
+            "running at system — may override TDP/GPU when Steam calls it",
             "sudo systemctl mask --now steamos-manager.service",
         )),
         (false, true) => checks.push(warn(
             "steamos-manager",
-            "đang chạy ở user — có thể ghi đè TDP/GPU khi Steam gọi",
+            "running at user — may override TDP/GPU when Steam calls it",
             "systemctl --user mask --now steamos-manager.service",
         )),
         (false, false)
             if facts.steamos_manager_system == Some(false)
                 && facts.steamos_manager_user == Some(false) =>
         {
-            checks.push(ok("steamos-manager", "không chạy"));
+            checks.push(ok("steamos-manager", "not running"));
         }
         _ => checks.push(warn(
             "steamos-manager",
-            "không kiểm tra được trạng thái",
-            "kiểm tra steamos-manager.service (system và --user)",
+            "could not check status",
+            "check steamos-manager.service (system and --user)",
         )),
     }
 
@@ -412,41 +412,41 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
     let mut problems = Vec::new();
     if !duplicate_bins.is_empty() {
         problems.push(format!(
-            "có ở cả /usr/bin và /usr/local/bin: {}",
+            "present in both /usr/bin and /usr/local/bin: {}",
             duplicate_bins.join(", ")
         ));
     }
     if duplicate_system_unit {
         problems.push(
-            "/etc/systemd/system/deckpaneld.service đè unit gói ở /usr/lib/systemd/system/"
+            "/etc/systemd/system/deckpaneld.service overrides packaged unit in /usr/lib/systemd/system/"
                 .to_owned(),
         );
     }
     if duplicate_user_unit {
         problems.push(
-            "/etc/systemd/user/deckpanel-agent.service đè unit gói ở /usr/lib/systemd/user/"
+            "/etc/systemd/user/deckpanel-agent.service overrides packaged unit in /usr/lib/systemd/user/"
                 .to_owned(),
         );
     }
     if duplicate_dbus_conf {
         problems.push(
-            "/etc/dbus-1/system.d/io.github.deckpanel.conf đè conf gói ở /usr/share/dbus-1/system.d/"
+            "/etc/dbus-1/system.d/io.github.deckpanel.conf overrides packaged conf in /usr/share/dbus-1/system.d/"
                 .to_owned(),
         );
     }
     if duplicate_desktop {
         problems.push(
-            "/usr/local/share/applications/deckpanel.desktop đè desktop gói ở /usr/share/applications/"
+            "/usr/local/share/applications/deckpanel.desktop overrides packaged desktop file in /usr/share/applications/"
                 .to_owned(),
         );
     }
     if problems.is_empty() {
-        checks.push(ok("bản cài trùng", "không phát hiện bản cài song song"));
+        checks.push(ok("duplicate install", "no parallel installation detected"));
     } else {
         checks.push(warn(
-            "bản cài trùng",
+            "duplicate install",
             problems.join("; "),
-            "gỡ bản cũ: sudo packaging/install.sh --uninstall (hoặc sudo pacman -Rns deckpanel) rồi cài lại một bản",
+            "remove the old install: sudo packaging/install.sh --uninstall (or sudo pacman -Rns deckpanel) and reinstall one copy",
         ));
     }
 
@@ -538,7 +538,7 @@ async fn probe_bus_async(session_bus: bool) -> BusFacts {
     let conn = match connect_bus(session_bus).await {
         Ok(conn) => conn,
         Err(err) => {
-            let message = format!("không kết nối được D-Bus: {}", one_line(err));
+            let message = format!("failed to connect to D-Bus: {}", one_line(err));
             facts.daemon_bus_error = Some(message.clone());
             facts.inputplumber_error = Some(message);
             return facts;
@@ -605,10 +605,10 @@ fn probe_bus(session_bus: bool) -> BusFacts {
         .recv_timeout(Duration::from_secs(4))
         .unwrap_or_else(|_| BusFacts {
             daemon_bus_ok: false,
-            daemon_bus_error: Some("hết thời gian chờ D-Bus (4 giây)".to_owned()),
+            daemon_bus_error: Some("D-Bus timed out (4 seconds)".to_owned()),
             inputplumber_bus: None,
             intercept_mode: None,
-            inputplumber_error: Some("hết thời gian chờ D-Bus (4 giây)".to_owned()),
+            inputplumber_error: Some("D-Bus timed out (4 seconds)".to_owned()),
         })
 }
 
@@ -735,9 +735,9 @@ mod tests {
         let daemon = checks.iter().find(|c| c.name == "deckpaneld").unwrap();
         assert_eq!(daemon.status, CheckStatus::Error);
         let rendered = daemon.render();
-        assert!(rendered.starts_with("LỖI"));
+        assert!(rendered.starts_with("ERROR"));
         assert!(!rendered.contains('\n'));
-        assert!(rendered.contains("sửa:"));
+        assert!(rendered.contains("fix:"));
         assert!(has_errors(&checks));
     }
 
@@ -777,18 +777,18 @@ mod tests {
             "wpctl",
             "pactl",
             "kscreen-doctor",
-            "sysfs quạt",
-            "sysfs đèn nền",
+            "sysfs fan",
+            "sysfs backlight",
             "sysfs RGB",
             "sysfs firmware",
             "power-profiles-daemon",
             "steamos-manager",
-            "bản cài trùng",
+            "duplicate install",
         ] {
             assert_eq!(status_of(&checks, name), CheckStatus::Warn, "{name}");
         }
         assert!(!has_errors(&checks));
-        let duplicate = checks.iter().find(|c| c.name == "bản cài trùng").unwrap();
+        let duplicate = checks.iter().find(|c| c.name == "duplicate install").unwrap();
         assert!(duplicate.detail.contains("deckpaneld"));
         assert!(
             duplicate
@@ -836,7 +836,7 @@ mod tests {
         facts.etc_dbus_conf = true;
         facts.usr_local_desktop = true;
         let checks = evaluate(&facts);
-        let duplicate = checks.iter().find(|c| c.name == "bản cài trùng").unwrap();
+        let duplicate = checks.iter().find(|c| c.name == "duplicate install").unwrap();
         assert_eq!(duplicate.status, CheckStatus::Warn);
         assert!(
             duplicate
@@ -878,7 +878,7 @@ mod tests {
             .iter()
             .find(|c| c.name == "steamos-manager")
             .unwrap();
-        assert!(steamos.detail.contains("ở system"));
+        assert!(steamos.detail.contains("at system"));
         assert!(
             steamos
                 .fix
@@ -928,7 +928,7 @@ mod tests {
             .find(|c| c.name == "steamos-manager")
             .unwrap();
         assert_eq!(steamos.status, CheckStatus::Warn);
-        assert!(steamos.detail.contains("ở user"));
+        assert!(steamos.detail.contains("at user"));
         assert_eq!(
             steamos.fix.as_deref(),
             Some("systemctl --user mask --now steamos-manager.service")

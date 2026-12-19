@@ -87,7 +87,7 @@ pub fn load() -> ScreenPref {
 }
 
 pub fn save(pref: &ScreenPref) -> io::Result<()> {
-    let path = config_path().ok_or_else(|| io::Error::other("không có thư mục cấu hình"))?;
+    let path = config_path().ok_or_else(|| io::Error::other("config directory not found"))?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

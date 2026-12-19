@@ -15,6 +15,7 @@ use deckpanel_ipc::{
 };
 
 use crate::{
+    i18n::Lang,
     quick::{
         ADJUST_SUPPRESS, AudioOutput, DisplayState, QuickCommand, QuickSnapshot, RadioState,
         Rotation, VrrPolicy,
@@ -82,11 +83,12 @@ pub enum Tab {
 impl Tab {
     pub const ALL: [Self; 3] = [Self::Quick, Self::Performance, Self::System];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
+        let s = lang.strings();
         match self {
-            Self::Quick => "Nhanh",
-            Self::Performance => "Hiệu năng",
-            Self::System => "Hệ thống",
+            Self::Quick => s.tab_quick,
+            Self::Performance => s.tab_performance,
+            Self::System => s.tab_system,
         }
     }
 
@@ -198,7 +200,7 @@ pub enum Row {
     AcPreset,
     BatteryPreset,
     SavePreset,
-    /// "Thêm preset" and "Xoá preset" share one line; left/right switches
+    /// "Add preset" and "Delete preset" share one line; left/right switches
     /// between the two buttons.
     PresetActions,
     Screen,
@@ -279,6 +281,7 @@ impl PowerConfirmation {
 }
 
 pub struct App {
+    pub lang: Lang,
     pub limits: [PowerLimit; 3],
     pub limits_known: bool,
     pub daemon_online: bool,
@@ -289,7 +292,7 @@ pub struct App {
     pending_select_preset: Option<String>,
     /// Preset whose deletion waits for a second tap.
     pub confirm_delete: Option<String>,
-    /// 0 = "Thêm preset", 1 = "Xoá preset" inside [`Row::PresetActions`].
+    /// 0 = "Add preset", 1 = "Delete preset" inside [`Row::PresetActions`].
     pub preset_action_selected: usize,
     pub profile: Profile,
     /// 0 when the battery has no charge threshold.
@@ -384,6 +387,7 @@ impl App {
             max: 30,
         };
         Self {
+            lang: Lang::En,
             limits: [placeholder; 3],
             limits_known: false,
             daemon_online: false,
@@ -994,11 +998,11 @@ impl App {
     fn set_fan_mode(&mut self, mode: FanMode) -> Vec<IoCommand> {
         self.fan_mode_selected = None;
         if !self.daemon_online {
-            self.warn("Daemon chưa chạy");
+            self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
         }
         if !self.fan_available {
-            self.warn("Không hỗ trợ đường cong quạt");
+            self.warn(self.lang.strings().warn_fan_unsupported);
             return Vec::new();
         }
         if mode == self.fan_mode {
@@ -1014,11 +1018,11 @@ impl App {
 
     fn select_fan_mode(&mut self, delta: i32) -> Vec<IoCommand> {
         if !self.daemon_online {
-            self.warn("Daemon chưa chạy");
+            self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
         }
         if !self.fan_available {
-            self.warn("Không hỗ trợ đường cong quạt");
+            self.warn(self.lang.strings().warn_fan_unsupported);
             return Vec::new();
         }
         let current = self.selected_fan_mode();
@@ -1057,11 +1061,11 @@ impl App {
 
     fn set_fan_point(&mut self, index: usize, pct: i32, now: Instant) -> Vec<IoCommand> {
         if !self.daemon_online {
-            self.warn("Daemon chưa chạy");
+            self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
         }
         if !self.fan_available {
-            self.warn("Không hỗ trợ đường cong quạt");
+            self.warn(self.lang.strings().warn_fan_unsupported);
             return Vec::new();
         }
         if index >= 8 || self.fan_mode != FanMode::Custom {
@@ -1101,11 +1105,11 @@ impl App {
 
     fn set_cpu_boost(&mut self, enabled: bool) -> Vec<IoCommand> {
         if !self.daemon_online {
-            self.warn("Daemon chưa chạy");
+            self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
         }
         if !self.cpu_boost_supported {
-            self.warn("Không hỗ trợ CPU Boost");
+            self.warn(self.lang.strings().warn_cpu_boost_unsupported);
             return Vec::new();
         }
         if self.cpu_boost == enabled {
@@ -1118,11 +1122,11 @@ impl App {
     fn set_gpu_mode(&mut self, lock: bool, _now: Instant) -> Vec<IoCommand> {
         self.gpu_mode_selected = None;
         if !self.daemon_online {
-            self.warn("Daemon chưa chạy");
+            self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
         }
         if !self.gpu_supported {
-            self.warn("Không hỗ trợ khoá xung GPU");
+            self.warn(self.lang.strings().warn_gpu_unsupported);
             return Vec::new();
         }
         if self.gpu_manual == lock {
@@ -1131,7 +1135,7 @@ impl App {
         if lock {
             let (lo, hi) = self.gpu_clock_bounds();
             if hi == 0 || lo > hi {
-                self.warn("Không đọc được dải xung GPU");
+                self.warn(self.lang.strings().warn_gpu_range_unreadable);
                 return Vec::new();
             }
             let value = if self.gpu_manual {
@@ -1155,11 +1159,11 @@ impl App {
 
     fn select_gpu_mode(&mut self, delta: i32) -> Vec<IoCommand> {
         if !self.daemon_online {
-            self.warn("Daemon chưa chạy");
+            self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
         }
         if !self.gpu_supported {
-            self.warn("Không hỗ trợ khoá xung GPU");
+            self.warn(self.lang.strings().warn_gpu_unsupported);
             return Vec::new();
         }
         let current = self.selected_gpu_lock() as i32;
@@ -1175,11 +1179,11 @@ impl App {
 
     fn set_gpu_clock(&mut self, mhz: u32, now: Instant) -> Vec<IoCommand> {
         if !self.daemon_online {
-            self.warn("Daemon chưa chạy");
+            self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
         }
         if !self.gpu_supported {
-            self.warn("Không hỗ trợ khoá xung GPU");
+            self.warn(self.lang.strings().warn_gpu_unsupported);
             return Vec::new();
         }
         if !self.gpu_manual {
@@ -1187,7 +1191,7 @@ impl App {
         }
         let (lo, hi) = self.gpu_clock_bounds();
         if hi == 0 || lo > hi {
-            self.warn("Không đọc được dải xung GPU");
+            self.warn(self.lang.strings().warn_gpu_range_unreadable);
             return Vec::new();
         }
         let value = mhz.clamp(lo, hi);
@@ -1227,10 +1231,10 @@ impl App {
 
     fn require_rgb(&mut self) -> bool {
         if !self.daemon_online {
-            self.warn("Daemon chưa chạy");
+            self.warn(self.lang.strings().warn_daemon_offline);
             false
         } else if !self.rgb_available {
-            self.warn("Không có LED RGB");
+            self.warn(self.lang.strings().warn_rgb_missing);
             false
         } else {
             true
@@ -1326,11 +1330,11 @@ impl App {
 
     fn set_boot_sound(&mut self, enabled: bool) -> Vec<IoCommand> {
         if !self.daemon_online {
-            self.warn("Daemon chưa chạy");
+            self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
         }
         if !self.boot_sound_supported {
-            self.warn("Không hỗ trợ âm thanh khởi động");
+            self.warn(self.lang.strings().warn_boot_sound_unsupported);
             return Vec::new();
         }
         if self.boot_sound == enabled {
@@ -1342,11 +1346,11 @@ impl App {
 
     fn set_mcu_powersave(&mut self, enabled: bool) -> Vec<IoCommand> {
         if !self.daemon_online {
-            self.warn("Daemon chưa chạy");
+            self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
         }
         if !self.mcu_powersave_supported {
-            self.warn("Không hỗ trợ tiết kiệm nguồn MCU");
+            self.warn(self.lang.strings().warn_mcu_powersave_unsupported);
             return Vec::new();
         }
         if self.mcu_powersave == enabled {
@@ -1358,11 +1362,11 @@ impl App {
 
     fn set_input_mode(&mut self, mouse: bool) -> Vec<IoCommand> {
         if !self.daemon_online {
-            self.warn("Daemon chưa chạy");
+            self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
         }
         if !self.input_mode_available {
-            self.warn("Không hỗ trợ đổi chế độ tay cầm");
+            self.warn(self.lang.strings().warn_input_mode_unsupported);
             return Vec::new();
         }
         if self.input_mouse_mode == mouse {
@@ -1374,7 +1378,7 @@ impl App {
 
     fn set_mangohud_visible(&mut self, visible: bool) -> Vec<IoCommand> {
         if !self.mangohud_available {
-            self.warn("Không có MangoHud.conf");
+            self.warn(self.lang.strings().warn_mangohud_missing);
             return Vec::new();
         }
         if self.mangohud_visible == visible {
@@ -1386,7 +1390,7 @@ impl App {
 
     fn set_ac_enabled(&mut self, enabled: bool) -> Vec<IoCommand> {
         if !self.daemon_online {
-            self.warn("Daemon chưa chạy");
+            self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
         }
         if self.ac_enabled == enabled {
@@ -1402,7 +1406,7 @@ impl App {
 
     fn cycle_ac_preset(&mut self, for_ac: bool, delta: i32) -> Vec<IoCommand> {
         if !self.daemon_online {
-            self.warn("Daemon chưa chạy");
+            self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
         }
         let options = self.ac_preset_options();
@@ -1453,11 +1457,11 @@ impl App {
         self.power_error = None;
         self.select_power_row();
         if !self.power_allowed {
-            self.warn("Không gửi lệnh nguồn khi dùng sysfs thử");
+            self.warn(self.lang.strings().warn_power_blocked_fake_sysfs);
             return Vec::new();
         }
         if !self.daemon_online {
-            self.warn("Daemon chưa chạy");
+            self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
         }
         self.expire_power_confirm(now);
@@ -1610,7 +1614,7 @@ impl App {
 
     fn set_rotation(&mut self, rotation: Rotation, now: Instant) -> Vec<IoCommand> {
         if !self.display.available || self.display.rotation.is_none() {
-            self.warn("Màn hình này không hỗ trợ xoay");
+            self.warn(self.lang.strings().warn_rotation_unsupported);
             return Vec::new();
         }
         if self.display_busy(now) {
@@ -1639,7 +1643,7 @@ impl App {
         }
         if self.wifi.hardware_blocked {
             if enabled {
-                self.warn("Wi-Fi đang bị khoá phần cứng");
+                self.warn(self.lang.strings().warn_wifi_hardware_blocked);
             }
             return Vec::new();
         }
@@ -1655,7 +1659,7 @@ impl App {
         }
         if self.bluetooth.hardware_blocked {
             if enabled {
-                self.warn("Bluetooth đang bị khoá phần cứng");
+                self.warn(self.lang.strings().warn_bluetooth_hardware_blocked);
             }
             return Vec::new();
         }
@@ -1722,7 +1726,7 @@ impl App {
                 if let Some(preset) = self.presets.get(index).cloned() {
                     self.selected_preset = index;
                     if !self.daemon_online {
-                        self.warn("Daemon chưa chạy");
+                        self.warn(self.lang.strings().warn_daemon_offline);
                         return Vec::new();
                     }
                     // The preset replaces any edit that has not been sent yet.
@@ -1814,10 +1818,10 @@ impl App {
 
     fn require_tdp_edit(&mut self) -> bool {
         if !self.daemon_online {
-            self.warn("Daemon chưa chạy");
+            self.warn(self.lang.strings().warn_daemon_offline);
             false
         } else if !self.limits_known {
-            self.warn("Chưa đọc được giới hạn TDP");
+            self.warn(self.lang.strings().warn_tdp_limits_unknown);
             false
         } else {
             true
@@ -1977,7 +1981,7 @@ impl App {
 
     fn set_profile(&mut self, profile: Profile) -> Vec<IoCommand> {
         if !self.daemon_online {
-            self.warn("Daemon chưa chạy");
+            self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
         }
         if profile == self.profile {
@@ -2002,11 +2006,11 @@ impl App {
             return Vec::new();
         }
         if !self.daemon_online {
-            self.warn("Daemon chưa chạy");
+            self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
         }
         if self.charge_limit == 0 {
-            self.warn("Không hỗ trợ giới hạn sạc");
+            self.warn(self.lang.strings().warn_charge_unsupported);
             return Vec::new();
         }
         if self.charge_limit == percent {
@@ -2038,11 +2042,11 @@ impl App {
 
     fn save_selected_preset(&mut self) -> Vec<IoCommand> {
         if !self.daemon_online {
-            self.warn("Daemon chưa chạy");
+            self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
         }
         let Some(preset) = self.presets.get(self.selected_preset) else {
-            self.warn("Chưa có preset");
+            self.warn(self.lang.strings().warn_no_presets);
             return Vec::new();
         };
         let dto = self.current_preset_dto(preset.name.clone());
@@ -2051,11 +2055,11 @@ impl App {
 
     fn add_preset(&mut self) -> Vec<IoCommand> {
         if !self.daemon_online {
-            self.warn("Daemon chưa chạy");
+            self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
         }
         if self.presets.len() >= MAX_PRESETS {
-            self.warn("Tối đa 8 preset");
+            self.warn(self.lang.strings().warn_max_presets);
             return Vec::new();
         }
         let name = self.next_preset_name();
@@ -2066,11 +2070,11 @@ impl App {
 
     fn delete_selected_preset(&mut self) -> Vec<IoCommand> {
         if !self.daemon_online {
-            self.warn("Daemon chưa chạy");
+            self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
         }
         if self.presets.len() <= 1 {
-            self.warn("Không thể xoá preset cuối cùng");
+            self.warn(self.lang.strings().warn_delete_last_preset);
             return Vec::new();
         }
         let Some(preset) = self.presets.get(self.selected_preset) else {
@@ -2354,18 +2358,6 @@ fn fan_points_array(points: &[(u8, u8)]) -> [(u8, u8); 8] {
         std::array::from_fn(|i| points[i])
     } else {
         default_fan_custom_points()
-    }
-}
-
-/// Human format for a battery estimate, e.g. `~2g15p` or `~45p`.
-pub fn format_battery_time(secs: u64) -> String {
-    let minutes = secs / 60;
-    let hours = minutes / 60;
-    let rem = minutes % 60;
-    if hours > 0 {
-        format!("~{hours}g{rem}p")
-    } else {
-        format!("~{rem}p")
     }
 }
 
@@ -2872,10 +2864,12 @@ mod tests {
 
     #[test]
     fn battery_time_formats_hours_and_minutes() {
-        assert_eq!(format_battery_time(8100), "~2g15p");
-        assert_eq!(format_battery_time(2700), "~45p");
-        assert_eq!(format_battery_time(7200), "~2g0p");
-        assert_eq!(format_battery_time(60), "~1p");
+        assert_eq!(Lang::En.format_battery_time(8100), "~2h15m");
+        assert_eq!(Lang::En.format_battery_time(2700), "~45m");
+        assert_eq!(Lang::En.format_battery_time(7200), "~2h0m");
+        assert_eq!(Lang::En.format_battery_time(60), "~1m");
+        assert_eq!(Lang::Vi.format_battery_time(8100), "~2g15p");
+        assert_eq!(Lang::Vi.format_battery_time(2700), "~45p");
     }
 
     #[test]
@@ -2948,7 +2942,7 @@ mod tests {
         assert_eq!(app.current_row(), Row::PresetActions);
         assert_eq!(app.preset_action_selected, 0);
 
-        // Left/right switches between "Thêm" and "Xoá" without moving rows.
+        // Left/right switches between "Add" and "Delete" without moving rows.
         assert!(app.handle_nav(NavAction::Right, false, now).is_empty());
         assert_eq!(app.preset_action_selected, 1);
         assert_eq!(app.current_row(), Row::PresetActions);
@@ -3531,7 +3525,7 @@ mod tests {
         let t0 = Instant::now();
         app.handle_ui(UiAction::SetBrightness(70), t0);
         app.handle_ui(UiAction::SetVolume(80), t0);
-        app.set_quick_notice("Độ sáng: không ghi được".into());
+        app.set_quick_notice("Brightness: write failed".into());
         app.apply_quick_state(
             QuickSnapshot {
                 brightness: Some(50),
@@ -4500,13 +4494,13 @@ mod tests {
         waiting.handle_ui(UiAction::PowerPress(PowerAction::Suspend), t0);
         assert!(!waiting.power_updating(t0));
 
-        app.set_power_error("Không thể khởi động lại hoặc tắt máy khi đang cập nhật".into());
+        app.set_power_error("Cannot reboot or power off while an update is in progress".into());
         assert!(!app.closing);
         assert_eq!(app.power_confirmation(t0), None);
         assert!(
             app.power_error
                 .as_deref()
-                .is_some_and(|error| error.contains("cập nhật"))
+                .is_some_and(|error| error.contains("update"))
         );
     }
 
@@ -4866,7 +4860,7 @@ mod tests {
             app.handle_ui(UiAction::SetFanMode(FanMode::Quiet), now)
                 .is_empty()
         );
-        assert!(app.notice.as_deref().is_some_and(|n| n.contains("quạt")));
+        assert!(app.notice.as_deref().is_some_and(|n| n.to_ascii_lowercase().contains("fan")));
         assert_eq!(app.fan_mode, FanMode::Auto);
     }
 

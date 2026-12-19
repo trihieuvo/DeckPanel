@@ -6,7 +6,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-use crate::{quick::QuickHandle, screen::ScreenPref};
+use crate::{i18n::Lang, quick::QuickHandle, screen::ScreenPref};
 
 /// Action performed after the panel surface has completely closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +26,7 @@ impl PostCloseAction {
 }
 
 pub struct RunConfig {
+    pub lang: Lang,
     pub use_session_bus: bool,
     pub sysfs_root: PathBuf,
     /// Monitors connected at launch.

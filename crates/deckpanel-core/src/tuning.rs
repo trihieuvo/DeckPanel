@@ -1,4 +1,4 @@
-//! CPU boost và khoá xung GPU (`amdgpu`).
+//! CPU boost and GPU clock lock (`amdgpu`).
 
 use std::{
     fs, io,

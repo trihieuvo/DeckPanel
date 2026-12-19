@@ -70,28 +70,28 @@ impl DesktopActions for KdeDesktopActions {
                 .cache_properties(zbus::proxy::CacheProperties::No)
                 .build()
                 .await
-                .map_err(|error| format!("bàn phím ảo: {error}"))?;
+                .map_err(|error| format!("virtual keyboard: {error}"))?;
             if !keyboard
                 .available()
                 .await
-                .map_err(|error| format!("bàn phím ảo: {error}"))?
+                .map_err(|error| format!("virtual keyboard: {error}"))?
             {
-                return Err("bàn phím ảo không khả dụng".into());
+                return Err("virtual keyboard unavailable".into());
             }
             if !keyboard
                 .active()
                 .await
-                .map_err(|error| format!("bàn phím ảo: {error}"))?
+                .map_err(|error| format!("virtual keyboard: {error}"))?
             {
                 keyboard
                     .set_active(true)
                     .await
-                    .map_err(|error| format!("bàn phím ảo: {error}"))?;
+                    .map_err(|error| format!("virtual keyboard: {error}"))?;
             }
             keyboard
                 .force_activate()
                 .await
-                .map_err(|error| format!("bàn phím ảo: {error}"))
+                .map_err(|error| format!("virtual keyboard: {error}"))
         })
     }
 
@@ -197,9 +197,9 @@ mod tests {
             vec![PostCloseAction::VirtualKeyboard, PostCloseAction::Screenshot]
         );
 
-        fake.fail("bàn phím ảo không khả dụng");
+        fake.fail("virtual keyboard unavailable");
         let error = fake.open_virtual_keyboard().unwrap_err();
-        assert!(error.contains("không khả dụng"));
+        assert!(error.contains("unavailable"));
         assert_eq!(fake.actions().len(), 2);
     }
 }

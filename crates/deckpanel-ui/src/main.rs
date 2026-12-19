@@ -1,6 +1,7 @@
 mod cli;
 mod desktop;
 mod display;
+mod i18n;
 mod input;
 mod io;
 mod mangohud;
@@ -34,6 +35,7 @@ fn main() {
     }
 
     let backend = resolve_backend(cli.backend, &|key| std::env::var(key).ok());
+    let lang = i18n::resolve_lang(cli.lang, &|key| std::env::var(key).ok());
     let socket_path = single::socket_path_from_env();
     let (listener, socket_path) = match single::acquire(&socket_path) {
         Ok(single::Acquired::Primary { listener, path }) => (listener, path),
@@ -41,7 +43,7 @@ fn main() {
         Ok(single::Acquired::Secondary) => return,
         Err(error) => {
             eprintln!(
-                "deckpanel-ui: không tạo được socket {}: {error}",
+                "deckpanel-ui: failed to create socket {}: {error}",
                 socket_path.display()
             );
             std::process::exit(1);
@@ -55,6 +57,7 @@ fn main() {
     let screen = screen::load();
     let target = screen.target(&connectors);
     let config = RunConfig {
+        lang,
         use_session_bus: cli.session_bus,
         sysfs_root: sysfs_root.clone(),
         connectors,
@@ -63,7 +66,7 @@ fn main() {
         quick: Mutex::new(None),
     };
     if runtime::install(config).is_err() {
-        eprintln!("deckpanel-ui: runtime đã được cấu hình trước đó");
+        eprintln!("deckpanel-ui: runtime was already configured");
         std::process::exit(1);
     }
 

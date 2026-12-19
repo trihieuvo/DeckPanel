@@ -87,12 +87,13 @@ pub fn state_at(path: &Path) -> MangoHudState {
 
 pub fn set_visible_at(path: &Path, visible: bool) -> Result<(), String> {
     let content = fs::read_to_string(path)
-        .map_err(|err| format!("không đọc được {}: {err}", path.display()))?;
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
     let updated = updated_config(&content, visible);
     if updated == content {
         return Ok(());
     }
-    write_atomic(path, &updated).map_err(|err| format!("không ghi được {}: {err}", path.display()))
+    write_atomic(path, &updated)
+        .map_err(|err| format!("failed to write {}: {err}", path.display()))
 }
 
 fn write_atomic(path: &Path, content: &str) -> io::Result<()> {

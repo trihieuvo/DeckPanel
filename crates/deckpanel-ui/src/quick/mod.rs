@@ -29,6 +29,7 @@ pub use fake::FakeBackend;
 pub use crate::display::{DisplayState, Rotation, VrrPolicy};
 pub use crate::mangohud::MangoHudState;
 use system::SystemBackend;
+use crate::i18n::Lang;
 use worker::Worker;
 
 /// Minimum spacing between two hardware writes for the same control.
@@ -389,6 +390,7 @@ pub fn backend_for(
 
 pub fn spawn_with_backend(
     backend: Box<dyn QuickBackend>,
+    lang: Lang,
     emit: impl FnMut(QuickEvent) + Send + 'static,
 ) -> QuickHandle {
     let (tx, rx) = mpsc::channel();
@@ -411,7 +413,7 @@ pub fn spawn_with_backend(
         .name("deckpanel-quick".into())
         .spawn(move || {
             let _finish = FinishGuard(done_thread);
-            let mut worker = Worker::new(backend, Box::new(emit), tx);
+            let mut worker = Worker::new(backend, lang, Box::new(emit), tx);
             worker.start();
             worker.run(rx);
         });
