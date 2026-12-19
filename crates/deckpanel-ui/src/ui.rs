@@ -15,7 +15,7 @@ use iced::{
 };
 
 use crate::{
-    anim::{SmoothScroll, Spring, lerp_color},
+    anim::{SmoothScroll, Spring, TouchRect, lerp_color},
     i18n::Lang,
     icons::{self, Icon},
     io::{self, IoHandle},
@@ -108,6 +108,7 @@ pub struct UiAnim {
     pub focus_pulse: Spring,
     pub switches: [Spring; SWITCH_COUNT],
     pub scroll: SmoothScroll,
+    pub scroll_bounds: Option<TouchRect>,
     last_frame: Option<Instant>,
     initialized_switches: bool,
 }
@@ -117,20 +118,25 @@ impl UiAnim {
         Self {
             is_gpu,
             blur_available: false,
-            // Slide/fade in on launch with a crisp ~230 ms spring.
-            entrance: Spring::blade(0.0),
+            // Slide/fade in on launch with a crisp ~230 ms spring (GPU only).
+            entrance: Spring::blade(if is_gpu { 0.0 } else { 1.0 }),
             tab_indicator: Spring::blade(0.0),
             tab_enter: Spring::blade(1.0),
             focus_pulse: Spring::snappy(1.0),
             switches: [Spring::snappy(0.0); SWITCH_COUNT],
             scroll: SmoothScroll::new(),
+            scroll_bounds: None,
             last_frame: None,
             initialized_switches: false,
         }
     }
 
     fn start_entrance(&mut self) {
-        self.entrance.set_target(1.0);
+        if self.is_gpu {
+            self.entrance.set_target(1.0);
+        } else {
+            self.entrance.snap_to(1.0);
+        }
     }
 
     fn sync_switch_targets(&mut self, app: &App) {
@@ -206,19 +212,19 @@ impl UiAnim {
         }
         ViewFx {
             is_gpu: self.is_gpu,
-            blur_active: self.blur_available,
+            blur_active: self.is_gpu && self.blur_available,
             focus_t: self.focus_pulse.value.clamp(0.0, 1.0),
             switches,
         }
     }
 
     fn slide_px(&self) -> f32 {
+        // Padding-based slide on CPU tiny-skia causes reflow and black gaps; GPU only.
+        if !self.is_gpu {
+            return 0.0;
+        }
         // Keep entrance slide within the right margin so the compositor never clips abruptly.
-        let max_slide = if self.is_gpu {
-            theme::SHADOW_PAD_RIGHT
-        } else {
-            theme::SLIDE_OFFSET_MAX * 0.5
-        };
+        let max_slide = theme::SHADOW_PAD_RIGHT;
         ((1.0 - self.entrance.value.clamp(0.0, 1.12)) * max_slide).max(0.0)
     }
 }
@@ -277,6 +283,10 @@ impl Ui {
             is_gpu: self.anim.is_gpu,
         }
     }
+
+    pub fn scroll_bounds(&self) -> Option<TouchRect> {
+        self.anim.scroll_bounds
+    }
 }
 
 impl Drop for Ui {
@@ -300,9 +310,14 @@ impl Drop for Ui {
 }
 
 pub fn subscription(ui: &Ui) -> iced::Subscription<Message> {
+    let mapper = if ui.layer_shell_mode {
+        map_ui_event_layer_shell
+    } else {
+        map_ui_event
+    };
     let mut subs = vec![
         io::subscription(),
-        iced::event::listen_with(map_ui_event),
+        iced::event::listen_with(mapper),
         iced::window::close_requests().map(|_| Message::RemoteClose),
     ];
     // On floating mode (`winit`), use iced's frame subscription only while animating.
@@ -313,10 +328,10 @@ pub fn subscription(ui: &Ui) -> iced::Subscription<Message> {
     iced::Subscription::batch(subs)
 }
 
-fn map_ui_event(
+fn map_ui_event_common(
     event: iced::Event,
-    _status: iced::event::Status,
-    _window: iced::window::Id,
+    status: iced::event::Status,
+    include_touch: bool,
 ) -> Option<Message> {
     match event {
         iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, repeat, .. }) => {
@@ -337,6 +352,9 @@ fn map_ui_event(
             Some(Message::Key(action, repeat))
         }
         iced::Event::Mouse(iced::mouse::Event::WheelScrolled { delta }) => {
+            if status == iced::event::Status::Captured {
+                return None;
+            }
             let dy = match delta {
                 iced::mouse::ScrollDelta::Lines { y, .. } => -y * 64.0,
                 iced::mouse::ScrollDelta::Pixels { y, .. } => -y,
@@ -347,18 +365,38 @@ fn map_ui_event(
                 None
             }
         }
-        iced::Event::Touch(iced::touch::Event::FingerPressed { position, .. }) => {
-            Some(Message::TouchDown(position.y, Instant::now()))
-        }
-        iced::Event::Touch(iced::touch::Event::FingerMoved { position, .. }) => {
-            Some(Message::TouchMove(position.y, Instant::now()))
-        }
-        iced::Event::Touch(iced::touch::Event::FingerLifted { .. })
-        | iced::Event::Touch(iced::touch::Event::FingerLost { .. }) => {
-            Some(Message::TouchUp(Instant::now()))
+        iced::Event::Touch(touch_ev)
+            if include_touch && status != iced::event::Status::Captured =>
+        {
+            match touch_ev {
+                iced::touch::Event::FingerPressed { position, .. } => {
+                    Some(Message::TouchDown(position.y, Instant::now()))
+                }
+                iced::touch::Event::FingerMoved { position, .. } => {
+                    Some(Message::TouchMove(position.y, Instant::now()))
+                }
+                iced::touch::Event::FingerLifted { .. } => Some(Message::TouchUp(Instant::now())),
+                iced::touch::Event::FingerLost { .. } => Some(Message::TouchCancel),
+            }
         }
         _ => None,
     }
+}
+
+fn map_ui_event(
+    event: iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    map_ui_event_common(event, status, true)
+}
+
+fn map_ui_event_layer_shell(
+    event: iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    map_ui_event_common(event, status, false)
 }
 
 pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
@@ -405,8 +443,14 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
         Message::Scrolled(viewport) => {
             let offset = viewport.absolute_offset();
             let content = viewport.content_bounds().height;
-            let bounds = viewport.bounds().height;
-            ui.anim.scroll.sync_viewport(offset.y, content, bounds);
+            let bounds = viewport.bounds();
+            ui.anim.scroll_bounds = Some(TouchRect {
+                x: bounds.x,
+                y: bounds.y,
+                width: bounds.width,
+                height: bounds.height,
+            });
+            ui.anim.scroll.sync_viewport(offset.y, content, bounds.height);
             Task::none()
         }
         Message::WheelScroll(dy) => {
@@ -440,12 +484,19 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
             ui.anim.scroll.touch_up(at);
             Task::none()
         }
+        Message::TouchCancel => {
+            ui.anim.scroll.touch_cancel();
+            Task::none()
+        }
         Message::RenderCaps(RenderCaps {
             is_gpu,
             blur_available,
         }) => {
             ui.anim.is_gpu = is_gpu;
-            ui.anim.blur_available = blur_available;
+            ui.anim.blur_available = is_gpu && blur_available;
+            if !is_gpu {
+                ui.anim.entrance.snap_to(1.0);
+            }
             Task::none()
         }
         Message::DebounceTick => {
@@ -877,6 +928,175 @@ fn m3_switch<'a>(
     btn.into()
 }
 
+// ---------------------------------------------------------------------------
+// Slider touch guard (prevents panel scrolling when dragging a slider)
+// ---------------------------------------------------------------------------
+
+std::thread_local! {
+    static SLIDER_TOUCH_PRESS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn clear_slider_touch_press() {
+    SLIDER_TOUCH_PRESS.with(|c| c.set(None));
+}
+
+pub fn take_slider_touch_press(finger_id: u64) -> bool {
+    SLIDER_TOUCH_PRESS.with(|c| {
+        if c.get() == Some(finger_id) {
+            c.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+struct TouchSliderGuard<'a, Msg> {
+    inner: Element<'a, Msg>,
+}
+
+impl<'a, Msg> TouchSliderGuard<'a, Msg> {
+    fn new(inner: impl Into<Element<'a, Msg>>) -> Self {
+        Self {
+            inner: inner.into(),
+        }
+    }
+}
+
+impl<Msg> iced_core::Widget<Msg, Theme, iced_renderer::Renderer> for TouchSliderGuard<'_, Msg> {
+    fn tag(&self) -> iced_core::widget::tree::Tag {
+        self.inner.as_widget().tag()
+    }
+
+    fn state(&self) -> iced_core::widget::tree::State {
+        self.inner.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<iced_core::widget::Tree> {
+        vec![iced_core::widget::Tree::new(&self.inner)]
+    }
+
+    fn diff(&self, tree: &mut iced_core::widget::Tree) {
+        tree.diff_children(std::slice::from_ref(&self.inner));
+    }
+
+    fn size(&self) -> iced::Size<Length> {
+        self.inner.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced_core::widget::Tree,
+        renderer: &iced_renderer::Renderer,
+        limits: &iced_core::layout::Limits,
+    ) -> iced_core::layout::Node {
+        self.inner
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut iced_core::widget::Tree,
+        layout: iced_core::Layout<'_>,
+        renderer: &iced_renderer::Renderer,
+        operation: &mut dyn iced_core::widget::Operation,
+    ) {
+        self.inner
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced_core::widget::Tree,
+        event: &iced_core::Event,
+        layout: iced_core::Layout<'_>,
+        cursor: iced_core::mouse::Cursor,
+        renderer: &iced_renderer::Renderer,
+        clipboard: &mut dyn iced_core::Clipboard,
+        shell: &mut iced_core::Shell<'_, Msg>,
+        viewport: &iced::Rectangle,
+    ) {
+        if let iced_core::Event::Touch(iced_core::touch::Event::FingerPressed { id, .. }) = event
+            && cursor.is_over(layout.bounds())
+        {
+            SLIDER_TOUCH_PRESS.with(|c| c.set(Some(id.0)));
+        }
+        self.inner.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &iced_core::widget::Tree,
+        layout: iced_core::Layout<'_>,
+        cursor: iced_core::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &iced_renderer::Renderer,
+    ) -> iced_core::mouse::Interaction {
+        self.inner.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &iced_core::widget::Tree,
+        renderer: &mut iced_renderer::Renderer,
+        theme: &Theme,
+        style: &iced_core::renderer::Style,
+        layout: iced_core::Layout<'_>,
+        cursor: iced_core::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        self.inner.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut iced_core::widget::Tree,
+        layout: iced_core::Layout<'b>,
+        renderer: &iced_renderer::Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced_core::overlay::Element<'b, Msg, Theme, iced_renderer::Renderer>> {
+        self.inner.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+impl<'a, Msg: 'a> From<TouchSliderGuard<'a, Msg>> for Element<'a, Msg> {
+    fn from(guard: TouchSliderGuard<'a, Msg>) -> Self {
+        Element::new(guard)
+    }
+}
+
 fn liquid_slider_u8<'a>(
     min: u8,
     max: u8,
@@ -897,7 +1117,9 @@ fn liquid_slider_u8<'a>(
         .width(Length::Fill)
         .height(theme::SLIDER_HEIGHT)
         .style(theme::transparent_slider_style);
-    stack![fill, input].width(Length::Fill).into()
+    stack![fill, TouchSliderGuard::new(input)]
+        .width(Length::Fill)
+        .into()
 }
 
 fn liquid_slider_u32<'a>(
@@ -920,7 +1142,9 @@ fn liquid_slider_u32<'a>(
         .width(Length::Fill)
         .height(theme::SLIDER_HEIGHT)
         .style(theme::transparent_slider_style);
-    stack![fill, input].width(Length::Fill).into()
+    stack![fill, TouchSliderGuard::new(input)]
+        .width(Length::Fill)
+        .into()
 }
 
 fn two_col_grid<'a>(mut items: Vec<El<'a>>) -> El<'a> {
@@ -1121,9 +1345,9 @@ fn nav_rail(app: &App, tab_indicator_pos: f32) -> El<'_> {
     })
     .into();
     let tab_stack = stack![
-        indicator_layer,
         column(tab_buttons).spacing(theme::RAIL_GAP).width(Length::Fill),
-    ];
+    ]
+    .push_under(indicator_layer);
 
     let bat_pct = app
         .telemetry
@@ -1216,7 +1440,7 @@ fn tele_chip<'a>(label: &'a str, value: String, portion: u16) -> El<'a> {
     container(
         column![
             text(label.to_uppercase())
-                .size(9.5)
+                .size(10.5)
                 .font(FONT_BOLD)
                 .color(theme::TEXT_MUTED)
                 .wrapping(iced::widget::text::Wrapping::None),
@@ -3378,8 +3602,8 @@ pub fn view(ui: &Ui) -> El<'_> {
         .width(Length::Fixed(theme::PANEL_WIDTH))
         .height(Length::Fill);
 
-    let slide_px = ui.anim.slide_px();
     let outer_pad = if fx.is_gpu {
+        let slide_px = ui.anim.slide_px();
         Padding {
             top: theme::SHADOW_PAD_TOP,
             right: (theme::SHADOW_PAD_RIGHT - slide_px).max(0.0),
@@ -3387,12 +3611,7 @@ pub fn view(ui: &Ui) -> El<'_> {
             left: (theme::SHADOW_PAD_LEFT + slide_px).max(0.0),
         }
     } else {
-        Padding {
-            top: 0.0,
-            right: 0.0,
-            bottom: 0.0,
-            left: slide_px,
-        }
+        Padding::ZERO
     };
 
     container(dock)
@@ -3450,6 +3669,7 @@ pub fn run_layer_shell(target: Option<String>) -> Result<(), String> {
         subscription,
         style: layer_style,
         regions: Ui::blade_regions,
+        scroll_bounds: Ui::scroll_bounds,
         is_animating: |ui: &Ui| ui.anim.is_animating(),
     })
 }
@@ -3597,5 +3817,85 @@ mod tests {
         assert_eq!(summary_line(&ui.app), "79% • 9.3 W • 54 °C • 3200 RPM");
         let empty = App::new();
         assert_eq!(summary_line(&empty), "— • — • — • —");
+    }
+
+    #[test]
+    fn map_ui_event_ignores_captured_wheel_and_touch_events() {
+        let win = iced::window::Id::unique();
+        let wheel = iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+        });
+        assert!(map_ui_event(wheel.clone(), iced::event::Status::Captured, win).is_none());
+        assert!(matches!(
+            map_ui_event(wheel.clone(), iced::event::Status::Ignored, win),
+            Some(Message::WheelScroll(dy)) if dy > 0.0
+        ));
+        assert!(
+            map_ui_event_layer_shell(wheel.clone(), iced::event::Status::Captured, win).is_none()
+        );
+        assert!(matches!(
+            map_ui_event_layer_shell(wheel, iced::event::Status::Ignored, win),
+            Some(Message::WheelScroll(dy)) if dy > 0.0
+        ));
+
+        let touch = iced::Event::Touch(iced::touch::Event::FingerMoved {
+            id: iced::touch::Finger(1),
+            position: iced::Point::new(200.0, 200.0),
+        });
+        assert!(map_ui_event(touch.clone(), iced::event::Status::Captured, win).is_none());
+        assert!(matches!(
+            map_ui_event(touch.clone(), iced::event::Status::Ignored, win),
+            Some(Message::TouchMove(200.0, _))
+        ));
+        // Layer-shell owns touch classification in layer_host (never via subscription).
+        assert!(map_ui_event_layer_shell(touch, iced::event::Status::Ignored, win).is_none());
+    }
+
+    #[test]
+    fn cpu_fallback_disables_blur_and_slide_padding() {
+        let mut ui = Ui::new();
+        let _ = update(
+            &mut ui,
+            Message::RenderCaps(RenderCaps {
+                is_gpu: false,
+                blur_available: true,
+            }),
+        );
+        assert!(!ui.anim.is_gpu);
+        assert!(!ui.anim.blur_available);
+        assert!(!ui.anim.fx().blur_active);
+        assert_eq!(ui.anim.slide_px(), 0.0);
+        assert_eq!(ui.blade_regions().slide_x, 0);
+        assert!(ui.anim.entrance.is_settled());
+    }
+
+    #[test]
+    fn contrast_tokens_meet_minimum_alpha_targets() {
+        for c in [
+            theme::SHELL_BLUR_TOP,
+            theme::SHELL_BLUR_MID,
+            theme::SHELL_BLUR_BOT,
+            theme::RAIL_BLUR_TOP,
+            theme::RAIL_BLUR_BOT,
+        ] {
+            assert!(
+                (0.80..=0.851).contains(&c.a),
+                "blur surface alpha out of range: {}",
+                c.a
+            );
+        }
+        const {
+            assert!(theme::TEXT_MUTED.a >= 0.799);
+            assert!(theme::TEXT_SECONDARY.a >= 0.879);
+        }
+    }
+
+    #[test]
+    fn nav_rail_builds_for_all_three_tabs() {
+        for tab in Tab::ALL {
+            let mut app = App::new();
+            app.tab = tab;
+            let _rail = nav_rail(&app, tab_index(tab));
+        }
     }
 }

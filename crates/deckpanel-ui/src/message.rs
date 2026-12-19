@@ -35,6 +35,7 @@ pub enum Message {
     TouchDown(f32, Instant),
     TouchMove(f32, Instant),
     TouchUp(Instant),
+    TouchCancel,
     RenderCaps(RenderCaps),
     IoReady(IoHandle),
     DaemonState(DaemonState),

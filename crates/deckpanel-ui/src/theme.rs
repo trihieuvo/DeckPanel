@@ -24,8 +24,6 @@ pub const SHADOW_PAD_TOP: f32 = SCREEN_MARGIN;
 pub const SHADOW_PAD_RIGHT: f32 = SCREEN_MARGIN;
 pub const SHADOW_PAD_BOTTOM: f32 = SCREEN_MARGIN;
 pub const SHADOW_PAD_LEFT: f32 = 36.0;
-/// Horizontal slide-in distance (px) used during the panel entrance spring.
-pub const SLIDE_OFFSET_MAX: f32 = 42.0;
 /// Layer-shell compositor margin (top, right, bottom) on CPU `tiny-skia` fallback.
 pub const LAYER_MARGIN: i32 = SCREEN_MARGIN as i32;
 
@@ -113,9 +111,8 @@ pub const RADIUS_FULL: f32 = 999.0;
 // ---------------------------------------------------------------------------
 // Color palette (Dark Glass + Cobalt Blue seed hsl(214, 92%, 64%))
 //
-// Alpha values for the main shell/rail are slightly higher than the blurred
-// HTML draft (0.86–0.91 vs 0.72–0.78) so text stays crisp over bright
-// backgrounds while KWin blur is not yet enabled (Batch 3).
+// Alpha values for the main shell/rail stay opaque enough over bright
+// backgrounds both with KWin blur (0.80–0.85) and without it (0.87–0.92).
 // ---------------------------------------------------------------------------
 
 pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
@@ -139,13 +136,13 @@ pub const SHELL_BOT: Color = rgba(22, 27, 40, 0.87);
 pub const RAIL_TOP: Color = rgba(30, 36, 52, 0.88);
 pub const RAIL_BOT: Color = rgba(15, 19, 29, 0.92);
 
-// Draft A glass alpha values used when KWin blur is active.
-pub const SHELL_BLUR_TOP: Color = rgba(28, 34, 48, 0.72);
-pub const SHELL_BLUR_MID: Color = rgba(16, 20, 30, 0.78);
-pub const SHELL_BLUR_BOT: Color = rgba(22, 27, 40, 0.72);
+// Glass alpha values used when KWin blur is active (0.80–0.85 for crisp contrast).
+pub const SHELL_BLUR_TOP: Color = rgba(28, 34, 48, 0.80);
+pub const SHELL_BLUR_MID: Color = rgba(16, 20, 30, 0.85);
+pub const SHELL_BLUR_BOT: Color = rgba(22, 27, 40, 0.81);
 
-pub const RAIL_BLUR_TOP: Color = rgba(30, 36, 52, 0.74);
-pub const RAIL_BLUR_BOT: Color = rgba(15, 19, 29, 0.80);
+pub const RAIL_BLUR_TOP: Color = rgba(30, 36, 52, 0.82);
+pub const RAIL_BLUR_BOT: Color = rgba(15, 19, 29, 0.85);
 
 pub const CARD_TOP: Color = rgba(255, 255, 255, 0.095);
 pub const CARD_BOT: Color = rgba(255, 255, 255, 0.04);
@@ -168,8 +165,8 @@ pub const DIVIDER: Color = rgba(255, 255, 255, 0.09);
 
 // Text hierarchy
 pub const TEXT_PRIMARY: Color = rgba(246, 249, 255, 0.96);
-pub const TEXT_SECONDARY: Color = rgba(203, 214, 232, 0.80);
-pub const TEXT_MUTED: Color = rgba(173, 186, 208, 0.66);
+pub const TEXT_SECONDARY: Color = rgba(203, 214, 232, 0.88);
+pub const TEXT_MUTED: Color = rgba(173, 186, 208, 0.80);
 
 // Semantic colors
 pub const OK: Color = rgba(91, 227, 151, 1.0); // #5be397
@@ -278,7 +275,7 @@ pub fn card_bg_t(focus_t: f32) -> Background {
 }
 
 pub fn edge_fade_style(top: bool, opacity: f32, blur_active: bool) -> impl Fn(&Theme) -> container::Style {
-    let a = opacity.clamp(0.0, 1.0) * if blur_active { 0.76 } else { 0.90 };
+    let a = opacity.clamp(0.0, 1.0) * if blur_active { 0.84 } else { 0.90 };
     let base = if top { SHELL_TOP } else { SHELL_BOT };
     let solid = Color::from_rgba(base.r, base.g, base.b, a);
     let clear = Color::from_rgba(base.r, base.g, base.b, 0.0);

@@ -234,6 +234,15 @@ impl SmoothScroll {
         }
     }
 
+    /// Cancels an active touch drag without starting inertial coasting.
+    pub fn touch_cancel(&mut self) {
+        self.touch_dragging = false;
+        self.inertia_active = false;
+        self.velocity = 0.0;
+        self.last_touch_y = None;
+        self.last_touch_at = None;
+    }
+
     pub fn is_animating(&self) -> bool {
         if self.inertia_active {
             return true;
@@ -305,6 +314,200 @@ pub fn lerp_color(a: iced::Color, b: iced::Color, t: f32) -> iced::Color {
         a.b + (b.b - a.b) * t,
         a.a + (b.a - a.a) * t,
     )
+}
+
+/// Minimum finger travel (logical px) before a touch inside the scroll viewport
+/// commits to vertical scrolling or horizontal cancellation.
+pub const TOUCH_SCROLL_DEADZONE: f32 = 10.0;
+
+/// Logical-coordinate rectangle describing the scrollable viewport.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TouchRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl TouchRect {
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        self.width > 0.0
+            && self.height > 0.0
+            && x >= self.x
+            && x <= self.x + self.width
+            && y >= self.y
+            && y <= self.y + self.height
+    }
+}
+
+/// Outcome produced by [`TouchGestureTracker`] for a touch move/release event.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TouchDecision {
+    /// Forward the event unchanged to iced widgets (outside scroll area, sliders, taps).
+    Passthrough,
+    /// Swallow while waiting to exceed the drag deadzone.
+    Swallow,
+    /// Cancel any pressed button / native scrollable touch drag and begin [`SmoothScroll`].
+    StartScroll {
+        finger_id: u64,
+        cancel_x: f32,
+        cancel_y: f32,
+        start_y: f32,
+        current_y: f32,
+    },
+    /// Cancel any pressed button / native scrollable touch drag without scrolling
+    /// (gesture committed predominantly horizontally).
+    CancelOnly {
+        finger_id: u64,
+        cancel_x: f32,
+        cancel_y: f32,
+    },
+    /// Route finger motion exclusively to [`SmoothScroll`] (do not forward to iced).
+    ScrollMove { y: f32 },
+    /// Complete [`SmoothScroll`] drag (swallowed from iced so buttons cannot fire).
+    ScrollEnd { cancel: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TouchState {
+    Idle,
+    Outside {
+        finger_id: u64,
+    },
+    Slider {
+        finger_id: u64,
+    },
+    Pending {
+        finger_id: u64,
+        start_x: f32,
+        start_y: f32,
+    },
+    Horizontal {
+        finger_id: u64,
+    },
+    Scrolling {
+        finger_id: u64,
+    },
+}
+
+/// Classifies primary-finger touch gestures so that:
+/// - touches outside the scroll viewport (rail, header, footer) never scroll,
+/// - touches starting on sliders never scroll even with vertical thumb drift,
+/// - predominantly horizontal drags never scroll,
+/// - vertical drags past [`TOUCH_SCROLL_DEADZONE`] cancel pressed buttons and
+///   iced's built-in `scrollable` touch handling so only [`SmoothScroll`] runs.
+#[derive(Debug, Clone)]
+pub struct TouchGestureTracker {
+    state: TouchState,
+}
+
+impl Default for TouchGestureTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TouchGestureTracker {
+    pub const fn new() -> Self {
+        Self {
+            state: TouchState::Idle,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_idle(&self) -> bool {
+        matches!(self.state, TouchState::Idle)
+    }
+
+    pub fn is_scrolling(&self) -> bool {
+        matches!(self.state, TouchState::Scrolling { .. })
+    }
+
+    /// Classifies a newly pressed finger after checking whether it hit a slider.
+    pub fn on_press(
+        &mut self,
+        finger_id: u64,
+        x: f32,
+        y: f32,
+        in_scroll_viewport: bool,
+        on_slider: bool,
+    ) {
+        if !matches!(self.state, TouchState::Idle) {
+            return;
+        }
+        self.state = if !in_scroll_viewport {
+            TouchState::Outside { finger_id }
+        } else if on_slider {
+            TouchState::Slider { finger_id }
+        } else {
+            TouchState::Pending {
+                finger_id,
+                start_x: x,
+                start_y: y,
+            }
+        };
+    }
+
+    /// Classifies finger motion for the active finger.
+    pub fn on_move(&mut self, finger_id: u64, x: f32, y: f32) -> TouchDecision {
+        match self.state {
+            TouchState::Pending {
+                finger_id: id,
+                start_x,
+                start_y,
+            } if id == finger_id => {
+                let dx = (x - start_x).abs();
+                let dy = (y - start_y).abs();
+                if dx.max(dy) < TOUCH_SCROLL_DEADZONE {
+                    TouchDecision::Swallow
+                } else if dx >= dy {
+                    self.state = TouchState::Horizontal { finger_id };
+                    TouchDecision::CancelOnly {
+                        finger_id,
+                        cancel_x: x,
+                        cancel_y: y,
+                    }
+                } else {
+                    self.state = TouchState::Scrolling { finger_id };
+                    TouchDecision::StartScroll {
+                        finger_id,
+                        cancel_x: x,
+                        cancel_y: y,
+                        start_y,
+                        current_y: y,
+                    }
+                }
+            }
+            TouchState::Scrolling { finger_id: id } if id == finger_id => {
+                TouchDecision::ScrollMove { y }
+            }
+            _ => TouchDecision::Passthrough,
+        }
+    }
+
+    /// Handles finger lift (`cancel = false`) or cancel (`cancel = true`).
+    pub fn on_release(&mut self, finger_id: u64, cancel: bool) -> TouchDecision {
+        match self.state {
+            TouchState::Scrolling { finger_id: id } if id == finger_id => {
+                self.state = TouchState::Idle;
+                TouchDecision::ScrollEnd { cancel }
+            }
+            TouchState::Outside { finger_id: id }
+            | TouchState::Slider { finger_id: id }
+            | TouchState::Pending { finger_id: id, .. }
+            | TouchState::Horizontal { finger_id: id }
+                if id == finger_id =>
+            {
+                self.state = TouchState::Idle;
+                TouchDecision::Passthrough
+            }
+            _ => TouchDecision::Passthrough,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.state = TouchState::Idle;
+    }
 }
 
 #[cfg(test)]
@@ -382,5 +585,102 @@ mod tests {
         sc.jump_to(600.0);
         assert_eq!(sc.top_fade(), 1.0);
         assert_eq!(sc.bottom_fade(), 0.0);
+    }
+
+    #[test]
+    fn touch_outside_scroll_viewport_never_scrolls() {
+        let mut tr = TouchGestureTracker::new();
+        tr.on_press(1, 20.0, 100.0, false, false);
+        assert_eq!(tr.on_move(1, 20.0, 220.0), TouchDecision::Passthrough);
+        assert!(!tr.is_scrolling());
+        assert_eq!(tr.on_release(1, false), TouchDecision::Passthrough);
+        assert!(tr.is_idle());
+    }
+
+    #[test]
+    fn touch_on_slider_never_scrolls_even_with_vertical_drift() {
+        let mut tr = TouchGestureTracker::new();
+        tr.on_press(2, 200.0, 200.0, true, true);
+        assert_eq!(tr.on_move(2, 260.0, 280.0), TouchDecision::Passthrough);
+        assert!(!tr.is_scrolling());
+        assert_eq!(tr.on_release(2, false), TouchDecision::Passthrough);
+        assert!(tr.is_idle());
+    }
+
+    #[test]
+    fn touch_tap_below_deadzone_passes_lift_through_to_button() {
+        let mut tr = TouchGestureTracker::new();
+        tr.on_press(3, 250.0, 300.0, true, false);
+        assert_eq!(tr.on_move(3, 252.0, 304.0), TouchDecision::Swallow);
+        assert!(!tr.is_scrolling());
+        assert_eq!(tr.on_release(3, false), TouchDecision::Passthrough);
+        assert!(tr.is_idle());
+    }
+
+    #[test]
+    fn touch_vertical_drag_past_deadzone_cancels_button_and_scrolls() {
+        let mut tr = TouchGestureTracker::new();
+        tr.on_press(4, 250.0, 300.0, true, false);
+        assert_eq!(tr.on_move(4, 251.0, 305.0), TouchDecision::Swallow);
+        assert_eq!(
+            tr.on_move(4, 253.0, 318.0),
+            TouchDecision::StartScroll {
+                finger_id: 4,
+                cancel_x: 253.0,
+                cancel_y: 318.0,
+                start_y: 300.0,
+                current_y: 318.0,
+            }
+        );
+        assert!(tr.is_scrolling());
+        assert_eq!(tr.on_move(4, 253.0, 360.0), TouchDecision::ScrollMove { y: 360.0 });
+        assert_eq!(tr.on_release(4, false), TouchDecision::ScrollEnd { cancel: false });
+        assert!(tr.is_idle());
+    }
+
+    #[test]
+    fn touch_horizontal_drag_cancels_button_without_scrolling() {
+        let mut tr = TouchGestureTracker::new();
+        tr.on_press(5, 250.0, 300.0, true, false);
+        assert_eq!(
+            tr.on_move(5, 270.0, 304.0),
+            TouchDecision::CancelOnly {
+                finger_id: 5,
+                cancel_x: 270.0,
+                cancel_y: 304.0,
+            }
+        );
+        assert!(!tr.is_scrolling());
+        assert_eq!(tr.on_move(5, 320.0, 340.0), TouchDecision::Passthrough);
+        assert_eq!(tr.on_release(5, false), TouchDecision::Passthrough);
+        assert!(tr.is_idle());
+    }
+
+    #[test]
+    fn touch_ignores_secondary_finger_and_cancel_stops_scroll() {
+        let mut tr = TouchGestureTracker::new();
+        tr.on_press(10, 200.0, 300.0, true, false);
+        tr.on_press(11, 220.0, 300.0, true, true);
+        assert_eq!(tr.on_move(11, 220.0, 380.0), TouchDecision::Passthrough);
+        assert!(matches!(
+            tr.on_move(10, 200.0, 320.0),
+            TouchDecision::StartScroll { finger_id: 10, .. }
+        ));
+        assert_eq!(tr.on_release(10, true), TouchDecision::ScrollEnd { cancel: true });
+        assert!(tr.is_idle());
+    }
+
+    #[test]
+    fn touch_rect_bounds_check() {
+        let r = TouchRect {
+            x: 130.0,
+            y: 120.0,
+            width: 486.0,
+            height: 500.0,
+        };
+        assert!(!r.contains(50.0, 300.0)); // rail
+        assert!(!r.contains(300.0, 80.0)); // header
+        assert!(!r.contains(300.0, 660.0)); // footer
+        assert!(r.contains(300.0, 300.0)); // content
     }
 }

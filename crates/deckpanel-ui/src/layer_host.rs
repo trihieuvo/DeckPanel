@@ -11,6 +11,7 @@
 //!   request animation frames while a spring or inertial scroll is active.
 
 use std::{
+    collections::HashSet,
     future::Future,
     pin::Pin,
     sync::{
@@ -60,7 +61,11 @@ use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
 };
 
-use crate::{message::RenderCaps, theme};
+use crate::{
+    anim::{TouchDecision, TouchGestureTracker, TouchRect},
+    message::RenderCaps,
+    theme,
+};
 
 /// Optional geometry hook supplied by the UI so Wayland blur/input regions follow
 /// the two detached blades accurately (including during entrance slide-in).
@@ -178,6 +183,77 @@ pub fn rounded_rect_strips(rect: RoundedRect, clip_w: i32, clip_h: i32) -> Vec<S
     }
 
     strips
+}
+
+/// Approximate header/footer heights used only before the scrollable reports
+/// its exact layout bounds via `on_scroll`.
+const FALLBACK_HEADER_H: f32 = 122.0;
+const FALLBACK_FOOTER_H: f32 = 62.0;
+
+/// Computes a fallback logical scroll viewport rect matching the sheet body.
+pub fn scroll_rect_fallback(regions: BladeRegions, surface_w: u32, surface_h: u32) -> TouchRect {
+    let (_, sheet) = regions.rects(surface_w, surface_h);
+    let top = sheet.y as f32 + FALLBACK_HEADER_H;
+    let bottom = (sheet.y + sheet.h) as f32 - FALLBACK_FOOTER_H;
+    TouchRect {
+        x: sheet.x as f32,
+        y: top,
+        width: sheet.w.max(0) as f32,
+        height: (bottom - top).max(0.0),
+    }
+}
+
+/// Maps `layershellev` axis scroll payloads into an iced wheel event.
+///
+/// Note: `layershellev` already divides `value120` by `120` (and passes raw
+/// `AxisDiscrete` step counts), so `discrete` must not be divided again.
+/// Zero-delta `AxisStop` / `AxisSource` events are ignored.
+fn map_axis_scroll(
+    horizontal_abs: f64,
+    vertical_abs: f64,
+    horizontal_discrete: i32,
+    vertical_discrete: i32,
+) -> Option<mouse::ScrollDelta> {
+    if vertical_abs == 0.0
+        && horizontal_abs == 0.0
+        && vertical_discrete == 0
+        && horizontal_discrete == 0
+    {
+        return None;
+    }
+    if vertical_abs != 0.0 || horizontal_abs != 0.0 {
+        Some(mouse::ScrollDelta::Pixels {
+            x: -(horizontal_abs as f32),
+            y: -(vertical_abs as f32),
+        })
+    } else {
+        Some(mouse::ScrollDelta::Lines {
+            x: -(horizontal_discrete as f32),
+            y: -(vertical_discrete as f32),
+        })
+    }
+}
+
+/// Tracks currently held keys to compute `repeat` because `layershellev`
+/// always emits `repeat = false` on key-repeat timer events.
+#[derive(Debug, Default)]
+struct KeyRepeatTracker {
+    pressed: HashSet<keyboard::Key>,
+}
+
+impl KeyRepeatTracker {
+    fn on_press(&mut self, key: &keyboard::Key, hinted_repeat: bool) -> bool {
+        let already_down = !self.pressed.insert(key.clone());
+        hinted_repeat || already_down
+    }
+
+    fn on_release(&mut self, key: &keyboard::Key) {
+        self.pressed.remove(key);
+    }
+
+    fn clear(&mut self) {
+        self.pressed.clear();
+    }
 }
 
 /// Computes the surface-level geometry matching the active renderer backend.
@@ -334,7 +410,8 @@ impl WaylandEffects {
         surface_h: u32,
         regions: BladeRegions,
     ) {
-        let blur_on = self.blur_available();
+        // Software tiny-skia/softbuffer uses Xrgb8888 (opaque): never request blur.
+        let blur_on = self.blur_available() && regions.is_gpu;
         let key = (surface_w, surface_h, regions, blur_on);
         if self.last_region_key == Some(key) {
             return;
@@ -450,7 +527,7 @@ impl<T: Send + 'static> iced_futures::futures::Sink<T> for LayerProxy<T> {
 type LayerRenderer = iced_renderer::Renderer;
 type LayerCompositor = <LayerRenderer as iced_graphics::compositor::Default>::Compositor;
 
-pub struct HostConfig<S, U, V, Sub, R, A, Style> {
+pub struct HostConfig<S, U, V, Sub, R, SB, A, Style> {
     pub namespace: &'static str,
     pub target_screen: Option<String>,
     pub boot: fn() -> S,
@@ -459,22 +536,25 @@ pub struct HostConfig<S, U, V, Sub, R, A, Style> {
     pub subscription: Sub,
     pub style: Style,
     pub regions: R,
+    pub scroll_bounds: SB,
     pub is_animating: A,
 }
 
-struct BridgeProgram<S, U, V, Sub, Style, R, A> {
+struct BridgeProgram<S, U, V, Sub, Style, R, SB, A> {
     boot: fn() -> S,
     update: U,
     view: V,
     subscription: Sub,
     style: Style,
     regions: R,
+    scroll_bounds: SB,
     is_animating: A,
     last_regions: Arc<std::sync::Mutex<BladeRegions>>,
+    last_scroll_bounds: Arc<std::sync::Mutex<Option<TouchRect>>>,
     animating_flag: Arc<AtomicBool>,
 }
 
-impl<S, U, V, Sub, Style, R, A> IcedProgram for BridgeProgram<S, U, V, Sub, Style, R, A>
+impl<S, U, V, Sub, Style, R, SB, A> IcedProgram for BridgeProgram<S, U, V, Sub, Style, R, SB, A>
 where
     S: 'static,
     U: Fn(&mut S, crate::message::Message) -> iced::Task<crate::message::Message> + 'static,
@@ -482,6 +562,7 @@ where
     Sub: Fn(&S) -> iced::Subscription<crate::message::Message> + 'static,
     Style: Fn(&S, &iced::Theme) -> iced::theme::Style + 'static,
     R: Fn(&S) -> BladeRegions + 'static,
+    SB: Fn(&S) -> Option<TouchRect> + 'static,
     A: Fn(&S) -> bool + 'static,
 {
     type State = S;
@@ -498,6 +579,9 @@ where
         let s = (self.boot)();
         if let Ok(mut slot) = self.last_regions.lock() {
             *slot = (self.regions)(&s);
+        }
+        if let Ok(mut slot) = self.last_scroll_bounds.lock() {
+            *slot = (self.scroll_bounds)(&s);
         }
         self.animating_flag
             .store((self.is_animating)(&s), Ordering::Relaxed);
@@ -520,6 +604,9 @@ where
         let task = (self.update)(state, message);
         if let Ok(mut slot) = self.last_regions.lock() {
             *slot = (self.regions)(state);
+        }
+        if let Ok(mut slot) = self.last_scroll_bounds.lock() {
+            *slot = (self.scroll_bounds)(state);
         }
         self.animating_flag
             .store((self.is_animating)(state), Ordering::Relaxed);
@@ -582,7 +669,10 @@ where
     iced_events: Vec<IcedEvent>,
     messages: Vec<P::Message>,
     last_regions: Arc<std::sync::Mutex<BladeRegions>>,
+    last_scroll_bounds: Arc<std::sync::Mutex<Option<TouchRect>>>,
     animating_flag: Arc<AtomicBool>,
+    key_repeat: KeyRepeatTracker,
+    touch_tracker: TouchGestureTracker,
     is_gpu: bool,
     configured_layout_for_gpu: bool,
 }
@@ -608,11 +698,28 @@ where
         }
     }
 
+    fn scroll_rect(&self) -> TouchRect {
+        if let Ok(slot) = self.last_scroll_bounds.lock()
+            && let Some(rect) = *slot
+        {
+            return rect;
+        }
+        let regions = self.last_regions.lock().map(|g| *g).unwrap_or(BladeRegions {
+            slide_x: 0,
+            pad_top: 0,
+            pad_right: 0,
+            pad_bottom: 0,
+            is_gpu: self.is_gpu,
+        });
+        scroll_rect_fallback(regions, self.window_size.width, self.window_size.height)
+    }
+
     fn report_render_caps(&mut self, force: bool) {
-        let blur = self
-            .effects
-            .as_ref()
-            .is_some_and(WaylandEffects::blur_available);
+        let blur = self.is_gpu
+            && self
+                .effects
+                .as_ref()
+                .is_some_and(WaylandEffects::blur_available);
         if let Some(effects) = &mut self.effects
             && (force || effects.last_reported_blur != Some(blur))
         {
@@ -696,6 +803,7 @@ where
                     }
                 }
                 self.ui_cache = Some(ui.into_cache());
+                ev.request_refresh_all(RefreshRequest::NextFrame);
             }
             Action::Window(win_action) => {
                 if matches!(win_action, iced_runtime::window::Action::Close(_)) {
@@ -719,7 +827,13 @@ where
     }
 
     fn handle_refresh(&mut self, ev: &mut WindowState<IcedId>, lid: LayerShellId) {
-        // Flush any queued messages (e.g. RenderCaps) before drawing.
+        // Advance animations right before drawing so intervening input events
+        // never consume an AnimTick with dt≈0.
+        if self.animating_flag.load(Ordering::Relaxed) {
+            self.messages
+                .push(crate::message::Message::AnimTick(Instant::now()));
+        }
+        // Flush any queued messages (e.g. AnimTick, RenderCaps) before drawing.
         self.run_update(ev);
 
         let Some(ls_win) = ev.get_unit_with_id(lid) else {
@@ -861,7 +975,16 @@ where
             || ev.request_next_present(lid),
         );
         if let Err(err) = present_result {
-            eprintln!("deckpanel-ui: present error: {err:?}");
+            match err {
+                iced_graphics::compositor::SurfaceError::Outdated
+                | iced_graphics::compositor::SurfaceError::Lost => {
+                    self.cached_surface_dims = None;
+                    ev.request_refresh(lid, RefreshRequest::NextFrame);
+                }
+                other => {
+                    eprintln!("deckpanel-ui: present error: {other:?}");
+                }
+            }
         }
 
         // Flush any widget messages emitted during this frame.
@@ -869,11 +992,9 @@ where
             self.run_update(ev);
         }
 
-        // Queue one AnimTick for the *next* compositor refresh only while a
-        // spring or inertial scroll is moving; when settled, zero frames are requested.
+        // Request the next compositor refresh only while a spring or inertial
+        // scroll is active; when settled, zero frames are requested.
         if self.animating_flag.load(Ordering::Relaxed) {
-            self.messages
-                .push(crate::message::Message::AnimTick(Instant::now()));
             ev.request_refresh(lid, RefreshRequest::NextFrame);
         }
     }
@@ -884,6 +1005,10 @@ where
 
         if !self.iced_events.is_empty() {
             let events: Vec<IcedEvent> = std::mem::take(&mut self.iced_events);
+            let scroll_rect = self.scroll_rect();
+            let cursor_in_scroll = self
+                .cursor_pos
+                .is_some_and(|p| scroll_rect.contains(p.x, p.y));
             if let Some(renderer) = self.renderer.as_mut() {
                 let cursor = self
                     .cursor_pos
@@ -897,48 +1022,188 @@ where
                     self.viewport.logical_size(),
                     self.iced_id,
                 );
-                let (ui_state, statuses) =
-                    ui.update(&events, cursor, renderer, &mut NoopClipboard, &mut self.messages);
-                self.ui_cache = Some(ui.into_cache());
 
-                for (event, status) in events.into_iter().zip(statuses) {
-                    self.runtime
-                        .broadcast(iced_futures::subscription::Event::Interaction {
-                            window: self.iced_id,
-                            event,
-                            status,
-                        });
+                let mut need_next_frame = false;
+                let mut earliest_at: Option<Instant> = None;
+                let mut latest_interaction = self.mouse_interaction;
+
+                let mut record_state = |ui_state: user_interface::State| match ui_state {
+                    user_interface::State::Outdated => {
+                        need_next_frame = true;
+                    }
+                    user_interface::State::Updated {
+                        redraw_request,
+                        mouse_interaction,
+                        ..
+                    } => {
+                        latest_interaction = mouse_interaction;
+                        match redraw_request {
+                            RedrawRequest::NextFrame => need_next_frame = true,
+                            RedrawRequest::At(at) => {
+                                earliest_at = Some(match earliest_at {
+                                    Some(prev) => prev.min(at),
+                                    None => at,
+                                });
+                            }
+                            RedrawRequest::Wait => {}
+                        }
+                    }
+                };
+
+                for event in events {
+                    match event {
+                        IcedEvent::Touch(touch::Event::FingerPressed { id, position }) => {
+                            crate::ui::clear_slider_touch_press();
+                            let (ui_state, _) = ui.update(
+                                std::slice::from_ref(&event),
+                                cursor,
+                                renderer,
+                                &mut NoopClipboard,
+                                &mut self.messages,
+                            );
+                            record_state(ui_state);
+                            let on_slider = crate::ui::take_slider_touch_press(id.0);
+                            let in_scroll = scroll_rect.contains(position.x, position.y);
+                            self.touch_tracker
+                                .on_press(id.0, position.x, position.y, in_scroll, on_slider);
+                        }
+                        IcedEvent::Touch(touch::Event::FingerMoved { id, position }) => {
+                            match self.touch_tracker.on_move(id.0, position.x, position.y) {
+                                TouchDecision::Passthrough => {
+                                    let (ui_state, _) = ui.update(
+                                        std::slice::from_ref(&event),
+                                        cursor,
+                                        renderer,
+                                        &mut NoopClipboard,
+                                        &mut self.messages,
+                                    );
+                                    record_state(ui_state);
+                                }
+                                TouchDecision::Swallow => {}
+                                TouchDecision::StartScroll {
+                                    finger_id,
+                                    cancel_x,
+                                    cancel_y,
+                                    start_y,
+                                    current_y,
+                                } => {
+                                    let cancel_ev = IcedEvent::Touch(touch::Event::FingerLost {
+                                        id: touch::Finger(finger_id),
+                                        position: Point::new(cancel_x, cancel_y),
+                                    });
+                                    let (ui_state, _) = ui.update(
+                                        &[cancel_ev],
+                                        cursor,
+                                        renderer,
+                                        &mut NoopClipboard,
+                                        &mut self.messages,
+                                    );
+                                    record_state(ui_state);
+                                    let now = Instant::now();
+                                    self.messages
+                                        .push(crate::message::Message::TouchDown(start_y, now));
+                                    self.messages
+                                        .push(crate::message::Message::TouchMove(current_y, now));
+                                }
+                                TouchDecision::CancelOnly {
+                                    finger_id,
+                                    cancel_x,
+                                    cancel_y,
+                                } => {
+                                    let cancel_ev = IcedEvent::Touch(touch::Event::FingerLost {
+                                        id: touch::Finger(finger_id),
+                                        position: Point::new(cancel_x, cancel_y),
+                                    });
+                                    let (ui_state, _) = ui.update(
+                                        &[cancel_ev],
+                                        cursor,
+                                        renderer,
+                                        &mut NoopClipboard,
+                                        &mut self.messages,
+                                    );
+                                    record_state(ui_state);
+                                }
+                                TouchDecision::ScrollMove { y } => {
+                                    self.messages
+                                        .push(crate::message::Message::TouchMove(y, Instant::now()));
+                                }
+                                TouchDecision::ScrollEnd { .. } => {}
+                            }
+                        }
+                        IcedEvent::Touch(touch::Event::FingerLifted { id, .. })
+                        | IcedEvent::Touch(touch::Event::FingerLost { id, .. }) => {
+                            let is_cancel = matches!(
+                                event,
+                                IcedEvent::Touch(touch::Event::FingerLost { .. })
+                            );
+                            match self.touch_tracker.on_release(id.0, is_cancel) {
+                                TouchDecision::Passthrough => {
+                                    let (ui_state, _) = ui.update(
+                                        std::slice::from_ref(&event),
+                                        cursor,
+                                        renderer,
+                                        &mut NoopClipboard,
+                                        &mut self.messages,
+                                    );
+                                    record_state(ui_state);
+                                }
+                                TouchDecision::ScrollEnd { cancel } => {
+                                    if cancel {
+                                        self.messages.push(crate::message::Message::TouchCancel);
+                                    } else {
+                                        self.messages
+                                            .push(crate::message::Message::TouchUp(Instant::now()));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        other => {
+                            let is_wheel = matches!(
+                                other,
+                                IcedEvent::Mouse(mouse::Event::WheelScrolled { .. })
+                            );
+                            let (ui_state, statuses) = ui.update(
+                                std::slice::from_ref(&other),
+                                cursor,
+                                renderer,
+                                &mut NoopClipboard,
+                                &mut self.messages,
+                            );
+                            record_state(ui_state);
+                            let status = statuses
+                                .first()
+                                .copied()
+                                .unwrap_or(iced_core::event::Status::Ignored);
+                            if !is_wheel || cursor_in_scroll {
+                                self.runtime.broadcast(
+                                    iced_futures::subscription::Event::Interaction {
+                                        window: self.iced_id,
+                                        event: other,
+                                        status,
+                                    },
+                                );
+                            }
+                        }
+                    }
                 }
 
+                self.ui_cache = Some(ui.into_cache());
+
                 if let Some(lid) = self.layer_id {
-                    match ui_state {
-                        user_interface::State::Outdated => {
-                            ev.request_refresh(lid, RefreshRequest::NextFrame);
-                        }
-                        user_interface::State::Updated {
-                            redraw_request,
-                            mouse_interaction,
-                            ..
-                        } => {
-                            match redraw_request {
-                                RedrawRequest::NextFrame => {
-                                    ev.request_refresh(lid, RefreshRequest::NextFrame);
-                                }
-                                RedrawRequest::At(at) => {
-                                    ev.request_refresh(lid, RefreshRequest::At(at));
-                                }
-                                RedrawRequest::Wait => {}
-                            }
-                            if mouse_interaction != self.mouse_interaction {
-                                self.mouse_interaction = mouse_interaction;
-                                let shape = cursor_shape_name(mouse_interaction).to_owned();
-                                for pointer in ev.get_pointers() {
-                                    ev.append_return_data(ReturnData::RequestSetCursorShape((
-                                        shape.clone(),
-                                        pointer,
-                                    )));
-                                }
-                            }
+                    if need_next_frame {
+                        ev.request_refresh(lid, RefreshRequest::NextFrame);
+                    } else if let Some(at) = earliest_at {
+                        ev.request_refresh(lid, RefreshRequest::At(at));
+                    }
+                    if latest_interaction != self.mouse_interaction {
+                        self.mouse_interaction = latest_interaction;
+                        let shape = cursor_shape_name(latest_interaction).to_owned();
+                        for pointer in ev.get_pointers() {
+                            ev.append_return_data(ReturnData::RequestSetCursorShape((
+                                shape.clone(),
+                                pointer,
+                            )));
                         }
                     }
                 }
@@ -996,20 +1261,13 @@ where
                 horizontal,
                 vertical,
                 ..
-            } => {
-                let delta = if vertical.absolute != 0.0 || horizontal.absolute != 0.0 {
-                    mouse::ScrollDelta::Pixels {
-                        x: -(horizontal.absolute as f32),
-                        y: -(vertical.absolute as f32),
-                    }
-                } else {
-                    mouse::ScrollDelta::Lines {
-                        x: -(horizontal.discrete as f32) / 120.0,
-                        y: -(vertical.discrete as f32) / 120.0,
-                    }
-                };
-                Some(IcedEvent::Mouse(mouse::Event::WheelScrolled { delta }))
-            }
+            } => map_axis_scroll(
+                horizontal.absolute,
+                vertical.absolute,
+                horizontal.discrete,
+                vertical.discrete,
+            )
+            .map(|delta| IcedEvent::Mouse(mouse::Event::WheelScrolled { delta })),
             DM::TouchDown { id, x, y, .. } => {
                 let pos = Point::new(*x as f32, *y as f32);
                 self.cursor_pos = Some(pos);
@@ -1058,21 +1316,25 @@ where
                     KeyLocation::Numpad => keyboard::Location::Numpad,
                 };
                 match event.state {
-                    ElementState::Pressed => Some(IcedEvent::Keyboard(keyboard::Event::KeyPressed {
-                        key: key.clone(),
-                        modified_key,
-                        physical_key: keyboard::key::Physical::Unidentified(
-                            keyboard::key::NativeCode::Unidentified,
-                        ),
-                        location,
-                        modifiers,
-                        text: event
-                            .text_with_all_modifiers
-                            .as_deref()
-                            .map(iced_core::SmolStr::new),
-                        repeat: event.repeat,
-                    })),
+                    ElementState::Pressed => {
+                        let repeat = self.key_repeat.on_press(&key, event.repeat);
+                        Some(IcedEvent::Keyboard(keyboard::Event::KeyPressed {
+                            key: key.clone(),
+                            modified_key,
+                            physical_key: keyboard::key::Physical::Unidentified(
+                                keyboard::key::NativeCode::Unidentified,
+                            ),
+                            location,
+                            modifiers,
+                            text: event
+                                .text_with_all_modifiers
+                                .as_deref()
+                                .map(iced_core::SmolStr::new),
+                            repeat,
+                        }))
+                    }
                     ElementState::Released => {
+                        self.key_repeat.on_release(&key);
                         Some(IcedEvent::Keyboard(keyboard::Event::KeyReleased {
                             key,
                             modified_key,
@@ -1089,8 +1351,18 @@ where
                 self.scale_factor = *scale_float;
                 None
             }
-            DM::Focused(_) => Some(IcedEvent::Window(IcedWindowEvent::Focused)),
-            DM::Unfocus => Some(IcedEvent::Window(IcedWindowEvent::Unfocused)),
+            DM::Focused(_) => {
+                self.key_repeat.clear();
+                Some(IcedEvent::Window(IcedWindowEvent::Focused))
+            }
+            DM::Unfocus => {
+                self.key_repeat.clear();
+                if self.touch_tracker.is_scrolling() {
+                    self.messages.push(crate::message::Message::TouchCancel);
+                }
+                self.touch_tracker.reset();
+                Some(IcedEvent::Window(IcedWindowEvent::Unfocused))
+            }
             _ => None,
         }) else {
             return;
@@ -1119,8 +1391,8 @@ where
     }
 }
 
-pub fn run<S, U, V, Sub, R, A, Style>(
-    cfg: HostConfig<S, U, V, Sub, R, A, Style>,
+pub fn run<S, U, V, Sub, R, SB, A, Style>(
+    cfg: HostConfig<S, U, V, Sub, R, SB, A, Style>,
 ) -> Result<(), String>
 where
     S: 'static,
@@ -1129,6 +1401,7 @@ where
     Sub: Fn(&S) -> iced::Subscription<crate::message::Message> + 'static,
     Style: Fn(&S, &iced::Theme) -> iced::theme::Style + 'static,
     R: Fn(&S) -> BladeRegions + 'static,
+    SB: Fn(&S) -> Option<TouchRect> + 'static,
     A: Fn(&S) -> bool + 'static,
 {
     let (sender, receiver) = channel::<Action<crate::message::Message>>();
@@ -1161,6 +1434,7 @@ where
         is_gpu: prefers_gpu,
     }));
 
+    let last_scroll_bounds = Arc::new(std::sync::Mutex::new(None));
     let animating_flag = Arc::new(AtomicBool::new(false));
     let program = BridgeProgram {
         boot: cfg.boot,
@@ -1169,8 +1443,10 @@ where
         subscription: cfg.subscription,
         style: cfg.style,
         regions: cfg.regions,
+        scroll_bounds: cfg.scroll_bounds,
         is_animating: cfg.is_animating,
         last_regions: last_regions.clone(),
+        last_scroll_bounds: last_scroll_bounds.clone(),
         animating_flag: animating_flag.clone(),
     };
     let (application, task) = runtime.enter(|| Instance::new(program));
@@ -1231,7 +1507,10 @@ where
         iced_events: Vec::new(),
         messages: Vec::new(),
         last_regions,
+        last_scroll_bounds,
         animating_flag,
+        key_repeat: KeyRepeatTracker::default(),
+        touch_tracker: TouchGestureTracker::new(),
         is_gpu: prefers_gpu,
         configured_layout_for_gpu: prefers_gpu,
     };
@@ -1418,5 +1697,61 @@ mod tests {
         assert_eq!(720 - (rail.y + rail.h), 24);
         assert_eq!(surf_w as i32 - (sheet.x + sheet.w), 24);
         assert_eq!(sheet.x - (rail.x + rail.w), theme::BLADE_GAP as i32);
+    }
+
+    #[test]
+    fn key_repeat_tracker_detects_held_keys_and_clears_on_release_or_unfocus() {
+        let enter = keyboard::Key::Named(keyboard::key::Named::Enter);
+        let down = keyboard::Key::Named(keyboard::key::Named::ArrowDown);
+        let mut tracker = KeyRepeatTracker::default();
+
+        assert!(!tracker.on_press(&enter, false));
+        assert!(tracker.on_press(&enter, false));
+        assert!(tracker.on_press(&enter, false));
+        assert!(!tracker.on_press(&down, false));
+        assert!(tracker.on_press(&down, false));
+
+        tracker.on_release(&enter);
+        assert!(!tracker.on_press(&enter, false));
+        assert!(tracker.on_press(&down, false));
+
+        tracker.clear();
+        assert!(!tracker.on_press(&enter, false));
+        assert!(!tracker.on_press(&down, false));
+        assert!(tracker.on_press(&enter, true));
+    }
+
+    #[test]
+    fn axis_scroll_skips_zero_events_and_uses_unscaled_discrete_steps() {
+        assert_eq!(map_axis_scroll(0.0, 0.0, 0, 0), None);
+        assert_eq!(
+            map_axis_scroll(0.0, 0.0, 0, 1),
+            Some(mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 })
+        );
+        assert_eq!(
+            map_axis_scroll(0.0, 0.0, -2, 0),
+            Some(mouse::ScrollDelta::Lines { x: 2.0, y: 0.0 })
+        );
+        assert_eq!(
+            map_axis_scroll(0.0, 24.0, 0, 1),
+            Some(mouse::ScrollDelta::Pixels { x: 0.0, y: -24.0 })
+        );
+    }
+
+    #[test]
+    fn scroll_rect_fallback_excludes_rail_header_and_footer() {
+        let reg = BladeRegions {
+            slide_x: 0,
+            pad_top: theme::SCREEN_MARGIN as i32,
+            pad_right: theme::SCREEN_MARGIN as i32,
+            pad_bottom: theme::SCREEN_MARGIN as i32,
+            is_gpu: true,
+        };
+        let (surf_w, _) = initial_surface_layout(true);
+        let rect = scroll_rect_fallback(reg, surf_w, 720);
+        assert!(!rect.contains(50.0, 360.0)); // rail
+        assert!(!rect.contains(rect.x + 100.0, 60.0)); // header
+        assert!(!rect.contains(rect.x + 100.0, 680.0)); // footer
+        assert!(rect.contains(rect.x + 100.0, 360.0)); // body
     }
 }
