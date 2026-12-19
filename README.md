@@ -76,6 +76,23 @@ DeckPanel is organized as a 6-crate Rust workspace:
 
 ---
 
+## Resource Footprint
+
+Measured directly on an ASUS ROG Ally (1280×720, KDE Plasma 6 Wayland, AMD RADV Vulkan, `deckpanel 0.1.0-10`):
+
+| State / Process | Resident RAM (RSS) | Private RAM (`Private_Dirty`) | Idle CPU | Notes |
+|---|---:|---:|---:|---|
+| **`deckpaneld`** *(background)* | ~4.6 MB | ~2.7 MB | 0.0% | ~1.3 s total CPU time over 1+ hour |
+| **`deckpanel-agent`** *(background)* | ~3.7 MB | ~0.7 MB | 0.0% | Listens for the Armoury Crate button |
+| **`deckpanel-ui`** *(overlay closed)* | **0 MB** | **0 MB** | **0.0%** | Process exits completely when closed |
+| **`deckpanel-ui`** *(overlay open, GPU)* | ~81.6 MB | **~16.5 MB** | ~0.33% *(1 core)* | ~39.3 MB of RSS/PSS is shared AMD Mesa/Vulkan/LLVM libraries already loaded by games and KWin |
+
+- **While gaming (panel closed):** total footprint is **~8.3 MB RSS and 0% CPU**.
+- **While open over a game:** net incremental RAM is **~25–30 MB** (since `libLLVM`, `libvulkan_radeon`, and `libgallium` are shared with the compositor/game), and drops immediately back to **0 MB** on close.
+- **Note on `systemctl --user status deckpanel-agent`:** systemd's cgroup `Memory` figure includes reclaimable Linux file page cache from shared libraries loaded by child processes; actual private anonymous memory (`memory.stat` → `anon`) stays under **1 MB** while idle.
+
+---
+
 ## Requirements
 
 - **Hardware:** ASUS ROG Ally / ROG Ally X running Linux with `asus-armoury` firmware-attributes kernel support (6.12+ / Bazzite / CachyOS / SteamOS / Arch Linux kernels).
