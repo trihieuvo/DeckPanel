@@ -10,7 +10,7 @@ pkgrel=10
 pkgdesc="Quick power settings panel for ROG Ally on Linux"
 arch=('x86_64')
 url="https://github.com/trihieuvo/DeckPanel"
-license=('custom')
+license=('MIT')
 depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon')
 makedepends=('cargo')
 optdepends=(
@@ -67,4 +67,6 @@ package() {
     packaging/deckpanel.desktop \
     > "$pkgdir/usr/share/applications/deckpanel.desktop"
   chmod 644 "$pkgdir/usr/share/applications/deckpanel.desktop"
+
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

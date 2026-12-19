@@ -6,6 +6,7 @@
 [![Wayland](https://img.shields.io/badge/Wayland-wlr--layer--shell-blue.svg)](https://wayland.app/protocols/wlr-layer-shell-unstable-v1)
 [![UI](https://img.shields.io/badge/UI-Iced%200.14%20%2B%20Optical%20Liquid%20Glass-white.svg)](https://iced.rs/)
 [![Arch Linux](https://img.shields.io/badge/Arch%20Linux-PKGBUILD%20included-1793d1.svg)](packaging/arch/PKGBUILD)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 DeckPanel is a fast, floating overlay panel designed for handheld gaming on Linux desktops (KDE Plasma / SteamOS Desktop Mode and other Wayland compositors). Press the ROG Ally **Armoury Crate** button at any time to adjust power limits, fan curves, controller mode, display settings, RGB rings, and firmware toggles—by **gamepad, touch, or keyboard**—without leaving your game.
 
@@ -231,3 +232,9 @@ deckpanel-ui --backend floating --session-bus --sysfs-root /path/to/mock-sysfs
 ```
 
 Additional design notes and planning history are available in [`docs/`](docs/).
+
+---
+
+## License
+
+DeckPanel is licensed under the [MIT License](LICENSE).
