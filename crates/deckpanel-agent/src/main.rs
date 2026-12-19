@@ -4,8 +4,9 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
-    process::Command,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
     thread,
     time::Duration,
 };
@@ -26,6 +27,7 @@ trait InputPlumberDevice {
 
 enum Event {
     Button,
+    Osk,
     /// The daemon (re)started, or a panel we started has exited.
     Rearm,
 }
@@ -33,6 +35,233 @@ enum Event {
 /// InputPlumber's name for a press of the Armoury Crate (QuickAccess) button.
 fn is_button_press(event: &str, value: f64) -> bool {
     event == "ui_quick" && value > 0.5
+}
+
+/// InputPlumber's name for a long-press of the Armoury Crate (QuickAccess2) button.
+fn is_osk_button_press(event: &str, value: f64) -> bool {
+    event == "ui_osk" && value > 0.5
+}
+
+const GLASSKEY_BUS_NAME: &str = "io.github.glasskey.UI1";
+
+#[zbus::proxy(
+    interface = "io.github.glasskey.UI1",
+    default_service = "io.github.glasskey.UI1",
+    default_path = "/io/github/glasskey/UI"
+)]
+trait GlassKeyUi {
+    fn toggle(&self) -> zbus::Result<()>;
+}
+
+#[zbus::proxy(
+    interface = "io.github.trihieuvo.Fcitx5OskCustom.Controller1",
+    default_service = "io.github.trihieuvo.Fcitx5OskCustom",
+    default_path = "/io/github/trihieuvo/Fcitx5OskCustom/Controller"
+)]
+trait FcitxOsk {
+    #[zbus(property)]
+    fn visible(&self) -> zbus::Result<bool>;
+    fn force_show(&self) -> zbus::Result<()>;
+    fn force_hide(&self) -> zbus::Result<()>;
+}
+
+#[zbus::proxy(
+    interface = "org.kde.kwin.VirtualKeyboard",
+    default_service = "org.kde.KWin",
+    default_path = "/VirtualKeyboard"
+)]
+trait VirtualKeyboard {
+    #[zbus(property, name = "available")]
+    fn available(&self) -> zbus::Result<bool>;
+    #[zbus(property, name = "visible")]
+    fn visible(&self) -> zbus::Result<bool>;
+    #[zbus(property, name = "active")]
+    fn set_active(&self, active: bool) -> zbus::Result<()>;
+    #[zbus(name = "forceActivate")]
+    fn force_activate(&self) -> zbus::Result<()>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OskBackend {
+    GlassKeyDbus,
+    GlassKeySpawn,
+    Fcitx5,
+    KWin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToggleAction {
+    Show,
+    Hide,
+}
+
+fn decide_toggle_action(currently_visible: bool) -> ToggleAction {
+    if currently_visible {
+        ToggleAction::Hide
+    } else {
+        ToggleAction::Show
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+fn find_binary_in(exe_dir: Option<&Path>, path_var: Option<&OsStr>, name: &str) -> Option<PathBuf> {
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    if let Some(paths) = path_var {
+        for dir in std::env::split_paths(paths) {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn glasskey_binary_path() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let path_var = std::env::var_os("PATH");
+    find_binary_in(exe_dir.as_deref(), path_var.as_deref(), "glasskey-ui")
+}
+
+fn spawn_glasskey_toggle(bin: &Path) -> std::io::Result<()> {
+    let mut child = Command::new(bin)
+        .arg("--toggle")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Runs the virtual keyboard fallback chain:
+/// GlassKey (D-Bus Toggle or spawn `--toggle`) -> Fcitx5OskCustom -> KWin VirtualKeyboard.
+async fn toggle_osk_with<G, GFut, S, F, FFut, K, KFut>(
+    glasskey_owned: bool,
+    glasskey_dbus: G,
+    glasskey_spawn: S,
+    fcitx: F,
+    kwin: K,
+) -> Result<OskBackend, String>
+where
+    G: FnOnce() -> GFut,
+    GFut: std::future::Future<Output = Result<(), String>>,
+    S: FnOnce() -> Result<(), String>,
+    F: FnOnce() -> FFut,
+    FFut: std::future::Future<Output = Result<(), String>>,
+    K: FnOnce() -> KFut,
+    KFut: std::future::Future<Output = Result<(), String>>,
+{
+    let mut errors = Vec::new();
+    if glasskey_owned {
+        match glasskey_dbus().await {
+            Ok(()) => return Ok(OskBackend::GlassKeyDbus),
+            Err(err) => errors.push(format!("glasskey dbus: {err}")),
+        }
+    } else {
+        match glasskey_spawn() {
+            Ok(()) => return Ok(OskBackend::GlassKeySpawn),
+            Err(err) => errors.push(format!("glasskey spawn: {err}")),
+        }
+    }
+    match fcitx().await {
+        Ok(()) => return Ok(OskBackend::Fcitx5),
+        Err(err) => errors.push(format!("fcitx5-osk: {err}")),
+    }
+    match kwin().await {
+        Ok(()) => return Ok(OskBackend::KWin),
+        Err(err) => errors.push(format!("kwin: {err}")),
+    }
+    Err(errors.join("; "))
+}
+
+async fn toggle_virtual_keyboard() -> Result<(), String> {
+    let conn = zbus::connection::Builder::session()
+        .method_timeout(Duration::from_secs(2))
+        .build()
+        .await
+        .map_err(|error| format!("session bus: {error}"))?;
+    let glasskey_owned = match zbus::fdo::DBusProxy::new(&conn).await {
+        Ok(bus) => match zbus::names::BusName::try_from(GLASSKEY_BUS_NAME) {
+            Ok(name) => bus.name_has_owner(name).await.unwrap_or(false),
+            Err(_) => false,
+        },
+        Err(_) => false,
+    };
+
+    toggle_osk_with(
+        glasskey_owned,
+        || async {
+            let proxy = GlassKeyUiProxy::new(&conn)
+                .await
+                .map_err(|err| err.to_string())?;
+            proxy.toggle().await.map_err(|err| err.to_string())
+        },
+        || {
+            let bin =
+                glasskey_binary_path().ok_or_else(|| "glasskey-ui not found".to_owned())?;
+            spawn_glasskey_toggle(&bin).map_err(|err| err.to_string())
+        },
+        || async {
+            let osk = FcitxOskProxy::builder(&conn)
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
+                .map_err(|err| err.to_string())?;
+            let visible = osk.visible().await.map_err(|err| err.to_string())?;
+            match decide_toggle_action(visible) {
+                ToggleAction::Hide => osk.force_hide().await.map_err(|err| err.to_string()),
+                ToggleAction::Show => osk.force_show().await.map_err(|err| err.to_string()),
+            }
+        },
+        || async {
+            let keyboard = VirtualKeyboardProxy::builder(&conn)
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
+                .map_err(|err| err.to_string())?;
+            if !keyboard.available().await.map_err(|err| err.to_string())? {
+                return Err("unavailable".into());
+            }
+            let visible = keyboard.visible().await.map_err(|err| err.to_string())?;
+            match decide_toggle_action(visible) {
+                ToggleAction::Hide => keyboard
+                    .set_active(false)
+                    .await
+                    .map_err(|err| err.to_string()),
+                ToggleAction::Show => {
+                    keyboard.set_active(true).await.map_err(|err| err.to_string())?;
+                    keyboard
+                        .force_activate()
+                        .await
+                        .map_err(|err| err.to_string())
+                }
+            }
+        },
+    )
+    .await
+    .map(|_| ())
 }
 
 fn panel_path() -> PathBuf {
@@ -73,10 +302,16 @@ async fn run() -> zbus::Result<()> {
     let bus = zbus::fdo::DBusProxy::new(&conn).await?;
 
     let buttons = device.receive_input_event().await?.filter_map(|signal| {
-        let pressed = signal
-            .args()
-            .is_ok_and(|args| is_button_press(args.event, args.value));
-        std::future::ready(pressed.then_some(Event::Button))
+        let event = signal.args().ok().and_then(|args| {
+            if is_button_press(args.event, args.value) {
+                Some(Event::Button)
+            } else if is_osk_button_press(args.event, args.value) {
+                Some(Event::Osk)
+            } else {
+                None
+            }
+        });
+        std::future::ready(event)
     });
     let daemon_restarts = bus
         .receive_name_owner_changed_with_args(&[(0, BUS_NAME)])
@@ -92,6 +327,13 @@ async fn run() -> zbus::Result<()> {
     while let Some(event) = events.next().await {
         match event {
             Event::Button => toggle_panel(exited.clone()),
+            Event::Osk => {
+                thread::spawn(|| {
+                    if let Err(error) = zbus::block_on(toggle_virtual_keyboard()) {
+                        eprintln!("deckpanel-agent: cannot toggle virtual keyboard: {error}");
+                    }
+                });
+            }
             Event::Rearm => arm(&daemon).await,
         }
     }
@@ -414,7 +656,126 @@ mod tests {
     fn only_a_press_of_the_quick_access_button_counts() {
         assert!(is_button_press("ui_quick", 1.0));
         assert!(!is_button_press("ui_quick", 0.0));
+        assert!(!is_button_press("ui_quick", 0.5));
         assert!(!is_button_press("ui_guide", 1.0));
+        assert!(!is_button_press("ui_osk", 1.0));
+    }
+
+    #[test]
+    fn only_a_press_of_the_osk_button_counts() {
+        assert!(is_osk_button_press("ui_osk", 1.0));
+        assert!(is_osk_button_press("ui_osk", 0.8));
+        assert!(!is_osk_button_press("ui_osk", 0.5));
+        assert!(!is_osk_button_press("ui_osk", 0.0));
+        assert!(!is_osk_button_press("ui_quick", 1.0));
+        assert!(!is_osk_button_press("ui_guide", 1.0));
+    }
+
+    #[test]
+    fn toggle_action_inverts_visibility() {
+        assert_eq!(decide_toggle_action(true), ToggleAction::Hide);
+        assert_eq!(decide_toggle_action(false), ToggleAction::Show);
+    }
+
+    #[test]
+    fn osk_fallback_chain_prefers_glasskey_then_fcitx_then_kwin() {
+        // GlassKey owned -> calls D-Bus Toggle(), never spawns or falls back.
+        let picked = zbus::block_on(toggle_osk_with(
+            true,
+            || async { Ok(()) },
+            || panic!("must not spawn when owned"),
+            || async { panic!("must not fall back to fcitx") },
+            || async { panic!("must not fall back to kwin") },
+        ));
+        assert_eq!(picked, Ok(OskBackend::GlassKeyDbus));
+
+        // GlassKey not owned -> spawns glasskey-ui --toggle first.
+        let picked = zbus::block_on(toggle_osk_with(
+            false,
+            || async { panic!("must not call dbus when unowned") },
+            || Ok(()),
+            || async { panic!("must not fall back to fcitx") },
+            || async { panic!("must not fall back to kwin") },
+        ));
+        assert_eq!(picked, Ok(OskBackend::GlassKeySpawn));
+
+        // GlassKey D-Bus failure -> falls back to Fcitx5 without spawning duplicate.
+        let picked = zbus::block_on(toggle_osk_with(
+            true,
+            || async { Err("dbus error".into()) },
+            || panic!("must not spawn when owned"),
+            || async { Ok(()) },
+            || async { panic!("must not fall back to kwin") },
+        ));
+        assert_eq!(picked, Ok(OskBackend::Fcitx5));
+
+        // GlassKey spawn missing & Fcitx5 failing -> falls back to KWin.
+        let picked = zbus::block_on(toggle_osk_with(
+            false,
+            || async { panic!("must not call dbus when unowned") },
+            || Err("not found".into()),
+            || async { Err("absent".into()) },
+            || async { Ok(()) },
+        ));
+        assert_eq!(picked, Ok(OskBackend::KWin));
+
+        // All failing -> returns combined error.
+        let err = zbus::block_on(toggle_osk_with(
+            false,
+            || async { Ok(()) },
+            || Err("missing".into()),
+            || async { Err("no fcitx".into()) },
+            || async { Err("no kwin".into()) },
+        ))
+        .unwrap_err();
+        assert!(err.contains("glasskey spawn: missing"));
+        assert!(err.contains("fcitx5-osk: no fcitx"));
+        assert!(err.contains("kwin: no kwin"));
+    }
+
+    #[test]
+    fn find_binary_prefers_exe_dir_then_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "deckpanel-agent-bin-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let exe_dir = dir.join("exe");
+        let path_dir = dir.join("path");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+        let make_exec = |p: &Path| {
+            std::fs::write(p, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+        let path_bin = path_dir.join("glasskey-ui");
+        make_exec(&path_bin);
+        assert_eq!(
+            find_binary_in(
+                Some(&exe_dir),
+                Some(path_dir.as_os_str()),
+                "glasskey-ui"
+            ),
+            Some(path_bin)
+        );
+        let exe_bin = exe_dir.join("glasskey-ui");
+        make_exec(&exe_bin);
+        assert_eq!(
+            find_binary_in(
+                Some(&exe_dir),
+                Some(path_dir.as_os_str()),
+                "glasskey-ui"
+            ),
+            Some(exe_bin)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

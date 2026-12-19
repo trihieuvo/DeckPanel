@@ -1,7 +1,13 @@
 //! Desktop actions run after the panel surface has closed: KDE virtual
 //! keyboard, Spectacle screenshot, and Steam FPS F10 key tap. Fake backend for test flags/tests.
 
-use std::{process::{Command, Stdio}, sync::{Arc, Mutex}};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+    thread,
+};
 
 use deckpanel_ipc::DaemonProxy;
 
@@ -33,7 +39,19 @@ impl KdeDesktopActions {
     }
 }
 
-/// fcitx5-osk draws its own window and ignores KWin's forceActivate, so ask it first.
+const GLASSKEY_BUS_NAME: &str = "io.github.glasskey.UI1";
+
+/// GlassKey UI session-bus controller (tried first before fcitx5-osk and KWin).
+#[zbus::proxy(
+    interface = "io.github.glasskey.UI1",
+    default_service = "io.github.glasskey.UI1",
+    default_path = "/io/github/glasskey/UI"
+)]
+trait GlassKeyUi {
+    fn toggle(&self) -> zbus::Result<()>;
+}
+
+/// fcitx5-osk draws its own window and ignores KWin's forceActivate, so ask it before KWin.
 #[zbus::proxy(
     interface = "io.github.trihieuvo.Fcitx5OskCustom.Controller1",
     default_service = "io.github.trihieuvo.Fcitx5OskCustom",
@@ -60,10 +78,81 @@ trait VirtualKeyboard {
     fn force_activate(&self) -> zbus::Result<()>;
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+fn find_binary_in(exe_dir: Option<&Path>, path_var: Option<&OsStr>, name: &str) -> Option<PathBuf> {
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    if let Some(paths) = path_var {
+        for dir in std::env::split_paths(paths) {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn glasskey_binary_path() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let path_var = std::env::var_os("PATH");
+    find_binary_in(exe_dir.as_deref(), path_var.as_deref(), "glasskey-ui")
+}
+
+fn spawn_glasskey_toggle(bin: &Path) -> std::io::Result<()> {
+    let mut child = Command::new(bin)
+        .arg("--toggle")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 impl DesktopActions for KdeDesktopActions {
     fn open_virtual_keyboard(&mut self) -> Result<(), String> {
         let conn = Self::session_bus()?;
         zbus::block_on(async {
+            let glasskey_owned = match zbus::fdo::DBusProxy::new(&conn).await {
+                Ok(bus) => match zbus::names::BusName::try_from(GLASSKEY_BUS_NAME) {
+                    Ok(name) => bus.name_has_owner(name).await.unwrap_or(false),
+                    Err(_) => false,
+                },
+                Err(_) => false,
+            };
+            if glasskey_owned {
+                if let Ok(gk) = GlassKeyUiProxy::new(&conn).await
+                    && gk.toggle().await.is_ok()
+                {
+                    return Ok(());
+                }
+            } else if let Some(bin) = glasskey_binary_path()
+                && spawn_glasskey_toggle(&bin).is_ok()
+            {
+                return Ok(());
+            }
+
             if let Ok(osk) = FcitxOskProxy::new(&conn).await
                 && osk.force_show().await.is_ok()
             {

@@ -22,8 +22,9 @@ use futures_util::lock::Mutex;
 
 use crate::{
     input_mode::{
-        CUSTOM_PROFILE_FILENAME, DECK_TARGETS, DEFAULT_PROFILE, GAMEPAD_TARGETS, MOUSE_TARGETS,
-        classify_mode, ensure_custom_profile,
+        CUSTOM_PROFILE_FILENAME, DECK_TARGETS, DEFAULT_PROFILE, GAMEPAD_PROFILE_FILENAME,
+        GAMEPAD_TARGETS, MOUSE_TARGETS, classify_mode, ensure_custom_profile,
+        ensure_gamepad_profile,
     },
     signals::sleep,
     traits::{
@@ -111,6 +112,8 @@ pub struct Service {
     power: Box<dyn PowerBackend>,
     key_sender: Box<dyn KeySender>,
     custom_profile_path: PathBuf,
+    gamepad_profile_path: PathBuf,
+    default_profile_path: PathBuf,
     update_lock: PathBuf,
     profile_settle: Duration,
     /// Serializes every hardware-writing path (always acquired before `inner`).
@@ -138,11 +141,13 @@ impl Service {
         key_sender: Box<dyn KeySender>,
     ) -> io::Result<Self> {
         let config = Config::load(&config_path)?;
-        let custom_profile_path = config_path
+        let state_dir = config_path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .join(CUSTOM_PROFILE_FILENAME);
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let custom_profile_path = state_dir.join(CUSTOM_PROFILE_FILENAME);
+        let gamepad_profile_path = state_dir.join(GAMEPAD_PROFILE_FILENAME);
+        let default_profile_path = PathBuf::from(DEFAULT_PROFILE);
         Ok(Self {
             sysfs,
             config_path,
@@ -153,6 +158,8 @@ impl Service {
             power,
             key_sender,
             custom_profile_path,
+            gamepad_profile_path,
+            default_profile_path,
             update_lock: PathBuf::from("/var/lib/pacman/db.lck"),
             profile_settle: PROFILE_SETTLE,
             hardware: Mutex::new(()),
@@ -184,6 +191,12 @@ impl Service {
     #[cfg(test)]
     pub fn with_profile_signal_window(mut self, window: Duration) -> Self {
         self.profile_signal_window = window;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_default_profile(mut self, default_profile: PathBuf) -> Self {
+        self.default_profile_path = default_profile;
         self
     }
 
@@ -871,6 +884,44 @@ impl Service {
         self.custom_profile_path.to_string_lossy().into_owned()
     }
 
+    fn gamepad_profile_string(&self) -> String {
+        self.gamepad_profile_path.to_string_lossy().into_owned()
+    }
+
+    fn default_profile_string(&self) -> String {
+        self.default_profile_path.to_string_lossy().into_owned()
+    }
+
+    fn preferred_gamepad_profile(&self, has_hotkey: bool) -> String {
+        if has_hotkey
+            && ensure_gamepad_profile(&self.gamepad_profile_path, &self.default_profile_path)
+                .is_ok()
+        {
+            self.gamepad_profile_string()
+        } else {
+            self.default_profile_string()
+        }
+    }
+
+    /// Loads DeckPanel's derived gamepad profile (which remaps `QuickAccess2` ->
+    /// `dbus: ui_osk`) when the active profile is the stock default, without
+    /// changing the user's emulated target device (`xb360` / `deck-uhid`).
+    async fn ensure_gamepad_profile_loaded(&self) -> io::Result<()> {
+        let _hardware = self.hardware.lock().await;
+        let custom_path = self.custom_profile_string();
+        let gamepad_path = self.gamepad_profile_string();
+        let default_path = self.default_profile_string();
+        let live = self.input_mode.read_state().await?;
+        if live.profile_path == custom_path || live.profile_path == gamepad_path {
+            return Ok(());
+        }
+        if live.profile_path != default_path && !live.profile_path.trim().is_empty() {
+            return Ok(());
+        }
+        ensure_gamepad_profile(&self.gamepad_profile_path, &self.default_profile_path)?;
+        self.input_mode.load_profile_path(&gamepad_path).await
+    }
+
     fn saved_state_path(&self) -> std::path::PathBuf {
         self.custom_profile_path.with_extension("saved")
     }
@@ -906,7 +957,7 @@ impl Service {
                 original.target_ids.clone()
             },
             profile_path: if original.profile_path.trim().is_empty() {
-                DEFAULT_PROFILE.to_owned()
+                self.default_profile_string()
             } else {
                 original.profile_path.clone()
             },
@@ -957,18 +1008,19 @@ impl Service {
     }
 
     /// Switches InputPlumber to an explicit non-mouse mode (`xb360` or `deck-uhid`)
-    /// with the default profile. On failure, rolls back to the previous live state.
+    /// with `target_profile`. On failure, rolls back to the previous live state.
     async fn apply_explicit_gamepad_mode_locked(
         &self,
         inner: &mut Inner,
         targets: &[String],
+        target_profile: &str,
     ) -> Result<(), String> {
         let previous = self
             .input_mode
             .read_state()
             .await
             .map_err(|e| format!("failed to read InputPlumber: {e}"))?;
-        if previous.profile_path == DEFAULT_PROFILE
+        if previous.profile_path == target_profile
             && previous.target_ids == targets
             && inner.input_mode.is_none()
         {
@@ -976,8 +1028,8 @@ impl Service {
         }
 
         let mut failure: Option<String> = None;
-        if let Err(err) = self.input_mode.load_profile_path(DEFAULT_PROFILE).await {
-            failure = Some(format!("failed to load default profile: {err}"));
+        if let Err(err) = self.input_mode.load_profile_path(target_profile).await {
+            failure = Some(format!("failed to load gamepad profile: {err}"));
         } else if let Err(err) = self.input_mode.set_target_devices(targets).await {
             failure = Some(format!("failed to set controller targets: {err}"));
         }
@@ -1022,12 +1074,15 @@ impl Service {
         let Some(saved) = inner.input_mode.clone() else {
             return Ok(());
         };
+        let gamepad_path = self.gamepad_profile_string();
+        let default_path = self.default_profile_string();
+        let restore_profile = if saved.profile_path == gamepad_path {
+            default_path.as_str()
+        } else {
+            saved.profile_path.as_str()
+        };
         let mut errors = Vec::new();
-        if let Err(err) = self
-            .input_mode
-            .load_profile_path(&saved.profile_path)
-            .await
-        {
+        if let Err(err) = self.input_mode.load_profile_path(restore_profile).await {
             errors.push(format!("previous profile: {err}"));
         }
         if let Err(err) = self
@@ -1058,16 +1113,33 @@ impl Service {
             return self.restore_saved_input_mode_locked(inner).await;
         }
         let custom_path = self.custom_profile_string();
+        let gamepad_path = self.gamepad_profile_string();
+        let default_path = self.default_profile_string();
         let Ok(live) = self.input_mode.read_state().await else {
             // InputPlumber may be absent; nothing useful to reset.
             return Ok(());
         };
+        if live.profile_path == gamepad_path {
+            return self
+                .input_mode
+                .load_profile_path(&default_path)
+                .await
+                .map_err(|err| format!("default profile: {err}"));
+        }
         if live.profile_path != custom_path {
             return Ok(());
         }
         let stored = std::fs::read_to_string(self.saved_state_path()).unwrap_or_default();
         let mut lines = stored.lines();
-        let profile = lines.next().filter(|p| !p.is_empty()).unwrap_or(DEFAULT_PROFILE);
+        let raw_profile = lines
+            .next()
+            .filter(|p| !p.is_empty())
+            .unwrap_or(default_path.as_str());
+        let profile = if raw_profile == gamepad_path {
+            default_path.as_str()
+        } else {
+            raw_profile
+        };
         let targets: Vec<String> = match lines.next().filter(|ids| !ids.is_empty()) {
             Some(ids) => ids.split(',').map(str::to_owned).collect(),
             None => Self::gamepad_targets(),
@@ -1096,13 +1168,11 @@ impl Service {
         let target_mode = InputMode::parse(mode).ok_or_else(|| {
             ServiceError::InvalidInput(format!("invalid input mode: {mode}"))
         })?;
-        if target_mode == InputMode::Mouse {
-            let has_agent = !self.owners.lock().await.hotkey.is_empty();
-            if !has_agent {
-                return Err(ServiceError::Failed(
-                    "deckpanel-agent is not connected; cannot switch to mouse + keyboard".into(),
-                ));
-            }
+        let has_agent = !self.owners.lock().await.hotkey.is_empty();
+        if target_mode == InputMode::Mouse && !has_agent {
+            return Err(ServiceError::Failed(
+                "deckpanel-agent is not connected; cannot switch to mouse + keyboard".into(),
+            ));
         }
         let result = {
             let _hardware = self.hardware.lock().await;
@@ -1121,14 +1191,26 @@ impl Service {
                         }
                     }
                 }
-                InputMode::Gamepad => self
-                    .apply_explicit_gamepad_mode_locked(&mut inner, &Self::gamepad_targets())
+                InputMode::Gamepad => {
+                    let target_profile = self.preferred_gamepad_profile(has_agent);
+                    self.apply_explicit_gamepad_mode_locked(
+                        &mut inner,
+                        &Self::gamepad_targets(),
+                        &target_profile,
+                    )
                     .await
-                    .map_err(ServiceError::Failed),
-                InputMode::Deck => self
-                    .apply_explicit_gamepad_mode_locked(&mut inner, &Self::deck_targets())
+                    .map_err(ServiceError::Failed)
+                }
+                InputMode::Deck => {
+                    let target_profile = self.preferred_gamepad_profile(has_agent);
+                    self.apply_explicit_gamepad_mode_locked(
+                        &mut inner,
+                        &Self::deck_targets(),
+                        &target_profile,
+                    )
                     .await
-                    .map_err(ServiceError::Failed),
+                    .map_err(ServiceError::Failed)
+                }
             }
         };
         if result.is_ok() {
@@ -1186,18 +1268,28 @@ impl Service {
     /// again re-applies the current state.
     pub async fn set_hotkey(&self, sender: &str, enabled: bool) -> Result<(), ServiceError> {
         self.authorize(sender).await?;
-        let mut owners = self.owners.lock().await;
-        if enabled {
-            owners.hotkey.insert(sender.to_owned());
-            if !self.intercept.client_alive(sender).await {
-                owners.hotkey.remove(sender);
+        let has_hotkey = {
+            let mut owners = self.owners.lock().await;
+            if enabled {
+                owners.hotkey.insert(sender.to_owned());
+                if !self.intercept.client_alive(sender).await {
+                    owners.hotkey.remove(sender);
+                }
+            } else if !owners.hotkey.remove(sender) {
+                return Ok(());
             }
-        } else if !owners.hotkey.remove(sender) {
-            return Ok(());
+            !owners.hotkey.is_empty()
+        };
+        if has_hotkey && let Err(err) = self.ensure_gamepad_profile_loaded().await {
+            eprintln!("deckpaneld: loading gamepad OSK profile failed: {err}");
         }
-        let reset_mode = owners.hotkey.is_empty();
-        let settle_result = self.settle(&owners).await.map_err(io_error);
-        drop(owners);
+        let (reset_mode, settle_result) = {
+            let owners = self.owners.lock().await;
+            (
+                owners.hotkey.is_empty(),
+                self.settle(&owners).await.map_err(io_error),
+            )
+        };
         if reset_mode && let Err(err) = self.reset_input_mode().await {
             eprintln!("deckpaneld: resetting input mode after agent disconnect failed: {err}");
         }
@@ -1227,6 +1319,16 @@ impl Service {
 
     /// Applies the state again after InputPlumber restarted or the system resumed.
     pub async fn rearm_intercept(&self) -> io::Result<()> {
+        let has_hotkey = {
+            let owners = self.owners.lock().await;
+            if owners.panel.is_empty() && owners.hotkey.is_empty() {
+                return Ok(());
+            }
+            !owners.hotkey.is_empty()
+        };
+        if has_hotkey && let Err(err) = self.ensure_gamepad_profile_loaded().await {
+            eprintln!("deckpaneld: loading gamepad OSK profile failed: {err}");
+        }
         let owners = self.owners.lock().await;
         if owners.panel.is_empty() && owners.hotkey.is_empty() {
             return Ok(());
@@ -1825,6 +1927,13 @@ mod tests {
                 .parent()
                 .unwrap()
                 .join(CUSTOM_PROFILE_FILENAME)
+        }
+
+        fn gamepad_profile_path(&self) -> PathBuf {
+            self.config_path
+                .parent()
+                .unwrap()
+                .join(GAMEPAD_PROFILE_FILENAME)
         }
 
         fn service(&self) -> Service {
@@ -3215,13 +3324,14 @@ mod tests {
         );
         assert!(!env.config_path.exists(), "input mode must not be persisted");
 
-        // Switching to deck explicitly loads default profile and deck-uhid.
+        // Switching to deck explicitly loads DeckPanel's gamepad profile and deck-uhid.
+        let gamepad_path = env.gamepad_profile_path().to_string_lossy().into_owned();
         env.input_mode_calls.lock().unwrap().clear();
         zbus::block_on(service.set_input_mode(":1.1", "deck")).unwrap();
         assert_eq!(
             env.input_mode_calls.lock().unwrap().as_slice(),
             [
-                format!("load:{DEFAULT_PROFILE}"),
+                format!("load:{gamepad_path}"),
                 "target:deck-uhid".to_owned()
             ]
         );
@@ -3229,6 +3339,92 @@ mod tests {
             zbus::block_on(service.get_input_mode()).unwrap().mode,
             "deck"
         );
+    }
+
+    #[test]
+    fn gamepad_profile_preserves_target_and_restores_default_without_agent() {
+        let env = Env::new();
+        *env.input_mode_state.lock().unwrap() = InputModeSnapshot {
+            target_ids: vec!["deck-uhid".into()],
+            profile_path: DEFAULT_PROFILE.into(),
+        };
+        let service = env.service();
+        let gamepad_path = env.gamepad_profile_path().to_string_lossy().into_owned();
+
+        // Arming hotkey loads the derived gamepad profile without touching target_ids.
+        zbus::block_on(service.set_hotkey(":agent", true)).unwrap();
+        assert_eq!(
+            env.input_mode_state.lock().unwrap().profile_path,
+            gamepad_path
+        );
+        assert_eq!(
+            env.input_mode_state.lock().unwrap().target_ids,
+            vec!["deck-uhid".to_owned()]
+        );
+        assert_eq!(
+            env.input_mode_calls.lock().unwrap().as_slice(),
+            [format!("load:{gamepad_path}")]
+        );
+        let derived = fs::read_to_string(env.gamepad_profile_path()).unwrap();
+        assert!(derived.contains("- dbus: ui_osk"));
+
+        // Re-arming is idempotent when the derived profile is already loaded.
+        env.input_mode_calls.lock().unwrap().clear();
+        zbus::block_on(service.rearm_intercept()).unwrap();
+        assert!(env.input_mode_calls.lock().unwrap().is_empty());
+
+        // Agent disconnect restores default.yaml without changing deck-uhid.
+        zbus::block_on(service.on_name_owner_changed(":agent", "")).unwrap();
+        assert_eq!(
+            env.input_mode_state.lock().unwrap().profile_path,
+            DEFAULT_PROFILE
+        );
+        assert_eq!(
+            env.input_mode_state.lock().unwrap().target_ids,
+            vec!["deck-uhid".to_owned()]
+        );
+        assert_eq!(
+            env.input_mode_calls.lock().unwrap().as_slice(),
+            [format!("load:{DEFAULT_PROFILE}")]
+        );
+
+        // Startup cleanup also restores default.yaml if a previous run crashed in gamepad profile.
+        env.input_mode_state.lock().unwrap().profile_path = gamepad_path;
+        env.input_mode_calls.lock().unwrap().clear();
+        zbus::block_on(service.reset_input_mode_on_startup()).unwrap();
+        assert_eq!(
+            env.input_mode_state.lock().unwrap().profile_path,
+            DEFAULT_PROFILE
+        );
+        assert_eq!(
+            env.input_mode_state.lock().unwrap().target_ids,
+            vec!["deck-uhid".to_owned()]
+        );
+    }
+
+    #[test]
+    fn hotkey_leaves_third_party_profile_untouched() {
+        let env = Env::new();
+        *env.input_mode_state.lock().unwrap() = InputModeSnapshot {
+            target_ids: vec!["xb360".into()],
+            profile_path: "/home/user/custom.yaml".into(),
+        };
+        let service = env.service();
+        zbus::block_on(service.set_hotkey(":agent", true)).unwrap();
+        assert_eq!(
+            env.input_mode_state.lock().unwrap().profile_path,
+            "/home/user/custom.yaml"
+        );
+        assert!(env.input_mode_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn hotkey_still_arms_when_default_profile_is_missing() {
+        let env = Env::new();
+        let missing = env._dir.path().join("does-not-exist.yaml");
+        let service = env.service().with_default_profile(missing);
+        zbus::block_on(service.set_hotkey(":agent", true)).unwrap();
+        assert_eq!(*env.armed.lock().unwrap(), 1);
     }
 
     #[test]
@@ -3268,12 +3464,13 @@ mod tests {
         *env.input_mode_fail_target.lock().unwrap() = Some("mouse,keyboard".into());
         let err = zbus::block_on(service.set_input_mode(":1.1", "mouse")).unwrap_err();
         assert!(matches!(err, ServiceError::Failed(_)));
+        let gamepad_path = env.gamepad_profile_path().to_string_lossy().into_owned();
         assert_eq!(
             env.input_mode_state
                 .lock()
                 .unwrap()
                 .profile_path,
-            "/usr/share/inputplumber/profiles/default.yaml"
+            gamepad_path
         );
         assert_eq!(
             env.input_mode_state.lock().unwrap().target_ids,
@@ -3284,9 +3481,10 @@ mod tests {
         assert_eq!(
             calls.as_slice(),
             [
+                format!("load:{gamepad_path}"),
                 format!("load:{custom_path}"),
                 "target:mouse,keyboard".to_owned(),
-                "load:/usr/share/inputplumber/profiles/default.yaml".to_owned(),
+                format!("load:{gamepad_path}"),
                 "target:xb360".to_owned(),
             ]
         );
@@ -3302,7 +3500,7 @@ mod tests {
         assert!(zbus::block_on(service.set_input_mode(":1.1", "mouse")).is_err());
         assert_eq!(
             env.input_mode_state.lock().unwrap().profile_path,
-            "/usr/share/inputplumber/profiles/default.yaml"
+            gamepad_path
         );
         assert_eq!(
             zbus::block_on(service.get_input_mode()).unwrap().mode,
@@ -3382,8 +3580,8 @@ mod tests {
         zbus::block_on(service.set_hotkey(":agent", true)).unwrap();
         zbus::block_on(service.set_input_mode(":1.1", "mouse")).unwrap();
         let custom_path = env.custom_profile_path().to_string_lossy().into_owned();
-        *env.input_mode_fail_load.lock().unwrap() =
-            Some("/usr/share/inputplumber/profiles/default.yaml".into());
+        let gamepad_path = env.gamepad_profile_path().to_string_lossy().into_owned();
+        *env.input_mode_fail_load.lock().unwrap() = Some(gamepad_path);
         let err = zbus::block_on(service.set_input_mode(":1.1", "gamepad")).unwrap_err();
         assert!(matches!(err, ServiceError::Failed(_)));
         // Rolled back to the mouse profile/targets and stayed in mouse mode.
