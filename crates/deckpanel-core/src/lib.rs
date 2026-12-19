@@ -91,6 +91,38 @@ pub struct Telemetry {
     pub fan_rpm: Vec<u32>,
 }
 
+/// Backlight device under `class/backlight`, with its current raw value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Backlight {
+    pub device: String,
+    pub brightness: u32,
+    pub max_brightness: u32,
+}
+
+/// Converts 0..=100 % to raw sysfs brightness.
+///
+/// The result never goes below `max(max_brightness / 100, 1)` (so the panel
+/// cannot be turned completely off) and never exceeds `max_brightness`.
+pub fn brightness_to_raw(percent: u8, max_brightness: u32) -> u32 {
+    if max_brightness == 0 {
+        return 0;
+    }
+    let max = u64::from(max_brightness);
+    let floor = (max / 100).max(1);
+    let raw = u64::from(percent.min(100)) * max / 100;
+    raw.max(floor).min(max) as u32
+}
+
+/// Converts raw sysfs brightness to 0..=100 %, rounded to the nearest percent.
+pub fn brightness_to_percent(raw: u32, max_brightness: u32) -> u8 {
+    if max_brightness == 0 {
+        return 0;
+    }
+    let max = u64::from(max_brightness);
+    let raw = u64::from(raw.min(max_brightness));
+    ((raw * 100 + max / 2) / max).min(100) as u8
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preset {
     pub name: String,
@@ -371,6 +403,56 @@ impl Sysfs {
         fs::write(&path, format!("{}\n", profile.as_str()))
     }
 
+    /// Picks the handheld panel backlight and reads its current raw value.
+    ///
+    /// Preference: device tied to an eDP/LVDS/DSI connector, then `type`
+    /// `raw` > `platform` > `firmware`, then device name. `brightness` is read
+    /// first and `actual_brightness` is the fallback.
+    pub fn backlight(&self) -> Option<Backlight> {
+        let entries = fs::read_dir(self.root.join("class/backlight")).ok()?;
+        let mut candidates: Vec<((u8, u8, String), Backlight)> = Vec::new();
+        for entry in entries.filter_map(|entry| entry.ok()) {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Ok(device) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Some(max_brightness) =
+                read_u32(&path.join("max_brightness")).filter(|max| *max > 0)
+            else {
+                continue;
+            };
+            let Some(brightness) = read_u32(&path.join("brightness"))
+                .or_else(|| read_u32(&path.join("actual_brightness")))
+            else {
+                continue;
+            };
+            let connected_rank = if backlight_builtin_connected(&path) {
+                0
+            } else {
+                1
+            };
+            let type_rank = match read_trimmed(&path.join("type")).as_deref() {
+                Some("raw") => 0,
+                Some("platform") => 1,
+                Some("firmware") => 2,
+                _ => 3,
+            };
+            candidates.push((
+                (connected_rank, type_rank, device.clone()),
+                Backlight {
+                    device,
+                    brightness,
+                    max_brightness,
+                },
+            ));
+        }
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        candidates.into_iter().next().map(|(_, backlight)| backlight)
+    }
+
     /// `class/power_supply/BAT*/charge_control_end_threshold`
     pub fn charge_limit(&self) -> io::Result<u8> {
         let path = self.find_battery_file("charge_control_end_threshold")?;
@@ -517,6 +599,43 @@ fn read_f32(path: &Path) -> Option<f32> {
 
 fn read_u32(path: &Path) -> Option<u32> {
     read_trimmed(path)?.parse::<u32>().ok()
+}
+
+/// Whether the backlight belongs to a built-in display connector.
+///
+/// Real sysfs links `class/backlight/<dev>/device` to the DRM connector
+/// (`.../card1-eDP-1`); fake trees in tests may use the same layout.
+fn backlight_builtin_connected(dir: &Path) -> bool {
+    let mut paths = vec![dir.to_path_buf()];
+    if let Ok(target) = fs::read_link(dir) {
+        paths.push(target.clone());
+        if target.is_relative()
+            && let Some(parent) = dir.parent()
+        {
+            paths.push(parent.join(target));
+        }
+    }
+    let device = dir.join("device");
+    if let Ok(target) = fs::read_link(&device) {
+        paths.push(target.clone());
+        if target.is_relative() {
+            paths.push(dir.join(target));
+        }
+    }
+    paths.push(device);
+    paths.into_iter().any(|path| {
+        path_has_builtin_connector(&path)
+            || fs::canonicalize(&path).is_ok_and(|canonical| path_has_builtin_connector(&canonical))
+    })
+}
+
+fn path_has_builtin_connector(path: &Path) -> bool {
+    path.components().any(|component| {
+        let text = component.as_os_str().to_string_lossy();
+        ["eDP", "LVDS", "DSI"].iter().any(|kind| {
+            text.starts_with(kind) || text.split('-').skip(1).any(|part| part.starts_with(kind))
+        })
+    })
 }
 
 /// Matches `fan<N>_input` and returns its numeric index.
@@ -1009,5 +1128,88 @@ mod tests {
         assert_eq!(telemetry.battery_watts, None);
         assert_eq!(telemetry.on_ac, Some(false));
         assert!(telemetry.fan_rpm.is_empty());
+    }
+
+    #[test]
+    fn brightness_conversion_has_nonzero_floor_and_clamps() {
+        assert_eq!(brightness_to_raw(0, 100), 1);
+        assert_eq!(brightness_to_raw(0, 1000), 10);
+        assert_eq!(brightness_to_raw(0, 50), 1);
+        assert_eq!(brightness_to_raw(50, 1000), 500);
+        assert_eq!(brightness_to_raw(100, 65535), 65535);
+        assert_eq!(brightness_to_raw(200, 1000), 1000);
+        assert_eq!(brightness_to_raw(50, 0), 0);
+
+        assert_eq!(brightness_to_percent(0, 100), 0);
+        assert_eq!(brightness_to_percent(500, 1000), 50);
+        assert_eq!(brightness_to_percent(65535, 65535), 100);
+        assert_eq!(brightness_to_percent(999, 100), 100);
+        assert_eq!(brightness_to_percent(1, 0), 0);
+    }
+
+    #[test]
+    fn backlight_prefers_builtin_connector_then_type_then_name() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new("backlight-select");
+        let root = &tmp.path;
+        let add = |device: &str, kind: &str, brightness: &str, actual: Option<&str>| {
+            let dir = root.join("class/backlight").join(device);
+            write_file(&dir.join("max_brightness"), "1000\n");
+            write_file(&dir.join("type"), kind);
+            if !brightness.is_empty() {
+                write_file(&dir.join("brightness"), brightness);
+            }
+            if let Some(actual) = actual {
+                write_file(&dir.join("actual_brightness"), actual);
+            }
+            dir
+        };
+
+        // No connector: raw wins over platform/firmware, then name.
+        add("fw0", "firmware\n", "100\n", None);
+        add("plat0", "platform\n", "200\n", None);
+        add("raw_b", "raw\n", "300\n", None);
+        add("raw_a", "raw\n", "400\n", None);
+        let picked = Sysfs::new(root).backlight().unwrap();
+        assert_eq!(picked.device, "raw_a");
+        assert_eq!(picked.brightness, 400);
+        assert_eq!(picked.max_brightness, 1000);
+
+        // A platform device tied to eDP beats a non-connected raw device.
+        let edp_connector = root.join("devices/card0-eDP-1");
+        fs::create_dir_all(&edp_connector).unwrap();
+        let amdgpu = add("amdgpu_bl1", "platform\n", "", Some("650\n"));
+        symlink(&edp_connector, amdgpu.join("device")).unwrap();
+        let picked = Sysfs::new(root).backlight().unwrap();
+        assert_eq!(picked.device, "amdgpu_bl1");
+        // brightness missing falls back to actual_brightness.
+        assert_eq!(picked.brightness, 650);
+
+        // Among built-in connectors, type raw > platform > firmware, then name.
+        let dsi = root.join("devices/card0-DSI-1");
+        fs::create_dir_all(&dsi).unwrap();
+        let raw_builtin = add("z_bl1", "raw\n", "700\n", None);
+        symlink(&dsi, raw_builtin.join("device")).unwrap();
+        let picked = Sysfs::new(root).backlight().unwrap();
+        assert_eq!(picked.device, "z_bl1");
+        assert_eq!(picked.brightness, 700);
+    }
+
+    #[test]
+    fn backlight_missing_or_invalid_returns_none() {
+        let tmp = TempDir::new("backlight-missing");
+        assert!(Sysfs::new(&tmp.path).backlight().is_none());
+
+        let dir = tmp.path.join("class/backlight/broken");
+        write_file(&dir.join("max_brightness"), "0\n");
+        write_file(&dir.join("brightness"), "10\n");
+        assert!(Sysfs::new(&tmp.path).backlight().is_none());
+
+        write_file(&dir.join("max_brightness"), "100\n");
+        write_file(&dir.join("brightness"), "nope\n");
+        assert!(Sysfs::new(&tmp.path).backlight().is_none());
+        write_file(&dir.join("actual_brightness"), "42\n");
+        assert_eq!(Sysfs::new(&tmp.path).backlight().unwrap().brightness, 42);
     }
 }

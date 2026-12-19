@@ -11,6 +11,7 @@ use iced::{
 use crate::{
     io::{self, IoHandle},
     message::Message,
+    quick::QuickCommand,
     runtime,
     screen::ScreenPref,
     state::{App, GamepadStatus, IoCommand, MAX_PRESETS, NavAction, Row as StateRow, UiAction},
@@ -32,6 +33,8 @@ pub struct Ui {
     pub app: App,
     pub io: Option<IoHandle>,
     pub shutdown_sent: bool,
+    daemon_shutdown_complete: bool,
+    quick_shutdown_complete: bool,
 }
 
 impl Default for Ui {
@@ -51,6 +54,8 @@ impl Ui {
             app,
             io: None,
             shutdown_sent: false,
+            daemon_shutdown_complete: false,
+            quick_shutdown_complete: false,
         }
     }
 }
@@ -61,6 +66,7 @@ impl Drop for Ui {
             && !self.shutdown_sent
         {
             io.send(IoCommand::Shutdown);
+            io.shutdown_quick();
         }
     }
 }
@@ -133,6 +139,14 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
             ui.app.apply_telemetry(telemetry);
             Task::none()
         }
+        Message::QuickState(state) => {
+            ui.app.apply_quick_state(state, now);
+            Task::none()
+        }
+        Message::QuickShutdownComplete => {
+            ui.quick_shutdown_complete = true;
+            maybe_exit(ui)
+        }
         Message::InputReady(result) => {
             let commands = ui.app.handle_input_ready(result);
             apply_commands(ui, commands)
@@ -141,7 +155,10 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
             let commands = ui.app.request_close();
             apply_commands(ui, commands)
         }
-        Message::ShutdownComplete => iced::exit(),
+        Message::ShutdownComplete => {
+            ui.daemon_shutdown_complete = true;
+            maybe_exit(ui)
+        }
         _ => Task::none(),
     }
 }
@@ -179,20 +196,52 @@ fn scroll_to_focus(ui: &Ui) -> Task<Message> {
     snap_to(SCROLL_ID, offset).chain(Task::done(Message::Redraw))
 }
 
+fn maybe_exit(ui: &Ui) -> Task<Message> {
+    if ui.daemon_shutdown_complete && ui.quick_shutdown_complete {
+        iced::exit()
+    } else {
+        Task::none()
+    }
+}
+
 fn apply_commands(ui: &mut Ui, commands: Vec<IoCommand>) -> Task<Message> {
     let mut exit_now = false;
     for command in commands {
-        let is_shutdown = matches!(command, IoCommand::Shutdown);
-        if let Some(io) = &ui.io {
-            if is_shutdown {
+        match command {
+            IoCommand::SetBrightness(percent) => {
+                if let Some(io) = &ui.io {
+                    io.send_quick(QuickCommand::SetBrightness(percent));
+                }
+            }
+            IoCommand::SetVolume(percent) => {
+                if let Some(io) = &ui.io {
+                    io.send_quick(QuickCommand::SetVolume(percent));
+                }
+            }
+            IoCommand::SetMute(muted) => {
+                if let Some(io) = &ui.io {
+                    io.send_quick(QuickCommand::SetMute(muted));
+                }
+            }
+            IoCommand::Shutdown => {
                 if ui.shutdown_sent {
                     continue;
                 }
-                ui.shutdown_sent = true;
+                if let Some(io) = &ui.io {
+                    ui.shutdown_sent = true;
+                    // The daemon releases intercept and the quick worker flushes
+                    // its final brightness/volume write before the app exits.
+                    io.send(IoCommand::Shutdown);
+                    io.shutdown_quick();
+                } else {
+                    exit_now = true;
+                }
             }
-            io.send(command);
-        } else if is_shutdown {
-            exit_now = true;
+            command => {
+                if let Some(io) = &ui.io {
+                    io.send(command);
+                }
+            }
         }
     }
     if exit_now { iced::exit() } else { Task::none() }
@@ -345,6 +394,87 @@ fn header(app: &App) -> El<'_> {
     .spacing(8)
     .align_y(Alignment::Center)
     .into()
+}
+
+fn brightness_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::Brightness;
+    let content: El<'_> = match app.brightness {
+        Some(percent) => {
+            let percent = percent.clamp(1, 100);
+            let head = row![
+                text("Độ sáng").size(16).color(MUTED_COLOR),
+                space().width(Length::Fill),
+                text(format!("{percent}%")).size(20).color(TEXT_COLOR),
+            ]
+            .align_y(Alignment::Center);
+            let bar = slider(1..=100u8, percent, |value| {
+                Message::Ui(UiAction::SetBrightness(value))
+            })
+            .step(1u8)
+            .width(Length::Fill);
+            column![head, bar].spacing(8).into()
+        }
+        None => column![
+            text("Độ sáng").size(16).color(MUTED_COLOR),
+            text("Không có đèn nền").size(14).color(MUTED_COLOR),
+        ]
+        .spacing(6)
+        .into(),
+    };
+    card(content, highlighted)
+}
+
+fn volume_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::Volume;
+    let content: El<'_> = match app.volume {
+        Some(percent) => {
+            let percent = percent.min(100);
+            let trailing = if app.volume_muted {
+                format!("Tắt tiếng • {percent}%")
+            } else {
+                format!("{percent}%")
+            };
+            let head = row![
+                text("Âm lượng").size(16).color(MUTED_COLOR),
+                space().width(Length::Fill),
+                text(trailing).size(20).color(TEXT_COLOR),
+            ]
+            .align_y(Alignment::Center);
+            let bar = slider(0..=100u8, percent, |value| {
+                Message::Ui(UiAction::SetVolume(value))
+            })
+            .step(1u8)
+            .width(Length::Fill);
+            let mute = action_button(
+                if app.volume_muted {
+                    "Bật tiếng"
+                } else {
+                    "Tắt tiếng"
+                },
+                Message::Ui(UiAction::ToggleMute),
+                if app.volume_muted {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Secondary
+                },
+                true,
+                Length::Fixed(122.0),
+            );
+            column![
+                head,
+                row![bar, mute].spacing(10).align_y(Alignment::Center)
+            ]
+            .spacing(8)
+            .into()
+        }
+        None => column![
+            text("Âm lượng").size(16).color(MUTED_COLOR),
+            text("Không có âm thanh").size(14).color(MUTED_COLOR),
+        ]
+        .spacing(6)
+        .into(),
+    };
+    card(content, highlighted)
 }
 
 fn preset_section(app: &App) -> El<'_> {
@@ -855,6 +985,8 @@ pub fn view(ui: &Ui) -> El<'_> {
         items.push(status_banner(notice.clone(), WARN_BG));
     }
 
+    items.push(brightness_section(app));
+    items.push(volume_section(app));
     items.push(preset_section(app));
     items.push(tdp_section(app));
     items.push(profile_section(app));

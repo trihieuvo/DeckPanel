@@ -6,6 +6,7 @@ use iced_layershell::to_layer_message;
 
 use crate::{
     io::IoHandle,
+    quick::QuickSnapshot,
     state::{NavAction, UiAction},
 };
 
@@ -21,6 +22,8 @@ pub enum Message {
     DaemonState(DaemonState),
     DaemonError(String),
     Telemetry(Telemetry),
+    QuickState(QuickSnapshot),
+    QuickShutdownComplete,
     InputReady(Result<(), String>),
     RemoteClose,
     ShutdownComplete,

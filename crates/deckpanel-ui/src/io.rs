@@ -25,6 +25,7 @@ use iced::futures::{Stream, channel::mpsc::UnboundedSender};
 use crate::{
     input::map_inputplumber_event,
     message::Message,
+    quick::{self, QuickCommand, QuickEvent, QuickHandle},
     runtime, screen,
     state::{DEBOUNCE, IoCommand},
 };
@@ -32,12 +33,21 @@ use crate::{
 #[derive(Clone)]
 pub struct IoHandle {
     tx: mpsc::Sender<IoCommand>,
+    quick: QuickHandle,
     tick_tx: mpsc::Sender<()>,
 }
 
 impl IoHandle {
     pub fn send(&self, command: IoCommand) {
         let _ = self.tx.send(command);
+    }
+
+    pub fn send_quick(&self, command: QuickCommand) {
+        self.quick.send(command);
+    }
+
+    pub fn shutdown_quick(&self) {
+        self.quick.shutdown();
     }
 
     /// Asks for one [`Message::DebounceTick`] once edits have been quiet for a
@@ -61,10 +71,6 @@ fn stream() -> impl Stream<Item = Message> {
     let (out, rx) = iced::futures::channel::mpsc::unbounded::<Message>();
     let (cmd_tx, cmd_rx) = mpsc::channel::<IoCommand>();
     let (tick_tx, tick_rx) = mpsc::channel::<()>();
-    let _ = out.unbounded_send(Message::IoReady(IoHandle {
-        tx: cmd_tx,
-        tick_tx,
-    }));
 
     let config = runtime::get();
     let use_session = config.use_session_bus;
@@ -76,8 +82,28 @@ fn stream() -> impl Stream<Item = Message> {
         .and_then(|mut guard| guard.take());
     let shutdown = Arc::new(AtomicBool::new(false));
 
+    let quick = {
+        let out = out.clone();
+        quick::spawn_with_backend(
+            quick::backend_for(use_session, &sysfs_root),
+            move |event| match event {
+                QuickEvent::State(state) => {
+                    let _ = out.unbounded_send(Message::QuickState(state));
+                }
+                QuickEvent::ShutdownComplete => {
+                    let _ = out.unbounded_send(Message::QuickShutdownComplete);
+                }
+            },
+        )
+    };
+    let _ = out.unbounded_send(Message::IoReady(IoHandle {
+        tx: cmd_tx,
+        quick: quick.clone(),
+        tick_tx,
+    }));
+
     spawn_daemon_worker(out.clone(), cmd_rx, shutdown.clone(), use_session);
-    spawn_telemetry(out.clone(), shutdown.clone(), sysfs_root);
+    spawn_telemetry(out.clone(), shutdown.clone(), sysfs_root, quick);
     spawn_ticker(out.clone(), tick_rx);
     spawn_input_listener(out.clone(), use_session);
     if let Some(listener) = listener {
@@ -113,6 +139,7 @@ fn spawn_telemetry(
     out: UnboundedSender<Message>,
     shutdown: Arc<AtomicBool>,
     sysfs_root: std::path::PathBuf,
+    quick: QuickHandle,
 ) {
     let _ = thread::Builder::new()
         .name("deckpanel-telemetry".into())
@@ -123,6 +150,9 @@ fn spawn_telemetry(
                 if out.unbounded_send(Message::Telemetry(telemetry)).is_err() {
                     break;
                 }
+                // The existing 1 s telemetry cadence also syncs brightness
+                // changes made by other programs.
+                quick.poll_brightness();
                 thread::sleep(Duration::from_secs(1));
             }
         });
@@ -325,6 +355,7 @@ impl WorkerState {
                     eprintln!("deckpanel-ui: không lưu được lựa chọn màn hình: {error}");
                 }
             }
+            IoCommand::SetBrightness(_) | IoCommand::SetVolume(_) | IoCommand::SetMute(_) => {}
             IoCommand::Shutdown => {}
         }
     }

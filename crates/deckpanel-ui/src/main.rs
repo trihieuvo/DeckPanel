@@ -2,6 +2,7 @@ mod cli;
 mod input;
 mod io;
 mod message;
+mod quick;
 mod runtime;
 mod screen;
 mod single;

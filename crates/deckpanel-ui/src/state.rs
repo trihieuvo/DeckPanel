@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 use deckpanel_core::{PowerLimit, Profile, Telemetry, Watts};
 use deckpanel_ipc::{PresetDto, State as DaemonState};
 
-use crate::screen::{ScreenPref, is_builtin};
+use crate::{
+    quick::{ADJUST_SUPPRESS, QuickSnapshot},
+    screen::{ScreenPref, is_builtin},
+};
 
 pub const DEBOUNCE: Duration = Duration::from_millis(500);
 pub const PANEL_WIDTH: f32 = 420.0;
@@ -24,6 +27,9 @@ pub enum IoCommand {
     SavePreset(PresetDto),
     DeletePreset(String),
     SaveScreen(ScreenPref),
+    SetBrightness(u8),
+    SetVolume(u8),
+    SetMute(bool),
     EnableIntercept,
     Shutdown,
 }
@@ -52,11 +58,16 @@ pub enum UiAction {
     AddPreset,
     DeletePreset,
     SetScreen(ScreenPref),
+    SetBrightness(u8),
+    SetVolume(u8),
+    ToggleMute,
     Refresh,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Row {
+    Brightness,
+    Volume,
     Preset,
     Tdp,
     Spl,
@@ -113,6 +124,13 @@ pub struct App {
     /// Monitors connected at launch.
     pub connectors: Vec<String>,
     pub screen: ScreenPref,
+    /// `None` when there is no backlight.
+    pub brightness: Option<u8>,
+    /// `None` when there is no audio sink / `wpctl`.
+    pub volume: Option<u8>,
+    pub volume_muted: bool,
+    last_brightness_adjust: Option<Instant>,
+    last_volume_adjust: Option<Instant>,
     pub notice: Option<String>,
     pub closing: bool,
 }
@@ -151,13 +169,18 @@ impl App {
             gamepad_status: GamepadStatus::Pending,
             connectors: Vec::new(),
             screen: ScreenPref::default(),
+            brightness: None,
+            volume: None,
+            volume_muted: false,
+            last_brightness_adjust: None,
+            last_volume_adjust: None,
             notice: None,
             closing: false,
         }
     }
 
     pub fn row_list(&self) -> Vec<Row> {
-        let mut rows = vec![Row::Preset, Row::Tdp];
+        let mut rows = vec![Row::Brightness, Row::Volume, Row::Preset, Row::Tdp];
         if self.tdp_expanded {
             rows.extend([Row::Spl, Row::Sppt, Row::Fppt]);
         }
@@ -179,6 +202,7 @@ impl App {
         let preset_lines = self.presets.len().max(1).div_ceil(2) as f32;
         // Approximate heights in logical pixels, mirroring `ui.rs`.
         let height = |row: &Row| match row {
+            Row::Brightness | Row::Volume => 100.0,
             Row::Preset => 44.0 + 56.0 * preset_lines,
             Row::Tdp => 170.0,
             Row::Spl | Row::Sppt | Row::Fppt => 100.0,
@@ -320,6 +344,83 @@ impl App {
         self.telemetry_seen = true;
     }
 
+    /// Applies brightness/volume read from outside. A value arriving within
+    /// [`ADJUST_SUPPRESS`] of the user's last adjustment does not overwrite the
+    /// slider being dragged; availability changes still apply immediately.
+    pub fn apply_quick_state(&mut self, state: QuickSnapshot, now: Instant) {
+        let suppress_brightness = self
+            .last_brightness_adjust
+            .is_some_and(|at| now.saturating_duration_since(at) < ADJUST_SUPPRESS);
+        if state.brightness.is_none() {
+            self.brightness = None;
+        } else if !suppress_brightness {
+            self.brightness = state.brightness;
+        }
+
+        let suppress_volume = self
+            .last_volume_adjust
+            .is_some_and(|at| now.saturating_duration_since(at) < ADJUST_SUPPRESS);
+        if state.volume.is_none() {
+            self.volume = None;
+            self.volume_muted = false;
+        } else if !suppress_volume {
+            self.volume = state.volume;
+            self.volume_muted = state.volume_muted;
+        }
+    }
+
+    fn set_brightness(&mut self, percent: u8, now: Instant) -> Vec<IoCommand> {
+        let Some(current) = self.brightness else {
+            return Vec::new();
+        };
+        let percent = percent.clamp(1, 100);
+        if percent == current {
+            return Vec::new();
+        }
+        self.brightness = Some(percent);
+        self.last_brightness_adjust = Some(now);
+        vec![IoCommand::SetBrightness(percent)]
+    }
+
+    fn nudge_brightness(&mut self, delta: i32, now: Instant) -> Vec<IoCommand> {
+        let Some(current) = self.brightness else {
+            return Vec::new();
+        };
+        let next = clamp_delta(u32::from(current), delta, 1, 100) as u8;
+        self.set_brightness(next, now)
+    }
+
+    fn set_volume(&mut self, percent: u8, now: Instant) -> Vec<IoCommand> {
+        let Some(current) = self.volume else {
+            return Vec::new();
+        };
+        let percent = percent.min(100);
+        if percent == current {
+            return Vec::new();
+        }
+        self.volume = Some(percent);
+        self.last_volume_adjust = Some(now);
+        vec![IoCommand::SetVolume(percent)]
+    }
+
+    fn nudge_volume(&mut self, delta: i32, now: Instant) -> Vec<IoCommand> {
+        let Some(current) = self.volume else {
+            return Vec::new();
+        };
+        let next = clamp_delta(u32::from(current), delta, 0, 100) as u8;
+        self.set_volume(next, now)
+    }
+
+    fn toggle_mute(&mut self, now: Instant) -> Vec<IoCommand> {
+        if self.volume.is_none() {
+            return Vec::new();
+        }
+        let muted = !self.volume_muted;
+        self.volume_muted = muted;
+        self.last_volume_adjust = Some(now);
+        vec![IoCommand::SetMute(muted)]
+    }
+
     pub fn handle_input_ready(&mut self, result: Result<(), String>) -> Vec<IoCommand> {
         match result {
             Ok(()) => {
@@ -405,6 +506,9 @@ impl App {
             UiAction::AddPreset => self.add_preset(),
             UiAction::DeletePreset => self.delete_selected_preset(),
             UiAction::SetScreen(screen) => self.set_screen(screen),
+            UiAction::SetBrightness(percent) => self.set_brightness(percent, now),
+            UiAction::SetVolume(percent) => self.set_volume(percent, now),
+            UiAction::ToggleMute => self.toggle_mute(now),
             UiAction::Refresh => vec![IoCommand::RefreshState],
         }
     }
@@ -676,6 +780,8 @@ impl App {
 
     fn adjust_current(&mut self, delta: i32, now: Instant) -> Vec<IoCommand> {
         match self.current_row() {
+            Row::Brightness => self.nudge_brightness(delta * 5, now),
+            Row::Volume => self.nudge_volume(delta * 5, now),
             Row::Preset => {
                 self.cycle_preset(delta);
                 Vec::new()
@@ -710,6 +816,8 @@ impl App {
 
     fn activate_current(&mut self, now: Instant) -> Vec<IoCommand> {
         match self.current_row() {
+            Row::Brightness => Vec::new(),
+            Row::Volume => self.toggle_mute(now),
             Row::Preset => self.handle_ui(UiAction::ApplyPreset(self.selected_preset), now),
             Row::Tdp => {
                 self.tdp_expanded = !self.tdp_expanded;
@@ -1082,6 +1190,11 @@ mod tests {
     fn keyboard_navigation_moves_and_adjusts_rows() {
         let mut app = online();
         let t0 = Instant::now();
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::Preset)
+            .unwrap();
         assert_eq!(app.current_row(), Row::Preset);
         // Right cycles preset selection without applying.
         app.handle_nav(NavAction::Right, false, t0);
@@ -1116,6 +1229,8 @@ mod tests {
         assert_eq!(
             app.row_list(),
             vec![
+                Row::Brightness,
+                Row::Volume,
                 Row::Preset,
                 Row::Tdp,
                 Row::Spl,
@@ -1129,8 +1244,9 @@ mod tests {
                 Row::Screen,
             ]
         );
-        // Navigate to Profile row: Preset(0) Tdp(1) Spl(2) Sppt(3) Fppt(4) Profile(5)
-        for _ in 0..5 {
+        // Navigate to Profile row: Brightness(0) Volume(1) Preset(2) Tdp(3)
+        // Spl(4) Sppt(5) Fppt(6) Profile(7)
+        for _ in 0..7 {
             app.handle_nav(NavAction::Down, false, now);
         }
         assert_eq!(app.current_row(), Row::Profile);
@@ -1184,5 +1300,158 @@ mod tests {
             vec![IoCommand::DeletePreset("Silent".into())]
         );
         assert_eq!(app.confirm_delete, None);
+    }
+
+    fn quick_ready() -> App {
+        let mut app = online();
+        app.apply_quick_state(
+            QuickSnapshot {
+                brightness: Some(50),
+                volume: Some(50),
+                volume_muted: false,
+            },
+            Instant::now() - Duration::from_secs(1),
+        );
+        app
+    }
+
+    #[test]
+    fn quick_rows_are_first_and_missing_controls_are_ignored() {
+        let mut app = App::new();
+        let rows = app.row_list();
+        assert_eq!(&rows[..2], &[Row::Brightness, Row::Volume]);
+        assert_eq!(rows[2], Row::Preset);
+        let now = Instant::now();
+        assert_eq!(app.current_row(), Row::Brightness);
+        assert!(app.handle_ui(UiAction::SetBrightness(40), now).is_empty());
+        assert!(app.handle_nav(NavAction::Right, false, now).is_empty());
+        app.handle_nav(NavAction::Down, false, now);
+        assert_eq!(app.current_row(), Row::Volume);
+        assert!(app.handle_ui(UiAction::SetVolume(40), now).is_empty());
+        assert!(app.handle_ui(UiAction::ToggleMute, now).is_empty());
+        assert!(app.handle_nav(NavAction::Left, false, now).is_empty());
+        assert!(app.handle_nav(NavAction::Enter, false, now).is_empty());
+
+        // A control that disappears later is muted and stops sending writes.
+        let mut app = quick_ready();
+        app.apply_quick_state(
+            QuickSnapshot {
+                brightness: None,
+                volume: Some(50),
+                volume_muted: false,
+            },
+            now + Duration::from_secs(1),
+        );
+        assert!(app.handle_ui(UiAction::SetBrightness(40), now).is_empty());
+    }
+
+    #[test]
+    fn gamepad_navigation_adjusts_by_five_percent_and_toggles_mute() {
+        let mut app = quick_ready();
+        let now = Instant::now();
+        assert_eq!(app.current_row(), Row::Brightness);
+        assert_eq!(
+            app.handle_nav(NavAction::Left, false, now),
+            vec![IoCommand::SetBrightness(45)]
+        );
+        assert_eq!(app.brightness, Some(45));
+        assert_eq!(
+            app.handle_nav(NavAction::Right, false, now),
+            vec![IoCommand::SetBrightness(50)]
+        );
+        // Brightness never goes below 1 %.
+        app.handle_ui(UiAction::SetBrightness(3), now);
+        assert_eq!(
+            app.handle_nav(NavAction::Left, false, now),
+            vec![IoCommand::SetBrightness(1)]
+        );
+        assert!(app.handle_nav(NavAction::Left, false, now).is_empty());
+
+        app.handle_nav(NavAction::Down, false, now);
+        assert_eq!(app.current_row(), Row::Volume);
+        assert_eq!(
+            app.handle_nav(NavAction::Right, false, now),
+            vec![IoCommand::SetVolume(55)]
+        );
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, now),
+            vec![IoCommand::SetMute(true)]
+        );
+        assert!(app.volume_muted);
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, now),
+            vec![IoCommand::SetMute(false)]
+        );
+        assert!(!app.volume_muted);
+    }
+
+    #[test]
+    fn slider_set_uses_touch_step_values() {
+        let mut app = quick_ready();
+        let now = Instant::now();
+        assert_eq!(
+            app.handle_ui(UiAction::SetBrightness(73), now),
+            vec![IoCommand::SetBrightness(73)]
+        );
+        assert_eq!(
+            app.handle_ui(UiAction::SetVolume(42), now),
+            vec![IoCommand::SetVolume(42)]
+        );
+        assert_eq!(
+            app.handle_ui(UiAction::ToggleMute, now),
+            vec![IoCommand::SetMute(true)]
+        );
+    }
+
+    #[test]
+    fn external_values_do_not_overwrite_sliders_while_dragging() {
+        let mut app = quick_ready();
+        let t0 = Instant::now();
+        assert_eq!(
+            app.handle_ui(UiAction::SetBrightness(70), t0),
+            vec![IoCommand::SetBrightness(70)]
+        );
+        // External change within 350 ms is ignored for the edited slider only.
+        app.apply_quick_state(
+            QuickSnapshot {
+                brightness: Some(20),
+                volume: Some(20),
+                volume_muted: true,
+            },
+            t0 + Duration::from_millis(100),
+        );
+        assert_eq!(app.brightness, Some(70));
+        assert_eq!(app.volume, Some(20));
+        assert!(app.volume_muted);
+
+        let volume_adjust = t0 + Duration::from_millis(200);
+        assert_eq!(
+            app.handle_ui(UiAction::SetVolume(80), volume_adjust),
+            vec![IoCommand::SetVolume(80)]
+        );
+        // 200 ms later volume is still protected; brightness protection ended.
+        app.apply_quick_state(
+            QuickSnapshot {
+                brightness: Some(25),
+                volume: Some(30),
+                volume_muted: false,
+            },
+            t0 + Duration::from_millis(400),
+        );
+        assert_eq!(app.brightness, Some(25));
+        assert_eq!(app.volume, Some(80));
+        assert!(app.volume_muted);
+
+        // After ~350 ms from the last adjustment external values are accepted.
+        app.apply_quick_state(
+            QuickSnapshot {
+                brightness: Some(25),
+                volume: Some(30),
+                volume_muted: false,
+            },
+            volume_adjust + ADJUST_SUPPRESS,
+        );
+        assert_eq!(app.volume, Some(30));
+        assert!(!app.volume_muted);
     }
 }
