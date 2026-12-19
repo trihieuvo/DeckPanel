@@ -141,13 +141,13 @@ impl DesktopActions for KdeDesktopActions {
                 },
                 Err(_) => false,
             };
-            if glasskey_owned {
-                if let Ok(gk) = GlassKeyUiProxy::new(&conn).await
-                    && gk.toggle().await.is_ok()
-                {
-                    return Ok(());
-                }
-            } else if let Some(bin) = glasskey_binary_path()
+            if glasskey_owned
+                && let Ok(gk) = GlassKeyUiProxy::new(&conn).await
+                && gk.toggle().await.is_ok()
+            {
+                return Ok(());
+            }
+            if let Some(bin) = glasskey_binary_path()
                 && spawn_glasskey_toggle(&bin).is_ok()
             {
                 return Ok(());

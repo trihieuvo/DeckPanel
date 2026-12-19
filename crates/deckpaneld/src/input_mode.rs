@@ -305,6 +305,7 @@ pub fn derive_gamepad_profile(default_yaml: &str) -> String {
     for entry in entries {
         let is_quick_access2 = entry
             .iter()
+            .take_while(|line| line.trim() != "target_events:")
             .any(|line| line.trim() == "button: QuickAccess2");
         if is_quick_access2 {
             replaced = true;
@@ -593,6 +594,45 @@ mapping:
         assert!(appended.contains("button: LeftPaddle1"));
         assert!(appended.contains("button: QuickAccess2"));
         assert!(appended.contains("- dbus: ui_osk"));
+    }
+
+    #[test]
+    fn derive_gamepad_profile_ignores_quick_access2_in_target_events() {
+        let sample = "\
+version: 1
+kind: DeviceProfile
+name: Default
+mapping:
+  - name: Custom Remap
+    source_event:
+      gamepad:
+        button: Guide
+    target_events:
+      - gamepad:
+          button: QuickAccess2
+  - name: LeftTop
+    source_event:
+      gamepad:
+        button: LeftTop
+    target_events:
+      - gamepad:
+          button: LeftPaddle1
+";
+        let derived = derive_gamepad_profile(sample);
+        // The unrelated mapping targeting QuickAccess2 must stay intact.
+        assert!(derived.contains(
+            "\
+  - name: Custom Remap
+    source_event:
+      gamepad:
+        button: Guide
+    target_events:
+      - gamepad:
+          button: QuickAccess2"
+        ));
+        // And the fallback QuickAccess2 -> ui_osk entry should be appended.
+        assert!(derived.contains(QUICK_ACCESS2_OSK_ENTRY));
+        assert_eq!(derived.matches("- dbus: ui_osk").count(), 1);
     }
 
     #[test]

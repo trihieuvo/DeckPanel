@@ -6,7 +6,7 @@
 
 pkgname=deckpanel
 pkgver=0.1.0
-pkgrel=12
+pkgrel=13
 pkgdesc="Quick power settings panel for ROG Ally on Linux"
 arch=('x86_64')
 url="https://github.com/trihieuvo/DeckPanel"

@@ -7,8 +7,12 @@ use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use deckpanel_ipc::{BUS_NAME, DaemonProxy};
@@ -179,11 +183,10 @@ where
             Ok(()) => return Ok(OskBackend::GlassKeyDbus),
             Err(err) => errors.push(format!("glasskey dbus: {err}")),
         }
-    } else {
-        match glasskey_spawn() {
-            Ok(()) => return Ok(OskBackend::GlassKeySpawn),
-            Err(err) => errors.push(format!("glasskey spawn: {err}")),
-        }
+    }
+    match glasskey_spawn() {
+        Ok(()) => return Ok(OskBackend::GlassKeySpawn),
+        Err(err) => errors.push(format!("glasskey spawn: {err}")),
     }
     match fcitx().await {
         Ok(()) => return Ok(OskBackend::Fcitx5),
@@ -289,6 +292,44 @@ fn toggle_panel(exited: mpsc::UnboundedSender<Event>) {
     }
 }
 
+const OSK_DEBOUNCE: Duration = Duration::from_millis(300);
+
+/// Serializes OSK toggles and drops duplicate triggers within [`OSK_DEBOUNCE`].
+#[derive(Default)]
+struct OskGate {
+    in_flight: AtomicBool,
+    last_trigger: Mutex<Option<Instant>>,
+}
+
+struct OskPermit(Arc<OskGate>);
+
+impl Drop for OskPermit {
+    fn drop(&mut self) {
+        self.0.in_flight.store(false, Ordering::Release);
+    }
+}
+
+impl OskGate {
+    fn try_acquire(self: &Arc<Self>, now: Instant) -> Option<OskPermit> {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        let mut last = self.last_trigger.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|prev| now.saturating_duration_since(prev) < OSK_DEBOUNCE) {
+            drop(last);
+            self.in_flight.store(false, Ordering::Release);
+            return None;
+        }
+        *last = Some(now);
+        drop(last);
+        Some(OskPermit(Arc::clone(self)))
+    }
+}
+
 async fn arm(daemon: &DaemonProxy<'_>) {
     if let Err(error) = daemon.set_hotkey(true).await {
         eprintln!("deckpanel-agent: cannot watch the button: {error}");
@@ -323,16 +364,20 @@ async fn run() -> zbus::Result<()> {
     let (exited, exits) = mpsc::unbounded::<Event>();
 
     arm(&daemon).await;
+    let osk_gate = Arc::new(OskGate::default());
     let mut events = select_all([buttons.boxed(), daemon_restarts.boxed(), exits.boxed()]);
     while let Some(event) = events.next().await {
         match event {
             Event::Button => toggle_panel(exited.clone()),
             Event::Osk => {
-                thread::spawn(|| {
-                    if let Err(error) = zbus::block_on(toggle_virtual_keyboard()) {
-                        eprintln!("deckpanel-agent: cannot toggle virtual keyboard: {error}");
-                    }
-                });
+                if let Some(permit) = osk_gate.try_acquire(Instant::now()) {
+                    thread::spawn(move || {
+                        let _permit = permit;
+                        if let Err(error) = zbus::block_on(toggle_virtual_keyboard()) {
+                            eprintln!("deckpanel-agent: cannot toggle virtual keyboard: {error}");
+                        }
+                    });
+                }
             }
             Event::Rearm => arm(&daemon).await,
         }
@@ -699,11 +744,21 @@ mod tests {
         ));
         assert_eq!(picked, Ok(OskBackend::GlassKeySpawn));
 
-        // GlassKey D-Bus failure -> falls back to Fcitx5 without spawning duplicate.
+        // GlassKey owned but D-Bus toggle fails transiently -> tries spawn before fcitx/kwin.
         let picked = zbus::block_on(toggle_osk_with(
             true,
             || async { Err("dbus error".into()) },
-            || panic!("must not spawn when owned"),
+            || Ok(()),
+            || async { panic!("must not fall back to fcitx when spawn succeeds") },
+            || async { panic!("must not fall back to kwin when spawn succeeds") },
+        ));
+        assert_eq!(picked, Ok(OskBackend::GlassKeySpawn));
+
+        // GlassKey owned, D-Bus and spawn both fail -> falls back to Fcitx5.
+        let picked = zbus::block_on(toggle_osk_with(
+            true,
+            || async { Err("dbus error".into()) },
+            || Err("spawn failed".into()),
             || async { Ok(()) },
             || async { panic!("must not fall back to kwin") },
         ));
@@ -731,6 +786,30 @@ mod tests {
         assert!(err.contains("glasskey spawn: missing"));
         assert!(err.contains("fcitx5-osk: no fcitx"));
         assert!(err.contains("kwin: no kwin"));
+    }
+
+    #[test]
+    fn osk_gate_serializes_in_flight_and_debounces_triggers() {
+        let gate = Arc::new(OskGate::default());
+        let t0 = Instant::now();
+
+        let first = gate.try_acquire(t0);
+        assert!(first.is_some());
+
+        // Overlapping trigger is rejected even past the debounce window while in flight.
+        assert!(gate.try_acquire(t0 + Duration::from_secs(1)).is_none());
+
+        drop(first);
+
+        // Trigger inside the debounce window after an accepted trigger is rejected.
+        assert!(gate.try_acquire(t0 + Duration::from_millis(299)).is_none());
+
+        // Trigger at or past the debounce boundary succeeds.
+        let second = gate.try_acquire(t0 + OSK_DEBOUNCE);
+        assert!(second.is_some());
+        drop(second);
+
+        assert!(gate.try_acquire(t0 + OSK_DEBOUNCE + OSK_DEBOUNCE).is_some());
     }
 
     #[test]
