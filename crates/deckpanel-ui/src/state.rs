@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use deckpanel_core::{
+    RgbEffect,
     BatteryReading, BatteryStatus, FanMode, FirmwareOption, PowerLimit, Profile,
     RGB_PRESET_COLORS, Telemetry, Watts, default_fan_custom_points, enforce_fan_safety,
     fan_safety_floor, valid_battery_time_secs,
@@ -54,6 +55,7 @@ pub enum IoCommand {
         enabled: bool,
         color: u32,
         brightness: u8,
+        effect: u8,
     },
     SetFirmware(FirmwareOption, bool),
     SetInputMode(bool),
@@ -146,6 +148,7 @@ pub enum UiAction {
     NudgeGpuClock(i32),
     SetRgbEnabled(bool),
     SetRgbColor(u32),
+    SetRgbEffect(u8),
     SetRgbBrightness(u8),
     SetBootSound(bool),
     SetMcuPowersave(bool),
@@ -185,6 +188,7 @@ pub enum Row {
     FanMode,
     FanCurve,
     Rgb,
+    RgbEffect,
     RgbColor,
     RgbBrightness,
     BootSound,
@@ -238,6 +242,7 @@ struct PendingRgb {
     enabled: bool,
     color: u32,
     brightness: u8,
+    effect: u8,
     deadline: Instant,
 }
 
@@ -333,6 +338,7 @@ pub struct App {
     pub rgb_available: bool,
     pub rgb_enabled: bool,
     pub rgb_color: u32,
+    pub rgb_effect: u8,
     pub rgb_brightness: u8,
     pending_rgb: Option<PendingRgb>,
     pub boot_sound_supported: bool,
@@ -430,6 +436,7 @@ impl App {
             rgb_available: false,
             rgb_enabled: false,
             rgb_color: 0xFF_FF_FF,
+            rgb_effect: 0,
             rgb_brightness: 50,
             pending_rgb: None,
             boot_sound_supported: false,
@@ -509,7 +516,12 @@ impl App {
                     Row::Rgb,
                 ];
                 if self.rgb_available {
-                    rows.extend([Row::RgbColor, Row::RgbBrightness]);
+                    rows.push(Row::RgbEffect);
+                    // Rainbow and battery pick their own colors.
+                    if self.rgb_effect_uses_color() {
+                        rows.push(Row::RgbColor);
+                    }
+                    rows.push(Row::RgbBrightness);
                 }
                 rows.extend([Row::BootSound, Row::McuPowersave]);
                 rows.push(Row::Power);
@@ -540,6 +552,7 @@ impl App {
             Row::FanMode => 112.0,
             Row::FanCurve => 210.0,
             Row::Rgb => 88.0,
+            Row::RgbEffect => 130.0,
             Row::RgbColor => 112.0,
             Row::RgbBrightness => 100.0,
             Row::BootSound | Row::McuPowersave => 88.0,
@@ -821,6 +834,7 @@ impl App {
         } else if self.pending_rgb.is_none() {
             self.rgb_enabled = state.enabled;
             self.rgb_color = state.color & 0x00FF_FFFF;
+            self.rgb_effect = state.effect;
             self.rgb_brightness = state.brightness.clamp(1, 100);
         }
         let rows = self.row_list().len();
@@ -1229,7 +1243,26 @@ impl App {
             enabled: self.rgb_enabled,
             color: self.rgb_color,
             brightness: self.rgb_brightness,
+            effect: self.rgb_effect,
         }]
+    }
+
+    pub fn rgb_effect_uses_color(&self) -> bool {
+        RgbEffect::from_u8(self.rgb_effect).is_none_or(RgbEffect::uses_color)
+    }
+
+    fn set_rgb_effect(&mut self, effect: u8) -> Vec<IoCommand> {
+        if !self.require_rgb() || (self.rgb_effect == effect && self.pending_rgb.is_none()) {
+            return Vec::new();
+        }
+        self.rgb_effect = effect;
+        self.rgb_command()
+    }
+
+    fn cycle_rgb_effect(&mut self, delta: i32) -> Vec<IoCommand> {
+        let len = RgbEffect::ALL.len() as i32;
+        let next = (i32::from(self.rgb_effect) + delta).rem_euclid(len);
+        self.set_rgb_effect(next as u8)
     }
 
     fn set_rgb_enabled(&mut self, enabled: bool) -> Vec<IoCommand> {
@@ -1279,6 +1312,7 @@ impl App {
             enabled: self.rgb_enabled,
             color: self.rgb_color,
             brightness,
+            effect: self.rgb_effect,
             deadline: now + DEBOUNCE,
         });
         Vec::new()
@@ -1765,6 +1799,7 @@ impl App {
             UiAction::NudgeGpuClock(delta) => self.nudge_gpu_clock(delta, now),
             UiAction::SetRgbEnabled(enabled) => self.set_rgb_enabled(enabled),
             UiAction::SetRgbColor(color) => self.set_rgb_color(color),
+            UiAction::SetRgbEffect(effect) => self.set_rgb_effect(effect),
             UiAction::SetRgbBrightness(brightness) => self.set_rgb_brightness(brightness, now),
             UiAction::SetBootSound(enabled) => self.set_boot_sound(enabled),
             UiAction::SetMcuPowersave(enabled) => self.set_mcu_powersave(enabled),
@@ -1903,6 +1938,7 @@ impl App {
                 enabled: pending.enabled,
                 color: pending.color,
                 brightness: pending.brightness,
+                effect: pending.effect,
             });
         }
         commands
@@ -1926,6 +1962,7 @@ impl App {
                 enabled: pending.enabled,
                 color: pending.color,
                 brightness: pending.brightness,
+                effect: pending.effect,
             });
         }
         commands
@@ -2182,6 +2219,7 @@ impl App {
                 self.set_charge(percent)
             }
             Row::Rgb => self.set_rgb_enabled(delta > 0),
+            Row::RgbEffect => self.cycle_rgb_effect(delta),
             Row::RgbColor => self.cycle_rgb_color(delta),
             Row::RgbBrightness => self.nudge_rgb_brightness(delta * 5, now),
             Row::BootSound => self.set_boot_sound(delta > 0),
@@ -2257,6 +2295,7 @@ impl App {
                 self.set_charge(next)
             }
             Row::Rgb => self.set_rgb_enabled(!self.rgb_enabled),
+            Row::RgbEffect => self.cycle_rgb_effect(1),
             Row::RgbColor => self.cycle_rgb_color(1),
             Row::RgbBrightness => Vec::new(),
             Row::BootSound => self.set_boot_sound(!self.boot_sound),
@@ -2970,6 +3009,35 @@ mod tests {
     }
 
     #[test]
+    fn rgb_effect_cycles_and_hides_the_color_row_when_unused() {
+        let now = Instant::now();
+        let mut app = App::new();
+        app.daemon_online = true;
+        app.apply_rgb_state(RgbStateDto {
+            available: true,
+            enabled: true,
+            brightness: 50,
+            color: 0xFF_00_00,
+            effect: 1,
+        });
+        assert!(app.row_list().contains(&Row::RgbColor) || app.tab != Tab::System);
+        assert!(app.rgb_effect_uses_color());
+        assert_eq!(
+            app.handle_ui(UiAction::SetRgbEffect(3), now),
+            vec![IoCommand::SetRgb {
+                enabled: true,
+                color: 0xFF_00_00,
+                brightness: 50,
+                effect: 3,
+            }]
+        );
+        assert!(!app.rgb_effect_uses_color());
+        app.tab = Tab::System;
+        assert!(app.row_list().contains(&Row::RgbEffect));
+        assert!(!app.row_list().contains(&Row::RgbColor));
+    }
+
+    #[test]
     fn rgb_controls_only_work_when_led_is_available_and_debounce_brightness() {
         let mut app = online();
         let now = Instant::now();
@@ -2984,6 +3052,7 @@ mod tests {
             available: true,
             enabled: false,
             brightness: 50,
+            effect: 0,
             color: 0xFF_FF_FF,
         });
         assert!(app.row_list().contains(&Row::RgbColor));
@@ -2994,7 +3063,8 @@ mod tests {
             vec![IoCommand::SetRgb {
                 enabled: true,
                 color: 0xFF_FF_FF,
-                brightness: 50
+                brightness: 50,
+                effect: 0,
             }]
         );
         assert_eq!(
@@ -3002,7 +3072,8 @@ mod tests {
             vec![IoCommand::SetRgb {
                 enabled: true,
                 color: 0xFF_00_00,
-                brightness: 50
+                brightness: 50,
+                effect: 0,
             }]
         );
         assert!(app.handle_ui(UiAction::SetRgbBrightness(70), now).is_empty());
@@ -3011,6 +3082,7 @@ mod tests {
             available: true,
             enabled: true,
             brightness: 50,
+            effect: 0,
             color: 0xFF_00_00,
         });
         assert_eq!(app.rgb_brightness, 70);
@@ -3020,7 +3092,8 @@ mod tests {
             vec![IoCommand::SetRgb {
                 enabled: true,
                 color: 0xFF_00_00,
-                brightness: 70
+                brightness: 70,
+                effect: 0,
             }]
         );
         assert!(!app.pending_debounce());
@@ -3040,7 +3113,8 @@ mod tests {
             vec![IoCommand::SetRgb {
                 enabled: false,
                 color: 0xFF_00_00,
-                brightness: 75
+                brightness: 75,
+                effect: 0,
             }]
         );
 
@@ -3049,6 +3123,7 @@ mod tests {
             available: false,
             enabled: false,
             brightness: 50,
+            effect: 0,
             color: 0xFF_FF_FF,
         });
         assert!(!app.row_list().contains(&Row::RgbColor));

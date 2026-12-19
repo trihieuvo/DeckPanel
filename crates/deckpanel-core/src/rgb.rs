@@ -28,10 +28,59 @@ pub const RGB_PRESET_COLORS: [u32; 6] = [
     0x00_FF_00, // Xanh lá
     0x00_00_FF, // Xanh dương
     0x80_00_FF, // Tím
-    0xFF_80_00, // Cam
+    0xFF_80_00, // Vàng
 ];
 pub const RGB_DEFAULT_COLOR: u32 = 0xFF_FF_FF;
 pub const RGB_DEFAULT_BRIGHTNESS: u8 = 50;
+
+/// What the rings do. The number is the D-Bus value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RgbEffect {
+    #[default]
+    Static,
+    Breathing,
+    Cycle,
+    /// Solid color following the battery charge, see [`battery_color`].
+    Battery,
+}
+
+impl RgbEffect {
+    pub const ALL: [Self; 4] = [Self::Static, Self::Breathing, Self::Cycle, Self::Battery];
+
+    pub fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(value: u8) -> Option<Self> {
+        Self::ALL.get(usize::from(value)).copied()
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "tinh" => Some(Self::Static),
+            "tho" => Some(Self::Breathing),
+            "cau-vong" => Some(Self::Cycle),
+            "pin" => Some(Self::Battery),
+            _ => None,
+        }
+    }
+
+    /// Whether the chosen color has any effect.
+    pub fn uses_color(self) -> bool {
+        matches!(self, Self::Static | Self::Breathing)
+    }
+}
+
+/// Green above 50 %, yellow from 21 %, red at 20 % and below. An unknown charge
+/// counts as full. 0xFF8000 shows as yellow on these LEDs.
+pub fn battery_color(percent: Option<u8>) -> u32 {
+    match percent {
+        Some(0..=20) => 0xFF_00_00,
+        Some(21..=50) => 0xFF_80_00,
+        _ => 0x00_FF_00,
+    }
+}
 
 /// Saved RGB choice. `None` in [`crate::Config`] means the LED has never been
 /// touched by DeckPanel and must be left alone on boot/resume.
@@ -43,6 +92,8 @@ pub struct RgbConfig {
     pub color: u32,
     #[serde(default = "default_brightness")]
     pub brightness: u8,
+    #[serde(default)]
+    pub effect: RgbEffect,
 }
 
 fn default_enabled() -> bool {
@@ -63,6 +114,7 @@ impl Default for RgbConfig {
             enabled: true,
             color: RGB_DEFAULT_COLOR,
             brightness: RGB_DEFAULT_BRIGHTNESS,
+            effect: RgbEffect::Static,
         }
     }
 }
@@ -73,19 +125,25 @@ impl RgbConfig {
             enabled: self.enabled,
             color: self.color & 0x00FF_FFFF,
             brightness: self.brightness.clamp(1, 100),
+            effect: self.effect,
         }
     }
 }
 
-/// Packets for one solid color on all zones. The controller has only a few
-/// brightness levels, so the percentage scales the color instead.
-pub fn rgb_packets(config: &RgbConfig) -> [[u8; RGB_PACKET_LEN]; 5] {
+/// Packets for all zones. The controller has only a few brightness levels, so
+/// the percentage scales the color instead; the rainbow ignores colors and uses
+/// the levels. `battery` only matters for [`RgbEffect::Battery`].
+pub fn rgb_packets(config: &RgbConfig, battery: Option<u8>) -> [[u8; RGB_PACKET_LEN]; 5] {
     let config = config.sanitize();
-    let (level, color) = if config.enabled {
-        (3, config.color)
-    } else {
-        (0, 0)
+    let (level, color, mode) = match (config.enabled, config.effect) {
+        (false, _) => (0, 0, 0),
+        (true, RgbEffect::Static) => (3, config.color, 0),
+        (true, RgbEffect::Breathing) => (3, config.color, 1),
+        (true, RgbEffect::Cycle) => (1 + (config.brightness - 1) / 34, config.color, 2),
+        (true, RgbEffect::Battery) => (3, battery_color(battery), 0),
     };
+    // Medium speed; a solid color takes none.
+    let speed = if mode == 0 { 0 } else { 0xEB };
     let scale = |shift: u32| {
         (((color >> shift) & 0xFF) * u32::from(config.brightness) + 50) as u16 / 100
     };
@@ -101,10 +159,11 @@ pub fn rgb_packets(config: &RgbConfig) -> [[u8; RGB_PACKET_LEN]; 5] {
             0x5A,
             0xB3,
             0,
-            0,
+            mode,
             scale(16) as u8,
             scale(8) as u8,
             scale(0) as u8,
+            speed,
         ]),
         packet(&[0x5A, 0xB5]),
         packet(&[0x5A, 0xB4]),
@@ -135,7 +194,7 @@ pub fn parse_rgb_preset(name: &str) -> Option<u32> {
         "green" | "la" | "lá" | "xanh-la" | "xanh lá" => Some(0x00_FF_00),
         "blue" | "duong" | "dương" | "xanh-duong" | "xanh dương" => Some(0x00_00_FF),
         "purple" | "tim" | "tím" => Some(0x80_00_FF),
-        "orange" | "cam" => Some(0xFF_80_00),
+        "yellow" | "vang" | "vàng" | "orange" | "cam" => Some(0xFF_80_00),
         _ => parse_rgb_color(name),
     }
 }
@@ -172,7 +231,8 @@ impl Sysfs {
             .rgb_node()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "RGB hidraw not found"))?;
         let mut device = fs::OpenOptions::new().write(true).open(node)?;
-        for packet in rgb_packets(config) {
+        let battery = self.telemetry().battery_percent;
+        for packet in rgb_packets(config, battery) {
             // One write call is one HID report.
             device.write_all(&packet)?;
             thread::sleep(Duration::from_millis(20));
@@ -219,6 +279,7 @@ mod tests {
                 enabled: true,
                 color: 0xFF_80_00,
                 brightness: 50,
+                effect: RgbEffect::Static,
             })
             .unwrap();
         let sent = fs::read(root.join("dev/hidraw2")).unwrap();
@@ -238,7 +299,8 @@ mod tests {
             enabled: false,
             color: 0xFF_FF_FF,
             brightness: 100,
-        });
+            effect: RgbEffect::Cycle,
+        }, None);
         assert_eq!(off[1][4], 0);
         assert_eq!(&off[2][4..7], &[0, 0, 0]);
         let root = temp("missing");
@@ -252,6 +314,38 @@ mod tests {
     }
 
     #[test]
+    fn effects_choose_mode_color_and_level() {
+        let of = |effect, brightness, battery| {
+            let config = RgbConfig {
+                enabled: true,
+                color: 0x00_00_FF,
+                brightness,
+                effect,
+            };
+            let packets = rgb_packets(&config, battery);
+            let color = packets[2];
+            (packets[1][4], color[3], [color[4], color[5], color[6]], color[7])
+        };
+        assert_eq!(of(RgbEffect::Breathing, 100, None), (3, 1, [0, 0, 255], 0xEB));
+        for (percent, level) in [(1, 1), (34, 1), (35, 2), (68, 2), (69, 3), (100, 3)] {
+            assert_eq!(of(RgbEffect::Cycle, percent, None).0, level, "{percent}%");
+        }
+        assert_eq!(of(RgbEffect::Cycle, 100, None).1, 2);
+        for (charge, color) in [
+            (20, [255, 0, 0]),
+            (21, [255, 128, 0]),
+            (50, [255, 128, 0]),
+            (51, [0, 255, 0]),
+        ] {
+            assert_eq!(of(RgbEffect::Battery, 100, Some(charge)), (3, 0, color, 0));
+        }
+        for effect in RgbEffect::ALL {
+            assert_eq!(RgbEffect::from_u8(effect.to_u8()), Some(effect));
+        }
+        assert_eq!(RgbEffect::from_u8(4), None);
+    }
+
+    #[test]
     fn color_parsing() {
         assert_eq!(parse_rgb_color("#ff8000"), Some(0xFF_80_00));
         assert_eq!(parse_rgb_color("0x00FF00"), Some(0x00_FF_00));
@@ -259,6 +353,7 @@ mod tests {
         assert_eq!(parse_rgb_color("xyz"), None);
         assert_eq!(parse_rgb_color("12345"), None);
         assert_eq!(parse_rgb_preset("red"), Some(0xFF_00_00));
+        assert_eq!(parse_rgb_preset("vang"), Some(0xFF_80_00));
         assert_eq!(parse_rgb_preset("Tím"), Some(0x80_00_FF));
         assert_eq!(parse_rgb_preset("#010203"), Some(0x01_02_03));
     }

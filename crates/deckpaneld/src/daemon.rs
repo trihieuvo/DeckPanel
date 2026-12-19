@@ -196,12 +196,13 @@ impl DaemonInterface {
         enabled: bool,
         color: u32,
         brightness: u8,
+        effect: u8,
         #[zbus(header)] header: Header<'_>,
     ) -> zbus::fdo::Result<()> {
         let sender = sender_of(&header)?;
         Ok(self
             .service
-            .set_rgb(&sender, enabled, color, brightness)
+            .set_rgb(&sender, enabled, color, brightness, effect)
             .await?)
     }
 

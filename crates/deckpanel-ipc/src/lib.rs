@@ -117,6 +117,8 @@ pub struct RgbStateDto {
     pub brightness: u8,
     /// 0xRRGGBB applied to all zones.
     pub color: u32,
+    /// Index of the effect: static, breathing, rainbow, battery.
+    pub effect: u8,
 }
 
 /// InputPlumber input mode (gamepad vs mouse + keyboard).
@@ -237,7 +239,7 @@ pub trait Daemon {
 
     fn get_rgb_state(&self) -> zbus::Result<RgbStateDto>;
     /// `color` is 0xRRGGBB, `brightness` is 1..=100 %.
-    fn set_rgb(&self, enabled: bool, color: u32, brightness: u8) -> zbus::Result<()>;
+    fn set_rgb(&self, enabled: bool, color: u32, brightness: u8, effect: u8) -> zbus::Result<()>;
 
     fn get_firmware_state(&self) -> zbus::Result<FirmwareStateDto>;
     /// `option` is `boot_sound` or `mcu_powersave`.

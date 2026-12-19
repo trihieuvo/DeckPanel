@@ -182,6 +182,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         )),
         Box::pin(signals::watch_upower(service.clone(), conn.clone())),
         Box::pin(signals::watch_power_profiles(service.clone(), conn.clone())),
+        Box::pin(signals::watch_battery_rgb(service.clone())),
         Box::pin(signals::shutdown_signal()),
     ];
     select_all(tasks).await;

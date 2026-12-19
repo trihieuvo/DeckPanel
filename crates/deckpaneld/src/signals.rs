@@ -207,6 +207,20 @@ const INPUTPLUMBER_SETTLE: Duration = Duration::from_secs(2);
 const RESUME_SETTLE: Duration = Duration::from_millis(1500);
 
 /// Re-applies settings when systemd-logind reports resume.
+/// Keeps the battery light effect current. A minute is fine for a charge level,
+/// and the call does nothing unless that effect is selected.
+pub async fn watch_battery_rgb(service: Arc<Service>) {
+    loop {
+        sleep(Duration::from_secs(60)).await;
+        if service.is_resuming() {
+            continue;
+        }
+        if let Err(err) = service.refresh_battery_rgb().await {
+            eprintln!("deckpaneld: battery light update failed: {err}");
+        }
+    }
+}
+
 pub async fn watch_prepare_for_sleep(service: Arc<Service>, conn: Connection) {
     loop {
         if let Err(err) = watch_prepare_for_sleep_once(&service, &conn).await {

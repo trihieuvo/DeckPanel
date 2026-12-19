@@ -11,7 +11,7 @@ use std::{
 
 use deckpanel_core::{
     AcPolicyConfig, CHARGE_LIMIT_RANGE, Config, FanConfig, FanMode, FirmwareOption, Preset, Profile,
-    RGB_DEFAULT_BRIGHTNESS, RgbConfig, Sysfs, Watts, enforce_fan_safety,
+    RGB_DEFAULT_BRIGHTNESS, RgbConfig, RgbEffect, Sysfs, battery_color, Watts, enforce_fan_safety,
 };
 use deckpanel_ipc::{
     AcPolicyDto, FanStateDto, FirmwareStateDto, InhibitorDto, InputModeDto, LimitDto,
@@ -94,6 +94,8 @@ struct Inner {
     last_on_ac: Option<bool>,
     /// Saved previous InputPlumber state while mouse mode is active.
     input_mode: Option<SavedInputMode>,
+    /// Color last sent by the battery effect.
+    rgb_battery_color: u32,
 }
 
 pub struct Service {
@@ -152,6 +154,7 @@ impl Service {
                 config,
                 last_on_ac: None,
                 input_mode: None,
+                rgb_battery_color: 0,
             }),
             last_self_profile: StdMutex::new(None),
             profile_signal_window: PROFILE_SIGNAL_WINDOW,
@@ -521,6 +524,7 @@ impl Service {
                 .as_ref()
                 .map_or(RGB_DEFAULT_BRIGHTNESS, |rgb| rgb.brightness),
             color: configured.as_ref().map_or(0xFF_FF_FF, |rgb| rgb.color),
+            effect: configured.as_ref().map_or(0, |rgb| rgb.effect.to_u8()),
         })
     }
 
@@ -530,8 +534,12 @@ impl Service {
         enabled: bool,
         color: u32,
         brightness: u8,
+        effect: u8,
     ) -> Result<(), ServiceError> {
         self.authorize(sender).await?;
+        let effect = RgbEffect::from_u8(effect).ok_or_else(|| {
+            ServiceError::InvalidInput(format!("hiệu ứng đèn không hợp lệ: {effect}"))
+        })?;
         if !(1..=100).contains(&brightness) {
             return Err(ServiceError::InvalidInput(
                 "độ sáng RGB phải trong khoảng 1..=100".into(),
@@ -546,13 +554,38 @@ impl Service {
             enabled,
             color: color & 0x00FF_FFFF,
             brightness,
+            effect,
         }
         .sanitize();
         self.sysfs.set_rgb(&rgb).map_err(io_error)?;
+        inner.rgb_battery_color = self.rgb_battery_color();
         let mut config = inner.config.clone();
         config.rgb = Some(rgb);
         config.save(&self.config_path).map_err(io_error)?;
         inner.config = config;
+        Ok(())
+    }
+
+    fn rgb_battery_color(&self) -> u32 {
+        battery_color(self.sysfs.telemetry().battery_percent)
+    }
+
+    /// Called periodically: recolors the rings when the battery effect is on and
+    /// the charge moved into another band.
+    pub async fn refresh_battery_rgb(&self) -> io::Result<()> {
+        let _hardware = self.hardware.lock().await;
+        let mut inner = self.inner.lock().await;
+        let Some(rgb) = inner.config.rgb.clone() else {
+            return Ok(());
+        };
+        if !rgb.enabled || rgb.effect != RgbEffect::Battery || !self.sysfs.rgb_supported() {
+            return Ok(());
+        }
+        let color = self.rgb_battery_color();
+        if inner.rgb_battery_color != color {
+            self.sysfs.set_rgb(&rgb)?;
+            inner.rgb_battery_color = color;
+        }
         Ok(())
     }
 
@@ -2774,7 +2807,7 @@ mod tests {
         assert_eq!(initial.color, 0xFF_FF_FF);
         assert_eq!(initial.brightness, 50);
 
-        zbus::block_on(service.set_rgb(":1.1", true, 0xFF_00_00, 100)).unwrap();
+        zbus::block_on(service.set_rgb(":1.1", true, 0xFF_00_00, 100, 0)).unwrap();
         assert_eq!(sent_color(&env), (3, [255, 0, 0]));
         let state = zbus::block_on(service.get_rgb_state()).unwrap();
         assert!(state.enabled);
@@ -2785,7 +2818,8 @@ mod tests {
             Some(RgbConfig {
                 enabled: true,
                 color: 0xFF_00_00,
-                brightness: 100
+                brightness: 100,
+                effect: RgbEffect::Static,
             })
         );
 
@@ -2794,12 +2828,41 @@ mod tests {
         zbus::block_on(env.service().restore_all()).unwrap();
         assert_eq!(sent_color(&env), (3, [255, 0, 0]));
 
-        zbus::block_on(service.set_rgb(":1.1", false, 0x00_00_FF, 40)).unwrap();
+        zbus::block_on(service.set_rgb(":1.1", false, 0x00_00_FF, 40, 0)).unwrap();
         assert_eq!(sent_color(&env), (0, [0, 0, 0]));
         let state = zbus::block_on(service.get_rgb_state()).unwrap();
         assert!(!state.enabled);
         assert_eq!(state.brightness, 40);
         assert_eq!(state.color, 0x00_00_FF);
+    }
+
+    #[test]
+    fn battery_effect_recolors_only_when_the_band_changes() {
+        let env = Env::new();
+        let capacity = env._dir.path().join("class/power_supply/BAT0/capacity");
+        fs::create_dir_all(capacity.parent().unwrap()).unwrap();
+        fs::write(&capacity, "80\n").unwrap();
+        let service = env.service();
+        let device = env._dir.path().join("dev/hidraw2");
+
+        // Not the battery effect: the poll sends nothing.
+        zbus::block_on(service.set_rgb(":1.1", true, 0x00_00_FF, 100, 0)).unwrap();
+        fs::write(&device, "").unwrap();
+        zbus::block_on(service.refresh_battery_rgb()).unwrap();
+        assert!(fs::read(&device).unwrap().is_empty());
+
+        zbus::block_on(service.set_rgb(":1.1", true, 0x00_00_FF, 100, 3)).unwrap();
+        assert_eq!(sent_color(&env), (3, [0, 255, 0]));
+        fs::write(&device, "").unwrap();
+        fs::write(&capacity, "60\n").unwrap();
+        zbus::block_on(service.refresh_battery_rgb()).unwrap();
+        assert!(fs::read(&device).unwrap().is_empty());
+
+        fs::write(&capacity, "15\n").unwrap();
+        zbus::block_on(service.refresh_battery_rgb()).unwrap();
+        assert_eq!(sent_color(&env), (3, [255, 0, 0]));
+        assert_eq!(zbus::block_on(service.get_rgb_state()).unwrap().effect, 3);
+        assert!(zbus::block_on(service.set_rgb(":1.1", true, 0, 50, 4)).is_err());
     }
 
     #[test]
@@ -2815,7 +2878,7 @@ mod tests {
         let service = env.service();
         for brightness in [0, 101] {
             assert!(matches!(
-                zbus::block_on(service.set_rgb(":1.1", true, 0xFF_00_00, brightness)),
+                zbus::block_on(service.set_rgb(":1.1", true, 0xFF_00_00, brightness, 0)),
                 Err(ServiceError::InvalidInput(_))
             ));
         }
@@ -2823,14 +2886,14 @@ mod tests {
         let state = zbus::block_on(service.get_rgb_state()).unwrap();
         assert!(!state.available);
         assert!(matches!(
-            zbus::block_on(service.set_rgb(":1.1", true, 0xFF_00_00, 50)),
+            zbus::block_on(service.set_rgb(":1.1", true, 0xFF_00_00, 50, 0)),
             Err(ServiceError::InvalidInput(_))
         ));
 
         let mut env = Env::new();
         env.allow = false;
         assert_eq!(
-            zbus::block_on(env.service().set_rgb(":1.9", true, 0xFF_00_00, 50)).unwrap_err(),
+            zbus::block_on(env.service().set_rgb(":1.9", true, 0xFF_00_00, 50, 0)).unwrap_err(),
             ServiceError::Denied
         );
     }

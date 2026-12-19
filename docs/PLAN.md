@@ -44,9 +44,11 @@ Armoury Crate (bấm ngắn, InputPlumber gọi là `QuickAccess`) mở và đó
 
 ## Để sau
 
-- Hiệu ứng RGB theo từng vùng (hiện là một màu cho cả 4 vùng) và hẹn giờ tắt đèn.
-- Chọn target/profile InputPlumber khác cho từng game hoặc lưu chế độ theo ứng dụng.
-- Mở rộng xoay màn hình cho màn ngoài và phản chiếu nếu cách ly được rủi ro modeset.
+- Tự đổi preset và chế độ tay cầm theo game đang chạy: chủ máy chưa cần (19/12/2026),
+  muốn được nhắc lại sau này.
+- Màu đèn riêng từng bên và hẹn giờ tắt đèn.
+- Xoay màn hình ngoài.
+- Game Mode của Steam (cần plugin Decky riêng): chủ máy hiện không cần.
 
 ## Đã thử trên máy thật (19/12/2026)
 

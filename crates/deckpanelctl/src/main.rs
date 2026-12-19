@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use deckpanel_core::{
-    CHARGE_LIMIT_RANGE, FAN_TEMPS, FanMode, FirmwareOption, Profile, Sysfs, parse_rgb_preset,
+    CHARGE_LIMIT_RANGE, FAN_TEMPS, FanMode, FirmwareOption, Profile, Sysfs, parse_rgb_preset, RgbEffect,
 };
 use deckpanel_ipc::{
     AcPolicyDto, DaemonProxy, FanStateDto, FirmwareStateDto, InputModeDto, PresetDto,
@@ -36,7 +36,8 @@ Lệnh:
   gpu-clock <auto|MHz>                            Tự động hoặc khoá xung (MHz)
   rgb                                             Xem đèn RGB
   rgb <on|off>                                    Bật/tắt đèn RGB
-  rgb color <tên|RRGGBB>                          Đổi màu (trang, do, xanh-la, xanh-duong, tim, cam)
+  rgb color <tên|RRGGBB>                          Đổi màu (trang, do, xanh-la, xanh-duong, tim, vang)
+  rgb effect <tinh|tho|cau-vong|pin>              Hiệu ứng (pin: màu theo % pin)
   rgb brightness <1-100>                          Đặt độ sáng RGB (%)
   firmware                                        Xem công tắc firmware
   firmware <boot-sound|mcu-powersave> <on|off>    Bật/tắt tuỳ chọn firmware
@@ -92,6 +93,7 @@ enum RgbCommand {
     Show,
     Enabled(bool),
     Color(u32),
+    Effect(RgbEffect),
     Brightness(u8),
 }
 
@@ -328,6 +330,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 [_] => RgbCommand::Show,
                 [_, value] if value == "on" => RgbCommand::Enabled(true),
                 [_, value] if value == "off" => RgbCommand::Enabled(false),
+                [_, sub, value] if sub == "effect" => RgbCommand::Effect(
+                    RgbEffect::parse(value)
+                        .ok_or_else(|| format!("hiệu ứng RGB không hợp lệ: {value}"))?,
+                ),
                 [_, sub, value] if sub == "color" => RgbCommand::Color(
                     parse_rgb_preset(value)
                         .ok_or_else(|| format!("màu RGB không hợp lệ: {value}"))?,
@@ -343,7 +349,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 }
                 _ => {
                     return Err(
-                        "cách dùng: rgb [on|off|color <tên|RRGGBB>|brightness <1-100>]".to_owned(),
+                        "cách dùng: rgb [on|off|color <tên|RRGGBB>|effect <tinh|tho|cau-vong|pin>|brightness <1-100>]".to_owned(),
                     );
                 }
             };
@@ -549,6 +555,13 @@ fn print_rgb_state(state: &RgbStateDto) {
     println!("RGB: {}", if state.enabled { "bật" } else { "tắt" });
     println!("Màu RGB: #{:06X}", state.color & 0x00FF_FFFF);
     println!("Độ sáng RGB: {}%", state.brightness);
+    let effect = match RgbEffect::from_u8(state.effect) {
+        Some(RgbEffect::Breathing) => "thở",
+        Some(RgbEffect::Cycle) => "cầu vồng",
+        Some(RgbEffect::Battery) => "theo % pin",
+        _ => "tĩnh",
+    };
+    println!("Hiệu ứng RGB: {effect}");
 }
 
 fn print_firmware_state(state: &FirmwareStateDto) {
@@ -788,10 +801,21 @@ async fn run(cli: &Cli) -> Result<(), String> {
                     .await
                     .map_err(|e| format!("không đọc được trạng thái RGB: {}", one_line(e)))?;
                 proxy
-                    .set_rgb(*enabled, state.color, state.brightness)
+                    .set_rgb(*enabled, state.color, state.brightness, state.effect)
                     .await
                     .map_err(|e| format!("không đặt được đèn RGB: {}", one_line(e)))?;
                 println!("RGB: {}", if *enabled { "bật" } else { "tắt" });
+            }
+            RgbCommand::Effect(effect) => {
+                let state = proxy
+                    .get_rgb_state()
+                    .await
+                    .map_err(|e| format!("không đọc được trạng thái RGB: {}", one_line(e)))?;
+                proxy
+                    .set_rgb(state.enabled, state.color, state.brightness, effect.to_u8())
+                    .await
+                    .map_err(|e| format!("không đặt được hiệu ứng RGB: {}", one_line(e)))?;
+                println!("Đã đổi hiệu ứng RGB");
             }
             RgbCommand::Color(color) => {
                 let state = proxy
@@ -799,7 +823,7 @@ async fn run(cli: &Cli) -> Result<(), String> {
                     .await
                     .map_err(|e| format!("không đọc được trạng thái RGB: {}", one_line(e)))?;
                 proxy
-                    .set_rgb(state.enabled, *color, state.brightness)
+                    .set_rgb(state.enabled, *color, state.brightness, state.effect)
                     .await
                     .map_err(|e| format!("không đặt được màu RGB: {}", one_line(e)))?;
                 println!("Màu RGB: #{color:06X}");
@@ -810,7 +834,7 @@ async fn run(cli: &Cli) -> Result<(), String> {
                     .await
                     .map_err(|e| format!("không đọc được trạng thái RGB: {}", one_line(e)))?;
                 proxy
-                    .set_rgb(state.enabled, state.color, *percent)
+                    .set_rgb(state.enabled, state.color, *percent, state.effect)
                     .await
                     .map_err(|e| format!("không đặt được độ sáng RGB: {}", one_line(e)))?;
                 println!("Độ sáng RGB: {percent}%");
@@ -1101,6 +1125,11 @@ mod tests {
             ok(&["rgb", "brightness", "75"]).command,
             Command::Rgb(RgbCommand::Brightness(75))
         );
+        assert_eq!(
+            ok(&["rgb", "effect", "pin"]).command,
+            Command::Rgb(RgbCommand::Effect(RgbEffect::Battery))
+        );
+        assert!(parse(&["rgb", "effect", "disco"]).is_err());
         assert!(parse(&["rgb", "maybe"]).is_err());
         assert!(parse(&["rgb", "color", "nope"]).is_err());
         assert!(parse(&["rgb", "brightness", "0"]).is_err());

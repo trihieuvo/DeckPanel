@@ -1619,7 +1619,7 @@ fn rgb_color_label(color: u32) -> &'static str {
         0x00_FF_00 => "Xanh lá",
         0x00_00_FF => "Xanh dương",
         0x80_00_FF => "Tím",
-        0xFF_80_00 => "Cam",
+        0xFF_80_00 => "Vàng",
         _ => "Màu",
     }
 }
@@ -1663,6 +1663,50 @@ fn rgb_section(app: &App) -> El<'_> {
         .into()
     };
     card(content, highlighted)
+}
+
+fn rgb_effect_section(app: &App) -> El<'_> {
+    const LABELS: [&str; 4] = ["Tĩnh", "Thở", "Cầu vồng", "Theo % pin"];
+    let highlighted = app.current_row() == StateRow::RgbEffect;
+    let enabled = app.daemon_online && app.rgb_available;
+    let mut rows: Vec<El<'_>> = Vec::new();
+    for (index, pair) in LABELS.chunks(2).enumerate() {
+        let buttons: Vec<El<'_>> = pair
+            .iter()
+            .enumerate()
+            .map(|(offset, label)| {
+                let effect = (index * 2 + offset) as u8;
+                action_button_sized(
+                    *label,
+                    Message::Ui(UiAction::SetRgbEffect(effect)),
+                    if app.rgb_effect == effect {
+                        ButtonKind::Selected
+                    } else {
+                        ButtonKind::Secondary
+                    },
+                    enabled,
+                    Length::Fill,
+                    14.0,
+                    [8.0, 4.0],
+                )
+                .into()
+            })
+            .collect();
+        rows.push(row(buttons).spacing(8).width(Length::Fill).into());
+    }
+    let mut content = column![
+        text("Hiệu ứng đèn").size(16).color(MUTED_COLOR),
+        column(rows).spacing(8),
+    ]
+    .spacing(8);
+    if app.rgb_effect == 3 {
+        content = content.push(
+            text("Xanh trên 50% • Vàng 21–50% • Đỏ từ 20%")
+                .size(13)
+                .color(MUTED_COLOR),
+        );
+    }
+    card(El::from(content), highlighted)
 }
 
 fn rgb_color_section(app: &App) -> El<'_> {
@@ -2236,7 +2280,10 @@ pub fn view(ui: &Ui) -> El<'_> {
             items.push(screen_section(app));
             items.push(rgb_section(app));
             if app.rgb_available {
-                items.push(rgb_color_section(app));
+                items.push(rgb_effect_section(app));
+                if app.rgb_effect_uses_color() {
+                    items.push(rgb_color_section(app));
+                }
                 items.push(rgb_brightness_section(app));
             }
             items.push(boot_sound_section(app));
