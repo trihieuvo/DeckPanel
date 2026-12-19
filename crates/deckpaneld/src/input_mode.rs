@@ -234,29 +234,13 @@ pub fn ensure_custom_profile(path: &Path) -> io::Result<()> {
     result
 }
 
-/// Extracts the target device id (`gamepad`, `mouse`, ...) from a target path.
-pub fn target_id_from_path(path: &str) -> Option<String> {
-    let rest = path.rsplit('/').next()?;
-    let id = rest.trim_end_matches(|c: char| c.is_ascii_digit());
-    if id.is_empty() {
-        None
-    } else {
-        Some(id.to_owned())
-    }
-}
-
-pub fn target_ids_from_paths(paths: &[String]) -> Vec<String> {
-    let mut ids: Vec<String> = Vec::new();
-    for path in paths {
-        let Some(id) = target_id_from_path(path) else {
-            continue;
-        };
-        if id == "dbus" || ids.contains(&id) {
-            continue;
-        }
-        ids.push(id);
-    }
-    ids
+#[zbus::proxy(
+    interface = "org.shadowblip.Input.Target",
+    default_service = "org.shadowblip.InputPlumber"
+)]
+trait Target {
+    #[zbus(property)]
+    fn device_type(&self) -> zbus::Result<String>;
 }
 
 #[zbus::proxy(
@@ -265,8 +249,9 @@ pub fn target_ids_from_paths(paths: &[String]) -> Vec<String> {
     default_path = "/org/shadowblip/InputPlumber/CompositeDevice0"
 )]
 trait CompositeDevice {
+    // Signature is `as` (strings holding object paths), not `ao`.
     #[zbus(property)]
-    fn target_devices(&self) -> zbus::Result<Vec<zbus::OwnedObjectPath>>;
+    fn target_devices(&self) -> zbus::Result<Vec<String>>;
     #[zbus(property)]
     fn profile_path(&self) -> zbus::Result<String>;
 
@@ -303,8 +288,25 @@ impl InputModeBackend for InputPlumberModeBackend {
             let proxy = self.proxy().await.map_err(ip_error)?;
             let targets = proxy.target_devices().await.map_err(ip_error)?;
             let profile_path = proxy.profile_path().await.map_err(ip_error)?;
+            // The object name (`gamepad1`) does not say which gamepad is
+            // emulated; only `DeviceType` does.
+            let mut target_ids = Vec::new();
+            for path in targets {
+                let id = TargetProxy::builder(&self.conn)
+                    .path(path)
+                    .cache_properties(zbus::proxy::CacheProperties::No)
+                    .build()
+                    .await
+                    .map_err(ip_error)?
+                    .device_type()
+                    .await
+                    .map_err(ip_error)?;
+                if id != "dbus" && !target_ids.contains(&id) {
+                    target_ids.push(id);
+                }
+            }
             Ok(InputModeSnapshot {
-                target_paths: targets.into_iter().map(|path| path.to_string()).collect(),
+                target_ids,
                 profile_path,
             })
         })
@@ -382,24 +384,4 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn derives_target_ids_from_object_paths() {
-        assert_eq!(
-            target_id_from_path("/org/shadowblip/InputPlumber/devices/target/gamepad1").as_deref(),
-            Some("gamepad")
-        );
-        assert_eq!(
-            target_id_from_path("/org/shadowblip/InputPlumber/devices/target/mouse0").as_deref(),
-            Some("mouse")
-        );
-        assert_eq!(
-            target_ids_from_paths(&[
-                "/org/shadowblip/InputPlumber/devices/target/gamepad1".into(),
-                "/org/shadowblip/InputPlumber/devices/target/dbus0".into(),
-                "/org/shadowblip/InputPlumber/devices/target/mouse0".into(),
-            ]),
-            vec!["gamepad".to_owned(), "mouse".to_owned()]
-        );
-        assert!(target_id_from_path("/").is_none());
-    }
 }

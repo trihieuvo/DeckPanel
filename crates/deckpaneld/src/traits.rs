@@ -35,8 +35,8 @@ pub trait PowerBackend: Send + Sync {
 /// Snapshot of InputPlumber's current composite device state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputModeSnapshot {
-    /// Target object paths, e.g. `/org/.../target/gamepad1`.
-    pub target_paths: Vec<String>,
+    /// Emulated device types, e.g. `deck-uhid`, without the `dbus` target.
+    pub target_ids: Vec<String>,
     pub profile_path: String,
 }
 

@@ -23,7 +23,7 @@ use futures_util::lock::Mutex;
 use crate::{
     input_mode::{
         CUSTOM_PROFILE_FILENAME, DEFAULT_PROFILE, DEFAULT_TARGETS, MOUSE_TARGETS,
-        ensure_custom_profile, target_ids_from_paths,
+        ensure_custom_profile,
     },
     signals::sleep,
     traits::{Authorizer, InputModeBackend, InterceptBackend, PowerBackend, ProfileBackend},
@@ -813,6 +813,9 @@ impl Service {
     pub async fn get_input_mode(&self) -> Result<InputModeDto, ServiceError> {
         let _hardware = self.hardware.lock().await;
         let live = self.input_mode.read_state().await;
+        if let Err(err) = &live {
+            eprintln!("deckpaneld: cannot read InputPlumber state: {err}");
+        }
         let active = self.inner.lock().await.input_mode.is_some();
         let available = live.is_ok();
         Ok(InputModeDto {
@@ -829,6 +832,10 @@ impl Service {
         self.custom_profile_path.to_string_lossy().into_owned()
     }
 
+    fn saved_state_path(&self) -> std::path::PathBuf {
+        self.custom_profile_path.with_extension("saved")
+    }
+
     fn mouse_targets() -> Vec<String> {
         MOUSE_TARGETS.iter().map(|name| (*name).to_owned()).collect()
     }
@@ -843,13 +850,10 @@ impl Service {
             .await
             .map_err(|e| format!("không đọc được InputPlumber: {e}"))?;
         let saved = SavedInputMode {
-            target_ids: {
-                let ids = target_ids_from_paths(&original.target_paths);
-                if ids.is_empty() {
-                    DEFAULT_TARGETS.iter().map(|id| (*id).to_owned()).collect()
-                } else {
-                    ids
-                }
+            target_ids: if original.target_ids.is_empty() {
+                DEFAULT_TARGETS.iter().map(|id| (*id).to_owned()).collect()
+            } else {
+                original.target_ids.clone()
             },
             profile_path: if original.profile_path.trim().is_empty() {
                 DEFAULT_PROFILE.to_owned()
@@ -859,6 +863,12 @@ impl Service {
         };
         let custom_path = self.custom_profile_string();
         let mouse_targets = Self::mouse_targets();
+        // Survives a daemon crash, so the next start restores the same gamepad.
+        std::fs::write(
+            self.saved_state_path(),
+            format!("{}\n{}\n", saved.profile_path, saved.target_ids.join(",")),
+        )
+        .map_err(|e| format!("không lưu được chế độ cũ: {e}"))?;
 
         let mut failure: Option<String> = None;
         if let Err(err) = self.input_mode.load_profile_path(&custom_path).await {
@@ -920,6 +930,7 @@ impl Service {
             errors.push(format!("target cũ: {err}"));
         }
         if errors.is_empty() {
+            let _ = std::fs::remove_file(self.saved_state_path());
             inner.input_mode = None;
             Ok(())
         } else {
@@ -946,19 +957,26 @@ impl Service {
         if live.profile_path != custom_path {
             return Ok(());
         }
+        let stored = std::fs::read_to_string(self.saved_state_path()).unwrap_or_default();
+        let mut lines = stored.lines();
+        let profile = lines.next().filter(|p| !p.is_empty()).unwrap_or(DEFAULT_PROFILE);
+        let targets: Vec<String> = match lines.next().filter(|ids| !ids.is_empty()) {
+            Some(ids) => ids.split(',').map(str::to_owned).collect(),
+            None => DEFAULT_TARGETS.iter().map(|id| (*id).to_owned()).collect(),
+        };
         let mut errors = Vec::new();
         if let Err(err) = self
             .input_mode
-            .load_profile_path(DEFAULT_PROFILE)
+            .load_profile_path(profile)
             .await
         {
             errors.push(format!("hồ sơ mặc định: {err}"));
         }
-        let targets: Vec<String> = DEFAULT_TARGETS.iter().map(|id| (*id).to_owned()).collect();
         if let Err(err) = self.input_mode.set_target_devices(&targets).await {
             errors.push(format!("target mặc định: {err}"));
         }
         if errors.is_empty() {
+            let _ = std::fs::remove_file(self.saved_state_path());
             Ok(())
         } else {
             Err(errors.join("; "))
@@ -1594,16 +1612,7 @@ mod tests {
                 if fail_target.lock().unwrap().as_deref() == Some(joined.as_str()) {
                     return Err(io::Error::other("set targets failed"));
                 }
-                state.lock().unwrap().target_paths = devices
-                    .iter()
-                    .enumerate()
-                    .map(|(index, device)| {
-                        format!(
-                            "/org/shadowblip/InputPlumber/devices/target/{device}{}",
-                            index + 1
-                        )
-                    })
-                    .collect();
+                state.lock().unwrap().target_ids = devices;
                 Ok(())
             })
         }
@@ -1669,8 +1678,8 @@ mod tests {
                 power_calls: Arc::new(StdMutex::new(Vec::new())),
                 armed: Arc::new(StdMutex::new(0)),
                 input_mode_state: Arc::new(StdMutex::new(InputModeSnapshot {
-                    target_paths: vec![
-                        "/org/shadowblip/InputPlumber/devices/target/gamepad1".into(),
+                    target_ids: vec![
+                        "gamepad".into(),
                     ],
                     profile_path: "/usr/share/inputplumber/profiles/default.yaml".into(),
                 })),
@@ -3007,9 +3016,9 @@ mod tests {
         let env = Env::new();
         // Custom pre-existing InputPlumber state must be remembered exactly.
         *env.input_mode_state.lock().unwrap() = InputModeSnapshot {
-            target_paths: vec![
-                "/org/shadowblip/InputPlumber/devices/target/xbox-elite1".into(),
-                "/org/shadowblip/InputPlumber/devices/target/mouse0".into(),
+            target_ids: vec![
+                "xbox-elite".into(),
+                "mouse".into(),
             ],
             profile_path: "/usr/share/inputplumber/profiles/custom.yaml".into(),
         };
@@ -3055,6 +3064,20 @@ mod tests {
     }
 
     #[test]
+    fn restart_in_mouse_mode_restores_the_saved_gamepad_type() {
+        let env = Env::new();
+        env.input_mode_state.lock().unwrap().target_ids = vec!["deck-uhid".into()];
+        let first = env.service();
+        zbus::block_on(first.set_hotkey(":agent", true)).unwrap();
+        zbus::block_on(first.set_input_mode(":1.1", "mouse")).unwrap();
+        drop(first); // crash: no shutdown
+
+        zbus::block_on(env.service().reset_input_mode_on_startup()).unwrap();
+        assert_eq!(env.input_mode_state.lock().unwrap().target_ids, ["deck-uhid"]);
+        assert!(!env.custom_profile_path().with_extension("saved").exists());
+    }
+
+    #[test]
     fn mouse_mode_without_agent_is_refused() {
         let env = Env::new();
         let service = env.service();
@@ -3085,8 +3108,8 @@ mod tests {
             "/usr/share/inputplumber/profiles/default.yaml"
         );
         assert_eq!(
-            env.input_mode_state.lock().unwrap().target_paths,
-            vec!["/org/shadowblip/InputPlumber/devices/target/gamepad1".to_owned()]
+            env.input_mode_state.lock().unwrap().target_ids,
+            vec!["gamepad".to_owned()]
         );
         let calls = env.input_mode_calls.lock().unwrap();
         let custom_path = env.custom_profile_path().to_string_lossy().into_owned();
@@ -3147,8 +3170,8 @@ mod tests {
             "/usr/share/inputplumber/profiles/default.yaml"
         );
         assert_eq!(
-            env.input_mode_state.lock().unwrap().target_paths,
-            vec!["/org/shadowblip/InputPlumber/devices/target/gamepad1".to_owned()]
+            env.input_mode_state.lock().unwrap().target_ids,
+            vec!["gamepad".to_owned()]
         );
 
         // Resume/reset returns to the saved original state.
@@ -3166,9 +3189,9 @@ mod tests {
         let env = Env::new();
         let custom_path = env.custom_profile_path().to_string_lossy().into_owned();
         *env.input_mode_state.lock().unwrap() = InputModeSnapshot {
-            target_paths: vec![
-                "/org/shadowblip/InputPlumber/devices/target/mouse0".into(),
-                "/org/shadowblip/InputPlumber/devices/target/keyboard0".into(),
+            target_ids: vec![
+                "mouse".into(),
+                "keyboard".into(),
             ],
             profile_path: custom_path,
         };
@@ -3179,8 +3202,8 @@ mod tests {
             "/usr/share/inputplumber/profiles/default.yaml"
         );
         assert_eq!(
-            env.input_mode_state.lock().unwrap().target_paths,
-            vec!["/org/shadowblip/InputPlumber/devices/target/gamepad1".to_owned()]
+            env.input_mode_state.lock().unwrap().target_ids,
+            vec!["gamepad".to_owned()]
         );
     }
 
@@ -3201,10 +3224,10 @@ mod tests {
             custom_path
         );
         assert_eq!(
-            env.input_mode_state.lock().unwrap().target_paths,
+            env.input_mode_state.lock().unwrap().target_ids,
             vec![
-                "/org/shadowblip/InputPlumber/devices/target/mouse1".to_owned(),
-                "/org/shadowblip/InputPlumber/devices/target/keyboard2".to_owned(),
+                "mouse".to_owned(),
+                "keyboard".to_owned(),
             ]
         );
         assert_eq!(
