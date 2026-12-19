@@ -18,10 +18,22 @@ pub struct RunConfig {
     pub quick: Mutex<Option<QuickHandle>>,
 }
 
+pub const DEFAULT_SYSFS_ROOT: &str = "/sys";
+
 /// The UI never sends power actions to a daemon when a fake sysfs root is
 /// selected without `--session-bus`; that combination could reach real logind.
 pub fn power_actions_allowed(use_session_bus: bool, sysfs_root: &Path) -> bool {
-    use_session_bus || sysfs_root == Path::new("/sys")
+    use_session_bus || sysfs_root == Path::new(DEFAULT_SYSFS_ROOT)
+}
+
+/// Stops the quick worker and waits for it so no `pactl` helper is left behind.
+pub fn shutdown_quick() {
+    if let Some(config) = try_get()
+        && let Ok(mut slot) = config.quick.lock()
+        && let Some(quick) = slot.take()
+    {
+        quick.shutdown();
+    }
 }
 
 pub fn try_get() -> Option<&'static RunConfig> {

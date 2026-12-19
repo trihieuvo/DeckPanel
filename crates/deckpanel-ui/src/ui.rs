@@ -68,16 +68,19 @@ impl Ui {
 
 impl Drop for Ui {
     fn drop(&mut self) {
+        // Never block surface teardown; `main` waits for the quick worker to
+        // stop before the process exits.
         if let Some(io) = &self.io {
             if !self.shutdown_sent {
                 io.send(IoCommand::Shutdown);
             }
-            io.shutdown_quick();
+            io.request_quick_shutdown();
         } else {
+            // Keep the handle in the runtime slot so `main` can wait for it.
             let quick = runtime::try_get()
-                .and_then(|config| config.quick.lock().ok().and_then(|mut slot| slot.take()));
+                .and_then(|config| config.quick.lock().ok().and_then(|slot| slot.clone()));
             if let Some(quick) = quick {
-                quick.shutdown();
+                quick.request_shutdown();
             }
         }
     }
@@ -168,20 +171,27 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
             apply_commands(ui, commands)
         }
         Message::PowerInhibitors {
+            request_id,
             inhibitors,
             pacman_locked,
         } => {
-            ui.app.apply_power_inhibitors(inhibitors, pacman_locked);
+            ui.app
+                .apply_power_inhibitors(request_id, inhibitors, pacman_locked, now);
+            Task::none()
+        }
+        Message::PowerInhibitorError { request_id, error } => {
+            ui.app.set_power_inhibitor_error(request_id, error, now);
             Task::none()
         }
         Message::PowerDone => {
-            let commands = ui.app.request_close();
-            apply_commands(ui, commands)
+            ui.app.power_done();
+            fast_close(ui)
         }
         Message::PowerError(error) => {
             ui.app.set_power_error(error);
             Task::none()
         }
+        Message::SystemSleep => fast_close(ui),
         Message::RemoteClose => {
             let commands = ui.app.request_close();
             apply_commands(ui, commands)
@@ -235,6 +245,14 @@ fn maybe_exit(ui: &Ui) -> Task<Message> {
     }
 }
 
+/// Closes the panel surface right away (suspend or successful power action)
+/// without waiting for daemon/quick shutdown handshakes; `main` reaps helpers.
+fn fast_close(ui: &mut Ui) -> Task<Message> {
+    let commands = ui.app.request_close();
+    let _ = apply_commands(ui, commands);
+    iced::exit()
+}
+
 fn apply_commands(ui: &mut Ui, commands: Vec<IoCommand>) -> Task<Message> {
     let mut exit_now = false;
     for command in commands {
@@ -253,7 +271,7 @@ fn apply_commands(ui: &mut Ui, commands: Vec<IoCommand>) -> Task<Message> {
                     // The daemon releases intercept and the quick worker flushes
                     // its final brightness/volume write before the app exits.
                     io.send(IoCommand::Shutdown);
-                    io.shutdown_quick();
+                    io.request_quick_shutdown();
                 } else {
                     exit_now = true;
                 }
@@ -1041,7 +1059,7 @@ fn power_label(action: PowerAction) -> &'static str {
 
 fn power_section(app: &App) -> El<'_> {
     let highlighted = app.current_row() == StateRow::Power;
-    let enabled = app.daemon_online && app.power_allowed;
+    let enabled = app.daemon_online && app.power_allowed && !app.power_busy;
     let buttons: Vec<El<'_>> = PowerAction::ALL
         .into_iter()
         .map(|action| {
@@ -1065,6 +1083,12 @@ fn power_section(app: &App) -> El<'_> {
         section_title("Nguồn", power_label(app.power_choice).to_owned()),
         row(buttons).spacing(8).width(Length::Fill).into(),
     ];
+    if let Some(error) = &app.power_error {
+        body.push(status_banner(
+            format!("Không thể thực hiện lệnh nguồn: {error}"),
+            Color::from_rgb8(66, 28, 28),
+        ));
+    }
     if let Some(action) = app.power_confirmation(now) {
         body.push(
             text(format!("Bấm lần nữa để {}", power_label(action)))
@@ -1163,13 +1187,6 @@ pub fn view(ui: &Ui) -> El<'_> {
     if let Some(notice) = &app.notice {
         items.push(status_banner(notice.clone(), WARN_BG));
     }
-    if let Some(error) = &app.power_error {
-        items.push(status_banner(
-            format!("Không thể thực hiện lệnh nguồn: {error}"),
-            Color::from_rgb8(66, 28, 28),
-        ));
-    }
-
     items.push(brightness_section(app));
     items.push(volume_section(app));
     items.push(wifi_section(app));
@@ -1265,9 +1282,18 @@ mod tests {
     }
 
     #[test]
-    fn power_done_closes_the_panel() {
+    fn power_done_closes_the_panel_and_clears_busy() {
         let mut ui = Ui::new();
+        ui.app.power_busy = true;
         let _ = update(&mut ui, Message::PowerDone);
+        assert!(ui.app.closing);
+        assert!(!ui.app.power_busy);
+    }
+
+    #[test]
+    fn system_sleep_closes_the_panel_immediately() {
+        let mut ui = Ui::new();
+        let _ = update(&mut ui, Message::SystemSleep);
         assert!(ui.app.closing);
     }
 }

@@ -17,10 +17,12 @@ pub const DEBOUNCE: Duration = Duration::from_millis(500);
 pub const PANEL_WIDTH: f32 = 420.0;
 pub const MAX_PRESETS: usize = 8;
 pub const CHARGE_OPTIONS: [u8; 2] = [80, 100];
-/// Taps within this window after the first power tap are ignored.
+/// Taps within this window after the inhibitor list arrives are ignored.
 pub const POWER_FIRST_PRESS_IGNORE: Duration = Duration::from_millis(400);
-/// A power confirmation expires after this long.
+/// A power confirmation expires after this long once its inhibitor list arrives.
 pub const POWER_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+/// Wait at most this long for the inhibitor list before cancelling.
+pub const POWER_INHIBITOR_WAIT: Duration = Duration::from_secs(2);
 pub const POWER_INHIBITOR_LINES: usize = 3;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -36,7 +38,7 @@ pub enum IoCommand {
     SaveScreen(ScreenPref),
     Quick(QuickCommand),
     EnableIntercept,
-    ListInhibitors,
+    ListInhibitors(u64),
     Power(PowerAction),
     Shutdown,
 }
@@ -116,9 +118,33 @@ struct PendingState {
 #[derive(Debug, Clone)]
 struct PowerConfirmation {
     action: PowerAction,
-    started: Instant,
+    request_id: u64,
+    requested_at: Instant,
+    /// Set when the inhibitor list (or its business error) arrives.
+    ready_at: Option<Instant>,
     inhibitors: Vec<InhibitorDto>,
     pacman_locked: bool,
+}
+
+impl PowerConfirmation {
+    /// While waiting for the list the confirmation lasts 2 s; once it arrives
+    /// the 5 s deadline starts.
+    fn deadline(&self) -> Instant {
+        match self.ready_at {
+            Some(ready) => ready + POWER_CONFIRM_TIMEOUT,
+            None => self.requested_at + POWER_INHIBITOR_WAIT,
+        }
+    }
+
+    fn is_active(&self, now: Instant) -> bool {
+        now < self.deadline()
+    }
+
+    fn can_execute(&self, now: Instant) -> bool {
+        self.ready_at
+            .is_some_and(|ready| now >= ready + POWER_FIRST_PRESS_IGNORE)
+            && self.is_active(now)
+    }
 }
 
 pub struct App {
@@ -154,6 +180,9 @@ pub struct App {
     pub bluetooth: RadioState,
     pub power_choice: PowerAction,
     power_confirm: Option<PowerConfirmation>,
+    next_power_request_id: u64,
+    /// Set when a power command is sent; clears on Done/Error/DaemonError.
+    pub power_busy: bool,
     pub power_error: Option<String>,
     /// False when running with a fake sysfs root without `--session-bus`.
     pub power_allowed: bool,
@@ -204,6 +233,8 @@ impl App {
             bluetooth: RadioState::default(),
             power_choice: PowerAction::Suspend,
             power_confirm: None,
+            next_power_request_id: 0,
+            power_busy: false,
             power_error: None,
             power_allowed: true,
             last_brightness_adjust: None,
@@ -331,7 +362,6 @@ impl App {
         self.daemon_online = true;
         self.daemon_error = None;
         self.notice = None;
-        self.power_error = None;
 
         for (index, dto) in state.limits.iter().take(3).enumerate() {
             self.limits[index] = PowerLimit {
@@ -381,6 +411,8 @@ impl App {
     pub fn set_daemon_error(&mut self, error: String) {
         self.daemon_online = false;
         self.daemon_error = Some(error);
+        self.power_confirm = None;
+        self.power_busy = false;
     }
 
     pub fn apply_telemetry(&mut self, telemetry: Telemetry) {
@@ -424,38 +456,59 @@ impl App {
         self.last_volume_adjust = None;
     }
 
+    fn live_power_confirm(&self, now: Instant) -> Option<&PowerConfirmation> {
+        self.power_confirm
+            .as_ref()
+            .filter(|confirm| confirm.is_active(now))
+    }
+
     pub fn apply_power_inhibitors(
         &mut self,
+        request_id: u64,
         inhibitors: Vec<InhibitorDto>,
         pacman_locked: bool,
+        now: Instant,
     ) {
-        if let Some(confirm) = &mut self.power_confirm {
+        self.expire_power_confirm(now);
+        if let Some(confirm) = &mut self.power_confirm
+            && confirm.request_id == request_id
+            && confirm.ready_at.is_none()
+        {
             confirm.inhibitors = inhibitors;
             confirm.pacman_locked = pacman_locked;
+            confirm.ready_at = Some(now);
+        }
+    }
+
+    /// A business error from the inhibitor lookup cancels only its own
+    /// confirmation; a late error from an old request is ignored.
+    pub fn set_power_inhibitor_error(&mut self, request_id: u64, error: String, now: Instant) {
+        self.expire_power_confirm(now);
+        if self
+            .live_power_confirm(now)
+            .is_some_and(|confirm| confirm.request_id == request_id)
+        {
+            self.set_power_error(error);
         }
     }
 
     pub fn power_confirmation(&self, now: Instant) -> Option<PowerAction> {
-        self.power_confirm
-            .as_ref()
-            .filter(|confirm| now < confirm.started + POWER_CONFIRM_TIMEOUT)
-            .map(|confirm| confirm.action)
+        self.live_power_confirm(now).map(|confirm| confirm.action)
     }
 
     pub fn power_inhibitor_lines(&self, now: Instant) -> Vec<String> {
-        let Some(confirm) = &self.power_confirm else {
+        let Some(confirm) = self.live_power_confirm(now) else {
             return Vec::new();
         };
-        if now >= confirm.started + POWER_CONFIRM_TIMEOUT {
+        if confirm.ready_at.is_none() {
             return Vec::new();
         }
         inhibitor_lines(&confirm.inhibitors, confirm.action)
     }
 
     pub fn power_updating(&self, now: Instant) -> bool {
-        self.power_confirm
-            .as_ref()
-            .filter(|confirm| now < confirm.started + POWER_CONFIRM_TIMEOUT)
+        self.live_power_confirm(now)
+            .filter(|confirm| confirm.ready_at.is_some())
             .is_some_and(|confirm| {
                 confirm.pacman_locked || confirm.inhibitors.iter().any(is_update_inhibitor)
             })
@@ -464,19 +517,25 @@ impl App {
     pub fn set_power_error(&mut self, error: String) {
         self.power_error = Some(error);
         self.power_confirm = None;
+        self.power_busy = false;
+    }
+
+    /// The power action succeeded; never leave the buttons locked.
+    pub fn power_done(&mut self) {
+        self.power_busy = false;
+        self.power_confirm = None;
     }
 
     fn expire_power_confirm(&mut self, now: Instant) {
-        if self
-            .power_confirm
-            .as_ref()
-            .is_some_and(|confirm| now >= confirm.started + POWER_CONFIRM_TIMEOUT)
-        {
+        if self.power_confirm.is_some() && self.live_power_confirm(now).is_none() {
             self.power_confirm = None;
         }
     }
 
     fn cycle_power_choice(&mut self, delta: i32) {
+        if self.power_busy {
+            return;
+        }
         let len = PowerAction::ALL.len() as i32;
         let current = PowerAction::ALL
             .iter()
@@ -487,12 +546,35 @@ impl App {
         self.power_confirm = None;
     }
 
+    fn select_power_row(&mut self) {
+        if let Some(index) = self.row_list().iter().position(|row| *row == Row::Power) {
+            self.selected_row = index;
+        }
+    }
+
+    fn start_power_confirmation(&mut self, action: PowerAction, now: Instant) -> Vec<IoCommand> {
+        self.next_power_request_id = self.next_power_request_id.wrapping_add(1);
+        if self.next_power_request_id == 0 {
+            self.next_power_request_id = 1;
+        }
+        let request_id = self.next_power_request_id;
+        self.power_confirm = Some(PowerConfirmation {
+            action,
+            request_id,
+            requested_at: now,
+            ready_at: None,
+            inhibitors: Vec::new(),
+            pacman_locked: false,
+        });
+        vec![IoCommand::ListInhibitors(request_id)]
+    }
+
     fn press_power(&mut self, action: PowerAction, now: Instant) -> Vec<IoCommand> {
-        if action != self.power_choice {
-            self.power_choice = action;
-            self.power_confirm = None;
+        if self.power_busy {
             return Vec::new();
         }
+        self.power_error = None;
+        self.select_power_row();
         if !self.power_allowed {
             self.warn("Không gửi lệnh nguồn khi dùng sysfs thử");
             return Vec::new();
@@ -501,28 +583,27 @@ impl App {
             self.warn("Daemon chưa chạy");
             return Vec::new();
         }
-        if let Some(confirm) = self.power_confirm.take()
+        self.expire_power_confirm(now);
+        if action != self.power_choice {
+            self.power_choice = action;
+            return self.start_power_confirmation(action, now);
+        }
+        if let Some(confirm) = self.live_power_confirm(now)
             && confirm.action == action
-            && now < confirm.started + POWER_CONFIRM_TIMEOUT
         {
-            if now < confirm.started + POWER_FIRST_PRESS_IGNORE {
-                self.power_confirm = Some(confirm);
+            if !confirm.can_execute(now) {
                 return Vec::new();
             }
+            self.power_confirm = None;
             return self.execute_power(action);
         }
-        self.power_confirm = Some(PowerConfirmation {
-            action,
-            started: now,
-            inhibitors: Vec::new(),
-            pacman_locked: false,
-        });
-        vec![IoCommand::ListInhibitors]
+        self.start_power_confirmation(action, now)
     }
 
     fn execute_power(&mut self, action: PowerAction) -> Vec<IoCommand> {
         let mut commands = self.flush_pending();
         commands.push(IoCommand::Power(action));
+        self.power_busy = true;
         commands
     }
 
@@ -614,7 +695,11 @@ impl App {
         match result {
             Ok(()) => {
                 self.gamepad_status = GamepadStatus::Ready;
-                vec![IoCommand::EnableIntercept]
+                if self.closing || self.power_busy {
+                    Vec::new()
+                } else {
+                    vec![IoCommand::EnableIntercept]
+                }
             }
             Err(error) => {
                 self.gamepad_status = GamepadStatus::Unavailable(error);
@@ -640,7 +725,6 @@ impl App {
 
     pub fn handle_ui(&mut self, action: UiAction, now: Instant) -> Vec<IoCommand> {
         self.expire_power_confirm(now);
-        self.power_error = None;
         if action != UiAction::DeletePreset {
             self.confirm_delete = None;
         }
@@ -948,7 +1032,6 @@ impl App {
 
     pub fn handle_nav(&mut self, action: NavAction, repeat: bool, now: Instant) -> Vec<IoCommand> {
         self.expire_power_confirm(now);
-        self.power_error = None;
         if action == NavAction::Close && self.power_confirm.is_some() {
             if !repeat {
                 self.power_confirm = None;
@@ -958,7 +1041,8 @@ impl App {
         if action != NavAction::Enter {
             self.confirm_delete = None;
         }
-        if !matches!(action, NavAction::Enter | NavAction::Close) {
+        let enter_on_power = action == NavAction::Enter && self.current_row() == Row::Power;
+        if action != NavAction::Close && !enter_on_power {
             self.power_confirm = None;
         }
         match action {
@@ -1065,24 +1149,11 @@ pub fn relevant_inhibitors(
     inhibitors
         .iter()
         .filter(|inhibitor| {
-            if inhibitor.mode.eq_ignore_ascii_case("delay") {
-                return false;
-            }
-            let who = inhibitor.who.to_ascii_lowercase();
-            if who == "idle" || who.starts_with("handle-") {
-                return false;
-            }
-            let mut applies = false;
-            for token in inhibitor.what.split(':').map(str::trim) {
-                let token = token.to_ascii_lowercase();
-                if token.is_empty() || token == "idle" || token.starts_with("handle-") {
-                    return false;
-                }
-                if token == target {
-                    applies = true;
-                }
-            }
-            applies
+            !inhibitor.mode.eq_ignore_ascii_case("delay")
+                && inhibitor
+                    .what
+                    .split(':')
+                    .any(|token| token.trim().eq_ignore_ascii_case(target))
         })
         .take(POWER_INHIBITOR_LINES)
         .collect()
@@ -1962,12 +2033,30 @@ mod tests {
             .unwrap();
     }
 
+    fn listed_request(cmds: &[IoCommand]) -> u64 {
+        match cmds {
+            [IoCommand::ListInhibitors(id)] => *id,
+            other => panic!("expected one inhibitor request, got {other:?}"),
+        }
+    }
+
+    fn ready_confirmation(
+        app: &mut App,
+        request_id: u64,
+        now: Instant,
+        inhibitors: Vec<InhibitorDto>,
+        pacman_locked: bool,
+    ) {
+        app.apply_power_inhibitors(request_id, inhibitors, pacman_locked, now);
+    }
+
     #[test]
-    fn power_inhibitor_filter_skips_delay_handles_idle_and_wrong_action() {
+    fn power_inhibitor_filter_keeps_target_tokens_and_drops_only_delay() {
         let inhibitors = vec![
             inhibitor("sleep", "ModemManager", "modem đang bận", "block"),
             inhibitor("sleep", "plasmashell", "chờ chút", "delay"),
             inhibitor("sleep:handle-lid-switch", "systemd-logind", "nắp", "block"),
+            inhibitor("shutdown:sleep:handle-power-key", "systemd-logind", "phím nguồn", "block"),
             inhibitor("idle", "idle", "không dùng", "block"),
             inhibitor("shutdown", "PackageKit", "cập nhật", "block"),
             inhibitor("sleep", "Game", "đang lưu", "block"),
@@ -1981,67 +2070,237 @@ mod tests {
             lines,
             vec![
                 "ModemManager: modem đang bận",
-                "Game: đang lưu",
-                "Video: đang phát"
+                "systemd-logind: nắp",
+                "systemd-logind: phím nguồn"
             ]
         );
         let shutdown = inhibitor_lines(&inhibitors, PowerAction::Reboot);
-        assert_eq!(shutdown, vec!["PackageKit: cập nhật"]);
+        assert_eq!(
+            shutdown,
+            vec!["systemd-logind: phím nguồn", "PackageKit: cập nhật"]
+        );
         assert_eq!(
             inhibitor_lines(&inhibitors, PowerAction::PowerOff),
             shutdown
         );
+
+        // Mixed/merged `what` tokens still match, and who handle-/idle does not
+        // exclude a valid sleep inhibitor.
+        let merged = vec![
+            inhibitor("sleep:idle", "systemd-logind", "ghép", "block"),
+            inhibitor("sleep", "handle-power-key", "who lạ", "block"),
+            inhibitor("idle", "systemd-logind", "không", "block"),
+            inhibitor("sleep", "x", "trễ", "delay"),
+        ];
+        assert_eq!(
+            inhibitor_lines(&merged, PowerAction::Suspend),
+            vec!["systemd-logind: ghép", "handle-power-key: who lạ"]
+        );
     }
 
     #[test]
-    fn power_needs_two_presses_with_grace_and_timeout() {
+    fn power_second_press_waits_for_inhibitors_then_four_hundred_ms() {
         let mut app = online();
         select_power_row(&mut app);
         let t0 = Instant::now();
         assert_eq!(app.power_choice, PowerAction::Suspend);
-        assert_eq!(
-            app.handle_nav(NavAction::Enter, false, t0),
-            vec![IoCommand::ListInhibitors]
-        );
+        let cmds = app.handle_nav(NavAction::Enter, false, t0);
+        let request_id = listed_request(&cmds);
         assert_eq!(app.power_confirmation(t0), Some(PowerAction::Suspend));
 
-        // A second press inside the first 400 ms is ignored.
+        // Before the inhibitor list returns a second press does nothing.
+        assert!(app.handle_nav(NavAction::Enter, false, t0 + Duration::from_millis(500)).is_empty());
+        assert_eq!(
+            app.power_confirmation(t0 + Duration::from_millis(500)),
+            Some(PowerAction::Suspend)
+        );
+        assert!(!app.power_busy);
+
+        let ready = t0 + Duration::from_millis(600);
+        ready_confirmation(&mut app, request_id, ready, Vec::new(), false);
+        assert!(app.power_inhibitor_lines(ready).is_empty());
+
+        // The 400 ms grace counts from the list arriving, not the first tap.
         assert!(
             app.handle_nav(
                 NavAction::Enter,
                 false,
-                t0 + POWER_FIRST_PRESS_IGNORE - Duration::from_millis(1)
+                ready + POWER_FIRST_PRESS_IGNORE - Duration::from_millis(1)
             )
             .is_empty()
         );
-        assert!(
-            app.power_confirmation(t0 + POWER_FIRST_PRESS_IGNORE)
-                .is_some()
-        );
+        assert_eq!(app.power_confirmation(ready), Some(PowerAction::Suspend));
 
-        let cmds = app.handle_nav(
-            NavAction::Enter,
-            false,
-            t0 + POWER_FIRST_PRESS_IGNORE,
-        );
+        let cmds = app.handle_nav(NavAction::Enter, false, ready + POWER_FIRST_PRESS_IGNORE);
         assert_eq!(cmds, vec![IoCommand::Power(PowerAction::Suspend)]);
-        assert_eq!(app.power_confirmation(t0), None);
+        assert!(app.power_busy);
+        assert_eq!(app.power_confirmation(ready), None);
+    }
 
-        // After 5 s the old confirmation has expired: pressing starts over.
-        let t1 = t0 + Duration::from_secs(1);
-        assert_eq!(
-            app.handle_nav(NavAction::Enter, false, t1),
-            vec![IoCommand::ListInhibitors]
+    #[test]
+    fn power_inhibitor_wait_and_confirmation_timeouts() {
+        let mut app = online();
+        select_power_row(&mut app);
+        let t0 = Instant::now();
+        let request_id = listed_request(&app.handle_nav(NavAction::Enter, false, t0));
+
+        // Waiting more than 2 s for the inhibitor list cancels the confirmation.
+        let late = t0 + POWER_INHIBITOR_WAIT;
+        assert_eq!(app.power_confirmation(late), None);
+        let cmds = app.handle_nav(NavAction::Enter, false, late);
+        let replacement = listed_request(&cmds);
+        assert_ne!(replacement, request_id);
+        assert_eq!(app.power_confirmation(late), Some(PowerAction::Suspend));
+
+        // Late result/error from the old request cannot touch the new one.
+        ready_confirmation(
+            &mut app,
+            request_id,
+            late + Duration::from_millis(1),
+            vec![inhibitor("sleep", "Old", "cũ", "block")],
+            true,
         );
-        let expired = t1 + POWER_CONFIRM_TIMEOUT;
-        assert_eq!(app.power_confirmation(expired), None);
-        assert_eq!(
-            app.handle_nav(NavAction::Enter, false, expired),
-            vec![IoCommand::ListInhibitors]
+        assert!(app.power_inhibitor_lines(late + Duration::from_millis(1)).is_empty());
+        assert!(!app.power_updating(late + Duration::from_millis(1)));
+        app.set_power_inhibitor_error(
+            request_id,
+            "lỗi cũ".into(),
+            late + Duration::from_millis(2),
         );
-        assert_eq!(app.power_confirmation(expired), Some(PowerAction::Suspend));
-        app.tick(expired + POWER_CONFIRM_TIMEOUT);
-        assert_eq!(app.power_confirmation(expired), None);
+        assert_eq!(app.power_error, None);
+        assert_eq!(app.power_confirmation(late + Duration::from_millis(2)), Some(PowerAction::Suspend));
+
+        // The matching request still works, and its 5 s deadline starts on arrival.
+        let ready = late + Duration::from_millis(10);
+        ready_confirmation(
+            &mut app,
+            replacement,
+            ready,
+            vec![inhibitor("sleep", "New", "mới", "block")],
+            false,
+        );
+        assert_eq!(app.power_inhibitor_lines(ready), vec!["New: mới"]);
+        assert_eq!(
+            app.power_confirmation(ready + POWER_CONFIRM_TIMEOUT - Duration::from_millis(1)),
+            Some(PowerAction::Suspend)
+        );
+        assert_eq!(app.power_confirmation(ready + POWER_CONFIRM_TIMEOUT), None);
+        assert!(app.power_inhibitor_lines(ready + POWER_CONFIRM_TIMEOUT).is_empty());
+        let cmds = app.handle_nav(NavAction::Enter, false, ready + POWER_CONFIRM_TIMEOUT);
+        assert_ne!(listed_request(&cmds), replacement);
+    }
+
+    #[test]
+    fn power_lookup_business_error_cancels_only_matching_confirmation() {
+        let mut app = online();
+        let t0 = Instant::now();
+        app.handle_ui(UiAction::PowerPress(PowerAction::Suspend), t0);
+        let first = match app.power_confirm.as_ref() {
+            Some(confirm) => confirm.request_id,
+            None => panic!("confirmation expected"),
+        };
+        app.set_power_inhibitor_error(first, "lỗi tra cứu".into(), t0);
+        assert_eq!(app.power_error.as_deref(), Some("lỗi tra cứu"));
+        assert_eq!(app.power_confirmation(t0), None);
+        assert!(!app.power_busy);
+    }
+
+    #[test]
+    fn tapping_another_power_button_switches_and_starts_new_confirmation() {
+        let mut app = online();
+        let t0 = Instant::now();
+        let first = listed_request(&app.handle_ui(
+            UiAction::PowerPress(PowerAction::Suspend),
+            t0,
+        ));
+        assert_eq!(app.power_choice, PowerAction::Suspend);
+        assert_eq!(app.power_confirmation(t0), Some(PowerAction::Suspend));
+
+        let second = listed_request(&app.handle_ui(
+            UiAction::PowerPress(PowerAction::PowerOff),
+            t0 + Duration::from_millis(10),
+        ));
+        assert_ne!(first, second);
+        assert_eq!(app.power_choice, PowerAction::PowerOff);
+        assert_eq!(
+            app.power_confirmation(t0 + Duration::from_millis(10)),
+            Some(PowerAction::PowerOff)
+        );
+        assert_eq!(app.current_row(), Row::Power);
+        assert_eq!(
+            app.selected_row,
+            app.row_list().iter().position(|row| *row == Row::Power).unwrap()
+        );
+
+        // Old lookup result/error does not affect the new button's confirmation.
+        ready_confirmation(&mut app, first, t0 + Duration::from_millis(20), Vec::new(), true);
+        assert!(!app.power_updating(t0 + Duration::from_millis(20)));
+        app.set_power_inhibitor_error(first, "lỗi cũ".into(), t0 + Duration::from_millis(30));
+        assert_eq!(app.power_error, None);
+        assert_eq!(app.power_confirmation(t0 + Duration::from_millis(30)), Some(PowerAction::PowerOff));
+
+        // Two taps are enough: the first already selected and opened confirmation.
+        let ready = t0 + Duration::from_millis(40);
+        ready_confirmation(&mut app, second, ready, Vec::new(), false);
+        let cmds = app.handle_ui(
+            UiAction::PowerPress(PowerAction::PowerOff),
+            ready + POWER_FIRST_PRESS_IGNORE,
+        );
+        assert_eq!(cmds, vec![IoCommand::Power(PowerAction::PowerOff)]);
+        assert!(app.power_busy);
+    }
+
+    #[test]
+    fn tapping_reboot_without_confirmation_needs_only_two_taps() {
+        let mut app = online();
+        let t0 = Instant::now();
+        let request = listed_request(&app.handle_ui(
+            UiAction::PowerPress(PowerAction::Reboot),
+            t0,
+        ));
+        assert_eq!(app.power_choice, PowerAction::Reboot);
+        assert_eq!(app.power_confirmation(t0), Some(PowerAction::Reboot));
+        let ready = t0 + Duration::from_millis(10);
+        ready_confirmation(&mut app, request, ready, Vec::new(), false);
+        let cmds = app.handle_ui(
+            UiAction::PowerPress(PowerAction::Reboot),
+            ready + POWER_FIRST_PRESS_IGNORE,
+        );
+        assert_eq!(cmds, vec![IoCommand::Power(PowerAction::Reboot)]);
+    }
+
+    #[test]
+    fn power_busy_locks_buttons_and_never_sticks() {
+        let mut app = online();
+        select_power_row(&mut app);
+        let t0 = Instant::now();
+        app.power_busy = true;
+        for action in PowerAction::ALL {
+            assert!(app.handle_ui(UiAction::PowerPress(action), t0).is_empty());
+            assert!(app.handle_nav(NavAction::Enter, false, t0).is_empty());
+        }
+        assert!(app.handle_nav(NavAction::Right, false, t0).is_empty());
+        assert_eq!(app.power_choice, PowerAction::Suspend);
+        assert_eq!(app.power_confirmation(t0), None);
+        assert!(app.handle_input_ready(Ok(())).is_empty());
+
+        app.set_power_error("lỗi".into());
+        assert!(!app.power_busy);
+        app.power_busy = true;
+        app.power_done();
+        assert!(!app.power_busy);
+        app.power_busy = true;
+        app.set_daemon_error("daemon chết".into());
+        assert!(!app.power_busy);
+    }
+
+    #[test]
+    fn late_input_ready_after_closing_does_not_enable_intercept() {
+        let mut app = online();
+        app.request_close();
+        assert!(app.closing);
+        assert!(app.handle_input_ready(Ok(())).is_empty());
+        assert_eq!(app.gamepad_status, GamepadStatus::Ready);
     }
 
     #[test]
@@ -2056,10 +2315,8 @@ mod tests {
         assert!(app.handle_nav(NavAction::Right, false, t0).is_empty());
         assert_eq!(app.power_choice, PowerAction::Reboot);
         assert_eq!(app.power_confirmation(t0), None);
-        assert_eq!(
-            app.handle_nav(NavAction::Enter, false, t0),
-            vec![IoCommand::ListInhibitors]
-        );
+        listed_request(&app.handle_nav(NavAction::Enter, false, t0));
+        assert_eq!(app.power_confirmation(t0), Some(PowerAction::Reboot));
 
         // Leaving the row cancels.
         assert!(app.handle_nav(NavAction::Up, false, t0).is_empty());
@@ -2081,10 +2338,23 @@ mod tests {
         app.handle_nav(NavAction::Enter, false, t0);
         app.handle_ui(UiAction::ToggleExpand, t0);
         assert_eq!(app.power_confirmation(t0), None);
-        // Tapping a different button selects it and cancels too.
+
+        // A/Enter on another row cancels too.
+        let mut app = online();
+        app.handle_ui(UiAction::PowerPress(PowerAction::Suspend), t0);
+        assert!(app.power_confirmation(t0).is_some());
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::Profile)
+            .unwrap();
         app.handle_nav(NavAction::Enter, false, t0);
-        app.handle_ui(UiAction::PowerPress(PowerAction::PowerOff), t0);
-        assert_eq!(app.power_choice, PowerAction::PowerOff);
+        assert_eq!(app.power_confirmation(t0), None);
+
+        // Daemon loss clears any pending confirmation.
+        let mut app = online();
+        app.handle_ui(UiAction::PowerPress(PowerAction::Suspend), t0);
+        app.set_daemon_error("daemon chết".into());
         assert_eq!(app.power_confirmation(t0), None);
     }
 
@@ -2094,14 +2364,17 @@ mod tests {
         let t0 = Instant::now();
         app.handle_ui(UiAction::SetFlat(20), t0);
         select_power_row(&mut app);
-        assert_eq!(
-            app.handle_nav(NavAction::Enter, false, t0 + Duration::from_millis(10)),
-            vec![IoCommand::ListInhibitors]
-        );
+        let request = listed_request(&app.handle_nav(
+            NavAction::Enter,
+            false,
+            t0 + Duration::from_millis(10),
+        ));
+        let ready = t0 + Duration::from_millis(20);
+        ready_confirmation(&mut app, request, ready, Vec::new(), false);
         let cmds = app.handle_nav(
             NavAction::Enter,
             false,
-            t0 + Duration::from_millis(410),
+            ready + POWER_FIRST_PRESS_IGNORE,
         );
         assert_eq!(
             cmds,
@@ -2114,12 +2387,17 @@ mod tests {
     }
 
     #[test]
-    fn power_update_warning_and_daemon_error_keep_panel_open() {
+    fn power_update_warning_and_error_keep_panel_open() {
         let mut app = online();
         let t0 = Instant::now();
-        select_power_row(&mut app);
-        app.handle_nav(NavAction::Enter, false, t0);
-        app.apply_power_inhibitors(
+        let request = listed_request(&app.handle_ui(
+            UiAction::PowerPress(PowerAction::Suspend),
+            t0,
+        ));
+        ready_confirmation(
+            &mut app,
+            request,
+            t0,
             vec![inhibitor("sleep", "fwupd", "đang cập nhật", "block")],
             false,
         );
@@ -2128,8 +2406,18 @@ mod tests {
             app.power_inhibitor_lines(t0),
             vec!["fwupd: đang cập nhật"]
         );
-        app.apply_power_inhibitors(Vec::new(), true);
-        assert!(app.power_updating(t0));
+
+        let mut locked = online();
+        let request = listed_request(&locked.handle_ui(
+            UiAction::PowerPress(PowerAction::Suspend),
+            t0,
+        ));
+        ready_confirmation(&mut locked, request, t0, Vec::new(), true);
+        assert!(locked.power_updating(t0));
+        // Not ready yet: no warning before the inhibitors are known.
+        let mut waiting = online();
+        waiting.handle_ui(UiAction::PowerPress(PowerAction::Suspend), t0);
+        assert!(!waiting.power_updating(t0));
 
         app.set_power_error("Không thể khởi động lại hoặc tắt máy khi đang cập nhật".into());
         assert!(!app.closing);
@@ -2142,14 +2430,32 @@ mod tests {
     }
 
     #[test]
+    fn power_error_clears_only_on_a_new_power_button_press() {
+        let mut app = online();
+        let t0 = Instant::now();
+        app.set_power_error("lỗi cũ".into());
+        app.handle_ui(UiAction::ToggleExpand, t0);
+        assert_eq!(app.power_error.as_deref(), Some("lỗi cũ"));
+        app.handle_nav(NavAction::Down, false, t0);
+        assert_eq!(app.power_error.as_deref(), Some("lỗi cũ"));
+        app.apply_daemon_state(daemon_state());
+        assert_eq!(app.power_error.as_deref(), Some("lỗi cũ"));
+
+        let cmds = app.handle_ui(UiAction::PowerPress(PowerAction::Suspend), t0);
+        assert!(matches!(cmds.as_slice(), [IoCommand::ListInhibitors(_)]));
+        assert_eq!(app.power_error, None);
+    }
+
+    #[test]
     fn power_is_not_sent_when_test_sysfs_disables_it() {
         let mut app = online();
         app.power_allowed = false;
         select_power_row(&mut app);
-        let cmds = app.handle_nav(NavAction::Enter, false, Instant::now());
+        let now = Instant::now();
+        let cmds = app.handle_nav(NavAction::Enter, false, now);
         assert!(cmds.is_empty());
-        assert!(app.power_confirmation(Instant::now()).is_none());
+        assert!(app.power_confirmation(now).is_none());
         assert!(app.notice.is_some());
-        assert!(app.handle_ui(UiAction::PowerPress(PowerAction::Suspend), Instant::now()).is_empty());
+        assert!(app.handle_ui(UiAction::PowerPress(PowerAction::Suspend), now).is_empty());
     }
 }

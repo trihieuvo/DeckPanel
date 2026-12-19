@@ -21,7 +21,8 @@ use service::Service;
 use traits::{Authorizer, InterceptBackend, PowerBackend, ProfileBackend};
 use zbus::Connection;
 
-const DEFAULT_SYSFS_ROOT: &str = "/sys";
+use power::DEFAULT_SYSFS_ROOT;
+
 const DEFAULT_CONFIG_PATH: &str = "/var/lib/deckpanel/config.toml";
 
 const USAGE: &str = "\

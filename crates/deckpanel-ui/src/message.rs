@@ -27,11 +27,17 @@ pub enum Message {
     QuickShutdownComplete,
     InputReady(Result<(), String>),
     PowerInhibitors {
+        request_id: u64,
         inhibitors: Vec<InhibitorDto>,
         pacman_locked: bool,
     },
+    PowerInhibitorError {
+        request_id: u64,
+        error: String,
+    },
     PowerDone,
     PowerError(String),
+    SystemSleep,
     RemoteClose,
     ShutdownComplete,
 }

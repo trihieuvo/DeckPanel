@@ -6,6 +6,7 @@ mod quick;
 mod runtime;
 mod screen;
 mod single;
+mod sleep;
 mod state;
 mod ui;
 
@@ -44,7 +45,9 @@ fn main() {
         }
     };
 
-    let sysfs_root = cli.sysfs_root.unwrap_or_else(|| PathBuf::from("/sys"));
+    let sysfs_root = cli
+        .sysfs_root
+        .unwrap_or_else(|| PathBuf::from(runtime::DEFAULT_SYSFS_ROOT));
     let connectors = screen::connectors(&sysfs_root);
     let screen = screen::load();
     let target = screen.target(&connectors);
@@ -65,6 +68,8 @@ fn main() {
         ResolvedBackend::LayerShell => ui::run_layer_shell(target),
         ResolvedBackend::Floating => ui::run_floating(),
     };
+    // The surface is gone; finish stopping helper processes (pactl) before exit.
+    runtime::shutdown_quick();
     let _ = std::fs::remove_file(&socket_path);
     if let Err(error) = result {
         eprintln!("deckpanel-ui: {error}");

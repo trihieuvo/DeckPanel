@@ -3,7 +3,8 @@ use std::{
     path::Path,
     process::Command,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -893,4 +894,87 @@ fn adapter_choice_follows_sorted_path_not_hashmap_order() {
 
     let none = adapter_objects(&[]);
     assert!(adapter_from_objects(&none).is_none());
+}
+
+struct SlowShutdown {
+    started: mpsc::Sender<()>,
+    release: Arc<(Mutex<bool>, Condvar)>,
+    finished: Arc<AtomicBool>,
+}
+
+impl QuickBackend for SlowShutdown {
+    fn brightness(&mut self) -> Option<u8> {
+        Some(50)
+    }
+    fn set_brightness(&mut self, _percent: u8) -> Result<(), String> {
+        Ok(())
+    }
+    fn volume(&mut self) -> Option<VolumeSnapshot> {
+        Some(VolumeSnapshot {
+            percent: 50,
+            muted: false,
+        })
+    }
+    fn set_volume(&mut self, _percent: u8) -> Result<(), String> {
+        Ok(())
+    }
+    fn set_mute(&mut self, _muted: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn wifi(&mut self) -> RadioState {
+        RadioState::default()
+    }
+    fn bluetooth(&mut self) -> RadioState {
+        RadioState::default()
+    }
+    fn set_wifi(&mut self, _enabled: bool, done: Box<dyn FnOnce(Result<(), String>) + Send>) {
+        done(Ok(()));
+    }
+    fn set_bluetooth(&mut self, _enabled: bool, done: Box<dyn FnOnce(Result<(), String>) + Send>) {
+        done(Ok(()));
+    }
+    fn shutdown(&mut self) {
+        let _ = self.started.send(());
+        let (lock, cv) = &*self.release;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cv.wait(released).unwrap();
+        }
+        self.finished.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn request_shutdown_does_not_block_surface_and_wait_finishes_cleanup() {
+    let (started_tx, started_rx) = mpsc::channel();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let finished = Arc::new(AtomicBool::new(false));
+    let handle = spawn_with_backend(
+        Box::new(SlowShutdown {
+            started: started_tx,
+            release: Arc::clone(&release),
+            finished: Arc::clone(&finished),
+        }),
+        |_| {},
+    );
+    let started = Instant::now();
+    handle.request_shutdown();
+    started_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("worker entered shutdown");
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(!finished.load(Ordering::SeqCst));
+
+    // A second request is idempotent and non-blocking.
+    let repeated = Instant::now();
+    handle.request_shutdown();
+    assert!(repeated.elapsed() < Duration::from_millis(100));
+
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    handle.wait_shutdown();
+    assert!(finished.load(Ordering::SeqCst));
 }

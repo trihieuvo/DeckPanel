@@ -22,13 +22,16 @@ use futures_util::{
     StreamExt,
     future::{Either, select},
 };
-use iced::futures::{Stream, channel::mpsc::UnboundedSender};
+use iced::futures::{
+    Stream,
+    channel::{mpsc::UnboundedSender, oneshot},
+};
 
 use crate::{
     input::InputTracker,
     message::Message,
     quick::{self, QuickCommand, QuickEvent, QuickHandle},
-    runtime, screen,
+    runtime, screen, sleep,
     state::{DEBOUNCE, IoCommand},
 };
 
@@ -48,8 +51,8 @@ impl IoHandle {
         self.quick.send(command);
     }
 
-    pub fn shutdown_quick(&self) {
-        self.quick.shutdown();
+    pub fn request_quick_shutdown(&self) {
+        self.quick.request_shutdown();
     }
 
     /// Asks for one [`Message::DebounceTick`] once edits have been quiet for a
@@ -72,6 +75,7 @@ pub fn subscription() -> iced::Subscription<Message> {
 struct QuickSubscription {
     rx: iced::futures::channel::mpsc::UnboundedReceiver<Message>,
     quick: QuickHandle,
+    sleep: Option<SleepWatcher>,
 }
 
 impl Stream for QuickSubscription {
@@ -84,7 +88,8 @@ impl Stream for QuickSubscription {
 
 impl Drop for QuickSubscription {
     fn drop(&mut self) {
-        self.quick.shutdown();
+        self.sleep.take();
+        self.quick.request_shutdown();
     }
 }
 
@@ -135,14 +140,76 @@ fn stream() -> impl Stream<Item = Message> {
         use_session,
         quick.clone(),
     );
-    spawn_telemetry(out.clone(), shutdown.clone(), sysfs_root, quick.clone());
+    spawn_telemetry(out.clone(), shutdown.clone(), sysfs_root.clone(), quick.clone());
     spawn_ticker(out.clone(), tick_rx);
     spawn_input_listener(out.clone(), use_session);
+    let sleep = spawn_sleep_watcher(
+        out.clone(),
+        sleep::should_watch(use_session, &sysfs_root),
+    );
     if let Some(listener) = listener {
         spawn_socket_listener(out, listener);
     }
 
-    QuickSubscription { rx, quick }
+    QuickSubscription { rx, quick, sleep }
+}
+
+struct SleepWatcher {
+    stop: Option<oneshot::Sender<()>>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for SleepWatcher {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn spawn_sleep_watcher(out: UnboundedSender<Message>, enabled: bool) -> Option<SleepWatcher> {
+    if !enabled {
+        return None;
+    }
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let join = thread::Builder::new()
+        .name("deckpanel-sleep".into())
+        .spawn(move || {
+            let result = zbus::block_on(async move {
+                let conn = zbus::Connection::system().await?;
+                let rule = sleep::prepare_for_sleep_rule()?;
+                let mut events = zbus::MessageStream::for_match_rule(rule, &conn, None).await?;
+                let mut stop = std::pin::pin!(stop_rx);
+                loop {
+                    match select(events.next(), stop.as_mut()).await {
+                        Either::Left((Some(Ok(message)), _)) => {
+                            if sleep::is_sleep_start(&message)
+                                && out.unbounded_send(Message::SystemSleep).is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Either::Left((Some(Err(error)), _)) => {
+                            eprintln!("deckpanel-ui: PrepareForSleep watcher: {error}");
+                            break;
+                        }
+                        Either::Left((None, _)) | Either::Right(_) => break,
+                    }
+                }
+                Ok::<(), zbus::Error>(())
+            });
+            if let Err(error) = result {
+                eprintln!("deckpanel-ui: PrepareForSleep watcher: {error}");
+            }
+        })
+        .ok()?;
+    Some(SleepWatcher {
+        stop: Some(stop_tx),
+        join: Some(join),
+    })
 }
 
 async fn connect_bus(use_session: bool) -> zbus::Result<zbus::Connection> {
@@ -265,6 +332,31 @@ async fn listen_input(out: &UnboundedSender<Message>, use_session: bool) -> zbus
 
 const PACMAN_LOCK: &str = "/var/lib/pacman/db.lck";
 
+/// A daemon that went away or a bus transport failure means the cached proxy
+/// is stale; ordinary D-Bus error replies keep the daemon online.
+fn is_transport_error(error: &zbus::Error) -> bool {
+    use zbus::fdo::Error as Fdo;
+    match error {
+        zbus::Error::InputOutput(_)
+        | zbus::Error::Connection(..)
+        | zbus::Error::Failure(_)
+        | zbus::Error::Handshake(_) => true,
+        zbus::Error::FDO(error) => matches!(
+            error.as_ref(),
+            Fdo::ServiceUnknown(_)
+                | Fdo::NameHasNoOwner(_)
+                | Fdo::ZBus(_)
+                | Fdo::Disconnected(_)
+                | Fdo::NoReply(_)
+                | Fdo::IOError(_)
+                | Fdo::NoServer(_)
+                | Fdo::Timeout(_)
+                | Fdo::TimedOut(_)
+        ),
+        _ => false,
+    }
+}
+
 struct WorkerState {
     out: UnboundedSender<Message>,
     use_session: bool,
@@ -339,17 +431,25 @@ impl WorkerState {
         self.want_intercept = false;
     }
 
-    fn list_inhibitors(&mut self) {
-        let result = match self.proxy_or_connect() {
-            Ok(proxy) => zbus::block_on(proxy.list_inhibitors()).map_err(|e| e.to_string()),
-            Err(error) => Err(error),
+    fn list_inhibitors(&mut self, request_id: u64) {
+        let proxy = match self.proxy_or_connect() {
+            Ok(proxy) => proxy,
+            Err(error) => {
+                self.fail(error);
+                return;
+            }
         };
-        match result {
+        match zbus::block_on(proxy.list_inhibitors()) {
             Ok(inhibitors) => self.emit(Message::PowerInhibitors {
+                request_id,
                 inhibitors,
                 pacman_locked: std::path::Path::new(PACMAN_LOCK).exists(),
             }),
-            Err(error) => self.emit(Message::PowerError(error)),
+            Err(error) if is_transport_error(&error) => self.fail(error.to_string()),
+            Err(error) => self.emit(Message::PowerInhibitorError {
+                request_id,
+                error: error.to_string(),
+            }),
         }
     }
 
@@ -359,22 +459,25 @@ impl WorkerState {
         let had_intercept = self.intercept_active || self.want_intercept;
         self.release_intercept();
         let result = match self.proxy_or_connect() {
-            Ok(proxy) => zbus::block_on(proxy.power_action(action.as_str())),
-            Err(error) => Err(zbus::Error::Failure(error)),
+            Ok(proxy) => zbus::block_on(proxy.power_action(action.as_str()))
+                .map_err(|error| (error.to_string(), is_transport_error(&error))),
+            Err(error) => Err((error, true)),
         };
         match result {
-            Ok(()) => {
-                self.intercept_active = false;
-                self.want_intercept = false;
-                self.emit(Message::PowerDone);
-            }
-            Err(error) => {
+            Ok(()) => self.emit(Message::PowerDone),
+            Err((error, transport)) => {
                 if had_intercept {
                     self.want_intercept = true;
                     self.intercept_active = false;
-                    self.maybe_enable_intercept();
                 }
-                self.emit(Message::PowerError(error.to_string()));
+                if transport {
+                    self.fail(error);
+                } else {
+                    if had_intercept {
+                        self.maybe_enable_intercept();
+                    }
+                    self.emit(Message::PowerError(error));
+                }
             }
         }
     }
@@ -431,7 +534,7 @@ impl WorkerState {
                     eprintln!("deckpanel-ui: không lưu được lựa chọn màn hình: {error}");
                 }
             }
-            IoCommand::ListInhibitors => self.list_inhibitors(),
+            IoCommand::ListInhibitors(request_id) => self.list_inhibitors(request_id),
             IoCommand::Power(action) => self.perform_power(action),
             IoCommand::Quick(_) => {}
             IoCommand::Shutdown => {}
@@ -496,4 +599,42 @@ fn spawn_daemon_worker(
 
             shutdown.store(true, Ordering::Relaxed);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn transport_and_missing_daemon_errors_are_not_business_failures() {
+        let fdo = |error| {
+            zbus::Error::FDO(Box::new(error))
+        };
+        assert!(is_transport_error(&zbus::Error::InputOutput(Arc::new(
+            std::io::Error::other("bus closed")
+        ))));
+        assert!(is_transport_error(&fdo(zbus::fdo::Error::ServiceUnknown(
+            "service unknown".into()
+        ))));
+        assert!(is_transport_error(&fdo(zbus::fdo::Error::NameHasNoOwner(
+            "no owner".into()
+        ))));
+        assert!(is_transport_error(&fdo(zbus::fdo::Error::Disconnected(
+            "gone".into()
+        ))));
+
+        // The daemon's own rejections (updating, denied, bad arguments) stay
+        // business errors shown in the power section.
+        assert!(!is_transport_error(&fdo(zbus::fdo::Error::Failed(
+            "đang cập nhật".into()
+        ))));
+        assert!(!is_transport_error(&fdo(zbus::fdo::Error::AccessDenied(
+            "denied".into()
+        ))));
+        assert!(!is_transport_error(&fdo(zbus::fdo::Error::InvalidArgs(
+            "bad".into()
+        ))));
+    }
 }

@@ -40,7 +40,6 @@ pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 /// Duplicate Wi-Fi/Bluetooth commands are dropped for at most this long.
 pub const TRANSITION_TIMEOUT: Duration = Duration::from_secs(3);
 
-const DEFAULT_SYSFS: &str = "/sys";
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 
 pub(super) type NotifySlot = Arc<Mutex<Option<Box<dyn Fn() + Send>>>>;
@@ -233,12 +232,22 @@ impl QuickHandle {
     }
 
     /// Requests a clean shutdown (flushing the last slider values and stopping
-    /// helper processes) and waits a bounded time for the worker to finish.
-    pub fn shutdown(&self) {
+    /// helper processes) without waiting for the worker.
+    pub fn request_shutdown(&self) {
         if !self.shared.requested.swap(true, Ordering::Relaxed) {
             self.send(QuickCommand::Shutdown);
         }
+    }
+
+    /// Waits a bounded time for an earlier [`Self::request_shutdown`].
+    pub fn wait_shutdown(&self) {
         self.shared.done.wait(SHUTDOWN_TIMEOUT);
+    }
+
+    /// Requests a clean shutdown and waits a bounded time for the worker.
+    pub fn shutdown(&self) {
+        self.request_shutdown();
+        self.wait_shutdown();
     }
 }
 
@@ -266,7 +275,7 @@ pub trait QuickBackend: Send + 'static {
 
 /// The fake is selected automatically for tests and for these CLI flags.
 pub fn use_fake_backend(use_session_bus: bool, sysfs_root: &Path) -> bool {
-    use_session_bus || sysfs_root != Path::new(DEFAULT_SYSFS)
+    use_session_bus || sysfs_root != Path::new(crate::runtime::DEFAULT_SYSFS_ROOT)
 }
 
 pub fn backend_for(use_session_bus: bool, sysfs_root: &Path) -> Box<dyn QuickBackend> {

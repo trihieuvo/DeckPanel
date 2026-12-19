@@ -1,29 +1,27 @@
 //! logind power actions. The real backend only runs on the system bus; tests,
 //! `--session-bus` and alternate `--sysfs-root` use the in-memory fake.
 
-use std::{
-    io,
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::{io, path::Path};
+#[cfg(test)]
+use std::sync::{Arc, Mutex};
 
 use deckpanel_ipc::{InhibitorDto, PowerAction};
 use zbus::Connection;
 
 use crate::traits::{BoxFuture, PowerBackend};
 
-const DEFAULT_SYSFS: &str = "/sys";
+pub const DEFAULT_SYSFS_ROOT: &str = "/sys";
 /// `SD_LOGIND_SKIP_INHIBITORS`; since systemd 257 a `block` inhibitor stops root too.
 pub const SKIP_INHIBITORS: u64 = 1 << 4;
 
 /// The UI and daemon must never reach real logind when either test flag is present.
 pub fn use_fake_backend(session_bus: bool, sysfs_root: &Path) -> bool {
-    session_bus || sysfs_root != Path::new(DEFAULT_SYSFS)
+    session_bus || sysfs_root != Path::new(DEFAULT_SYSFS_ROOT)
 }
 
 #[derive(Clone, Default)]
 pub struct FakePowerBackend {
-    inhibitors: Arc<Mutex<Vec<InhibitorDto>>>,
+    #[cfg(test)]
     calls: Arc<Mutex<Vec<PowerAction>>>,
 }
 
@@ -40,21 +38,18 @@ impl FakePowerBackend {
 
 impl PowerBackend for FakePowerBackend {
     fn list_inhibitors(&self) -> BoxFuture<'_, io::Result<Vec<InhibitorDto>>> {
-        Box::pin(async {
-            Ok(self
-                .inhibitors
-                .lock()
-                .expect("fake inhibitors poisoned")
-                .clone())
-        })
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     fn power<'a>(&'a self, action: PowerAction) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
+            #[cfg(test)]
             self.calls
                 .lock()
                 .expect("fake calls poisoned")
                 .push(action);
+            #[cfg(not(test))]
+            let _ = action;
             Ok(())
         })
     }
@@ -71,11 +66,7 @@ impl LogindPowerBackend {
 }
 
 async fn logind_proxy(conn: &Connection) -> zbus::Result<Login1ManagerProxy<'static>> {
-    Login1ManagerProxy::builder(conn)
-        .destination("org.freedesktop.login1")
-        .path("/org/freedesktop/login1")
-        .build()
-        .await
+    Login1ManagerProxy::new(conn).await
 }
 
 impl PowerBackend for LogindPowerBackend {

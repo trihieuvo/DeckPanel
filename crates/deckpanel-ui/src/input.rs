@@ -2,26 +2,22 @@
 
 use crate::state::NavAction;
 
-/// Tracks button edges so holding A (`ui_accept`) cannot count as two taps.
+/// Tracks button edges so holding any button (`ui_accept`, `ui_back`, ...)
+/// cannot count as repeated taps or open-and-close in one hold.
 #[derive(Debug, Default)]
 pub struct InputTracker {
-    accept_down: bool,
+    down: std::collections::HashSet<String>,
 }
 
 impl InputTracker {
-    /// Stateful version of [`map_inputplumber_event`]: `ui_accept` only fires
+    /// Stateful version of [`map_inputplumber_event`]: every button fires once
     /// on the rising edge above 0.5; releasing resets it.
     pub fn map(&mut self, event: &str, value: f64) -> Option<NavAction> {
-        if event == "ui_accept" {
-            let pressed = value > 0.5;
-            if pressed {
-                if self.accept_down {
-                    return None;
-                }
-                self.accept_down = true;
-                return Some(NavAction::Enter);
-            }
-            self.accept_down = false;
+        if value <= 0.5 {
+            self.down.remove(event);
+            return None;
+        }
+        if !self.down.insert(event.to_owned()) {
             return None;
         }
         map_inputplumber_event(event, value)
@@ -91,9 +87,15 @@ mod tests {
         assert_eq!(tracker.map("ui_accept", 0.6), Some(NavAction::Enter));
         assert_eq!(tracker.map("ui_accept", 0.5), None);
         assert_eq!(tracker.map("ui_accept", 0.9), Some(NavAction::Enter));
-        // Other buttons keep their stateless mapping.
+        // Every button, including B/back, is edge-triggered.
         assert_eq!(tracker.map("ui_right", 1.0), Some(NavAction::Right));
+        assert_eq!(tracker.map("ui_right", 1.0), None);
+        assert_eq!(tracker.map("ui_right", 0.0), None);
         assert_eq!(tracker.map("ui_right", 1.0), Some(NavAction::Right));
+        assert_eq!(tracker.map("ui_back", 1.0), Some(NavAction::Close));
+        assert_eq!(tracker.map("ui_back", 1.0), None);
+        assert_eq!(tracker.map("ui_back", 0.4), None);
+        assert_eq!(tracker.map("ui_back", 1.0), Some(NavAction::Close));
     }
 
     #[test]
