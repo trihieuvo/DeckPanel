@@ -796,6 +796,9 @@ impl WorkerState {
             IoCommand::DeletePreset(name) => {
                 self.call(|proxy| zbus::block_on(proxy.delete_preset(&name)))
             }
+            IoCommand::ResetDefaultPresets => {
+                self.call(|proxy| zbus::block_on(proxy.reset_default_presets()))
+            }
             IoCommand::SetFanMode(mode) => {
                 self.call(|proxy| zbus::block_on(proxy.set_fan_mode(mode.as_str())))
             }

@@ -237,32 +237,56 @@ pub struct Config {
 const MAX_PRESET_NAME_CHARS: usize = 24;
 const MAX_PRESETS: usize = 8;
 
+/// Built-in base power presets that cannot be overwritten or deleted.
+pub const BUILTIN_PRESET_NAMES: [&str; 3] = ["Silent", "Performance", "Turbo"];
+
+/// Returns true when `name` is one of the three locked built-in base presets.
+pub fn is_builtin_preset(name: &str) -> bool {
+    BUILTIN_PRESET_NAMES.contains(&name.trim())
+}
+
+/// Factory definitions for the three locked built-in base presets.
+pub fn builtin_presets() -> [Preset; 3] {
+    [
+        Preset {
+            name: "Silent".to_owned(),
+            watts: Watts::flat(10),
+            profile: Profile::LowPower,
+        },
+        Preset {
+            name: "Performance".to_owned(),
+            watts: Watts::flat(15),
+            profile: Profile::Performance,
+        },
+        Preset {
+            name: "Turbo".to_owned(),
+            watts: Watts::flat(25),
+            profile: Profile::Performance,
+        },
+    ]
+}
+
+/// Factory definition for the default editable custom preset.
+pub fn default_custom_preset() -> Preset {
+    Preset {
+        name: "Custom".to_owned(),
+        watts: Watts::flat(18),
+        profile: Profile::Balanced,
+    }
+}
+
+/// Full factory preset list: Silent (10 W), Performance (15 W), Turbo (25 W), Custom (18 W).
+pub fn default_presets() -> Vec<Preset> {
+    let mut presets = builtin_presets().to_vec();
+    presets.push(default_custom_preset());
+    presets
+}
+
 impl Default for Config {
     /// Presets "Silent" (10 W), "Performance" (15 W), "Turbo" (25 W), "Custom" (18 W); none active.
     fn default() -> Self {
         Self {
-            presets: vec![
-                Preset {
-                    name: "Silent".to_owned(),
-                    watts: Watts::flat(10),
-                    profile: Profile::LowPower,
-                },
-                Preset {
-                    name: "Performance".to_owned(),
-                    watts: Watts::flat(15),
-                    profile: Profile::Performance,
-                },
-                Preset {
-                    name: "Turbo".to_owned(),
-                    watts: Watts::flat(25),
-                    profile: Profile::Performance,
-                },
-                Preset {
-                    name: "Custom".to_owned(),
-                    watts: Watts::flat(18),
-                    profile: Profile::Balanced,
-                },
-            ],
+            presets: default_presets(),
             active: None,
             last_watts: None,
             last_profile: None,
@@ -343,6 +367,7 @@ impl Config {
     }
 
     /// Adds or replaces by name. The name is 1..=24 characters after trimming; at most 8 presets.
+    /// The three built-in presets (`Silent`, `Performance`, `Turbo`) are locked.
     pub fn upsert(&mut self, mut preset: Preset) -> io::Result<()> {
         let name = preset.name.trim().to_owned();
         let len = name.chars().count();
@@ -350,6 +375,12 @@ impl Config {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("preset name must be 1..={MAX_PRESET_NAME_CHARS} characters"),
+            ));
+        }
+        if is_builtin_preset(&name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("built-in preset '{name}' is locked"),
             ));
         }
         preset.name = name;
@@ -368,8 +399,14 @@ impl Config {
         Ok(())
     }
 
-    /// The last preset cannot be removed; removing the active one clears `active`.
+    /// The built-in presets and the last preset cannot be removed; removing the active one clears `active`.
     pub fn remove(&mut self, name: &str) -> io::Result<()> {
+        if is_builtin_preset(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("built-in preset '{name}' is locked"),
+            ));
+        }
         let Some(index) = self.presets.iter().position(|p| p.name == name) else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -393,6 +430,21 @@ impl Config {
             self.ac_policy.battery_preset = None;
         }
         Ok(())
+    }
+
+    /// Restores `Silent`, `Performance`, `Turbo`, and `Custom` to their factory
+    /// values at the front of the list while preserving other custom presets.
+    pub fn reset_default_presets(&mut self) {
+        let mut restored = default_presets();
+        for preset in self.presets.drain(..) {
+            if is_builtin_preset(&preset.name) || preset.name == "Custom" {
+                continue;
+            }
+            if restored.len() < MAX_PRESETS && !restored.iter().any(|p| p.name == preset.name) {
+                restored.push(preset);
+            }
+        }
+        self.presets = restored;
     }
 }
 
@@ -1203,19 +1255,24 @@ custom = [[20, 0], [70, 0], [75, 0], [80, 0], [85, 0], [90, 0], [96, 0], [99, 0]
 
     #[test]
     fn config_remove_clears_ac_policy_references() {
-        let mut config = Config {
-            ac_policy: AcPolicyConfig {
-                enabled: true,
-                ac_preset: Some("Turbo".into()),
-                battery_preset: Some("Silent".into()),
-            },
-            ..Default::default()
+        let mut config = Config::default();
+        config
+            .upsert(Preset {
+                name: "Travel".into(),
+                watts: Watts::flat(12),
+                profile: Profile::Balanced,
+            })
+            .unwrap();
+        config.ac_policy = AcPolicyConfig {
+            enabled: true,
+            ac_preset: Some("Custom".into()),
+            battery_preset: Some("Travel".into()),
         };
-        config.remove("Turbo").unwrap();
+        config.remove("Custom").unwrap();
         assert_eq!(config.ac_policy.ac_preset, None);
-        assert_eq!(config.ac_policy.battery_preset.as_deref(), Some("Silent"));
+        assert_eq!(config.ac_policy.battery_preset.as_deref(), Some("Travel"));
 
-        config.remove("Silent").unwrap();
+        config.remove("Travel").unwrap();
         assert_eq!(config.ac_policy.battery_preset, None);
         assert!(config.ac_policy.enabled);
     }
@@ -1273,19 +1330,30 @@ custom = [[20, 0], [70, 0], [75, 0], [80, 0], [85, 0], [90, 0], [96, 0], [99, 0]
     }
 
     #[test]
-    fn config_upsert_replaces_trims_and_validates() {
+    fn config_upsert_replaces_trims_validates_and_locks_builtins() {
         let mut config = Config::default();
+        for builtin in ["Silent", "Performance", "Turbo", "  Turbo  "] {
+            let err = config
+                .upsert(Preset {
+                    name: builtin.to_owned(),
+                    watts: Watts::flat(27),
+                    profile: Profile::Balanced,
+                })
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+
         config
             .upsert(Preset {
-                name: "  Turbo  ".to_owned(),
-                watts: Watts::flat(27),
-                profile: Profile::Balanced,
+                name: "  Custom  ".to_owned(),
+                watts: Watts::flat(20),
+                profile: Profile::Performance,
             })
             .unwrap();
         assert_eq!(config.presets.len(), 4);
-        let turbo = config.preset("Turbo").unwrap();
-        assert_eq!(turbo.watts, Watts::flat(27));
-        assert_eq!(turbo.profile, Profile::Balanced);
+        let custom = config.preset("Custom").unwrap();
+        assert_eq!(custom.watts, Watts::flat(20));
+        assert_eq!(custom.profile, Profile::Performance);
 
         for bad_name in ["", "   ", &"x".repeat(25)] {
             let err = config
@@ -1327,7 +1395,7 @@ custom = [[20, 0], [70, 0], [75, 0], [80, 0], [85, 0], [90, 0], [96, 0], [99, 0]
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
-        // Replacing an existing preset at the cap still works.
+        // Replacing an existing custom preset at the cap still works.
         config
             .upsert(Preset {
                 name: "P7".to_owned(),
@@ -1340,25 +1408,56 @@ custom = [[20, 0], [70, 0], [75, 0], [80, 0], [85, 0], [90, 0], [96, 0], [99, 0]
     }
 
     #[test]
-    fn config_remove_clears_active_and_keeps_last() {
+    fn config_remove_locks_builtins_and_clears_active_on_custom() {
         let mut config = Config {
-            active: Some("Turbo".to_owned()),
+            active: Some("Custom".to_owned()),
             ..Default::default()
         };
-        config.remove("Turbo").unwrap();
-        assert!(config.preset("Turbo").is_none());
+        for builtin in BUILTIN_PRESET_NAMES {
+            let err = config.remove(builtin).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        config.remove("Custom").unwrap();
+        assert!(config.preset("Custom").is_none());
         assert_eq!(config.active, None);
         assert_eq!(
-            config.remove("Turbo").unwrap_err().kind(),
+            config.remove("Custom").unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+    }
 
-        config.remove("Silent").unwrap();
-        config.remove("Performance").unwrap();
-        assert_eq!(config.presets.len(), 1);
-        let err = config.remove("Custom").unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(config.presets.len(), 1);
+    #[test]
+    fn config_reset_default_presets_restores_defaults_and_keeps_extras() {
+        let mut config = Config::default();
+        // Simulate hand-edited or broken config.toml.
+        config.presets.clear();
+        config.presets.push(Preset {
+            name: "Silent".to_owned(),
+            watts: Watts::flat(30),
+            profile: Profile::Performance,
+        });
+        config.presets.push(Preset {
+            name: "Indie".to_owned(),
+            watts: Watts::flat(12),
+            profile: Profile::Balanced,
+        });
+        config.presets.push(Preset {
+            name: "Custom".to_owned(),
+            watts: Watts::flat(28),
+            profile: Profile::Performance,
+        });
+
+        config.reset_default_presets();
+        let names: Vec<&str> = config.presets.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["Silent", "Performance", "Turbo", "Custom", "Indie"]);
+        assert_eq!(config.preset("Silent").unwrap().watts, Watts::flat(10));
+        assert_eq!(config.preset("Silent").unwrap().profile, Profile::LowPower);
+        assert_eq!(config.preset("Performance").unwrap().watts, Watts::flat(15));
+        assert_eq!(config.preset("Turbo").unwrap().watts, Watts::flat(25));
+        assert_eq!(config.preset("Custom").unwrap().watts, Watts::flat(18));
+        assert_eq!(config.preset("Custom").unwrap().profile, Profile::Balanced);
+        assert_eq!(config.preset("Indie").unwrap().watts, Watts::flat(12));
     }
 
     #[test]

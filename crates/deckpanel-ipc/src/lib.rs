@@ -244,6 +244,8 @@ pub trait Daemon {
     fn apply_preset(&self, name: &str) -> zbus::Result<()>;
     fn save_preset(&self, preset: PresetDto) -> zbus::Result<()>;
     fn delete_preset(&self, name: &str) -> zbus::Result<()>;
+    /// Restores the default presets (Silent, Performance, Turbo, Custom) to factory values.
+    fn reset_default_presets(&self) -> zbus::Result<()>;
     /// While true, the gamepad only reaches D-Bus, not games. Released if the caller disconnects.
     fn set_hotkey(&self, enabled: bool) -> zbus::Result<()>;
 

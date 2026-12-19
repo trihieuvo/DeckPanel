@@ -792,7 +792,24 @@ impl Service {
         let _hardware = self.hardware.lock().await;
         let mut inner = self.inner.lock().await;
         let mut config = inner.config.clone();
+        let saved_name = preset.name.trim().to_owned();
+        let saved_watts = preset.watts;
+        let saved_profile = preset.profile;
         config.upsert(preset).map_err(io_error)?;
+        let current_watts = self
+            .sysfs
+            .power_limits()
+            .ok()
+            .map(|limits| Watts {
+                spl: limits[0].current,
+                sppt: limits[1].current,
+                fppt: limits[2].current,
+            })
+            .or(config.last_watts);
+        let current_profile = self.sysfs.profile().ok().or(config.last_profile);
+        if current_watts == Some(saved_watts) && current_profile == Some(saved_profile) {
+            config.active = Some(saved_name);
+        }
         config.save(&self.config_path).map_err(io_error)?;
         inner.config = config;
         Ok(())
@@ -804,6 +821,29 @@ impl Service {
         let mut inner = self.inner.lock().await;
         let mut config = inner.config.clone();
         config.remove(name).map_err(io_error)?;
+        config.save(&self.config_path).map_err(io_error)?;
+        inner.config = config;
+        Ok(())
+    }
+
+    pub async fn reset_default_presets(&self, sender: &str) -> Result<(), ServiceError> {
+        self.authorize(sender).await?;
+        let _hardware = self.hardware.lock().await;
+        let mut inner = self.inner.lock().await;
+        let mut config = inner.config.clone();
+        config.reset_default_presets();
+        let active_to_reapply = config.active.as_deref().and_then(|name| {
+            if deckpanel_core::is_builtin_preset(name) || name == "Custom" {
+                config.preset(name).cloned()
+            } else {
+                None
+            }
+        });
+        if let Some(preset) = active_to_reapply {
+            let applied = self.apply_preset_locked(&preset, &inner).await?;
+            config.last_watts = Some(applied);
+            config.last_profile = Some(preset.profile);
+        }
         config.save(&self.config_path).map_err(io_error)?;
         inner.config = config;
         Ok(())
@@ -1962,6 +2002,48 @@ mod tests {
         let state = zbus::block_on(service.get_state()).unwrap();
         assert!(!state.presets.iter().any(|p| p.name == "Test"));
         assert_eq!(state.active_preset, "");
+    }
+
+    #[test]
+    fn builtin_presets_are_locked_and_reset_restores_defaults() {
+        let env = Env::new();
+        let service = env.service();
+        let overwrite_silent = PresetDto {
+            name: "Silent".into(),
+            spl: 30,
+            sppt: 30,
+            fppt: 30,
+            profile: "performance".into(),
+        };
+        assert!(matches!(
+            zbus::block_on(service.save_preset(":1.1", overwrite_silent)).unwrap_err(),
+            ServiceError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            zbus::block_on(service.delete_preset(":1.1", "Turbo")).unwrap_err(),
+            ServiceError::InvalidInput(_)
+        ));
+
+        // Modify Custom and add an extra custom preset, then reset defaults.
+        let edited_custom = PresetDto {
+            name: "Custom".into(),
+            spl: 22,
+            sppt: 22,
+            fppt: 22,
+            profile: "performance".into(),
+        };
+        zbus::block_on(service.save_preset(":1.1", edited_custom)).unwrap();
+        zbus::block_on(service.apply_preset(":1.1", "Custom")).unwrap();
+        zbus::block_on(service.save_preset(":1.1", test_preset())).unwrap();
+        zbus::block_on(service.reset_default_presets(":1.1")).unwrap();
+
+        let state = zbus::block_on(service.get_state()).unwrap();
+        let custom = state.presets.iter().find(|p| p.name == "Custom").unwrap();
+        assert_eq!(custom.spl, 18);
+        assert_eq!(custom.profile, "balanced");
+        assert!(state.presets.iter().any(|p| p.name == "Test"));
+        assert_eq!(state.active_preset, "Custom");
+        assert_eq!(state.limits[0].current, 18);
     }
 
     #[test]

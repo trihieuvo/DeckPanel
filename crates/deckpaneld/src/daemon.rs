@@ -94,6 +94,14 @@ impl DaemonInterface {
         Ok(self.service.delete_preset(&sender, name).await?)
     }
 
+    async fn reset_default_presets(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let sender = sender_of(&header)?;
+        Ok(self.service.reset_default_presets(&sender).await?)
+    }
+
     async fn set_hotkey(
         &self,
         enabled: bool,

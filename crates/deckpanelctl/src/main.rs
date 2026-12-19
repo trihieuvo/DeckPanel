@@ -121,6 +121,7 @@ enum PresetCommand {
         profile: Profile,
     },
     Delete(String),
+    Reset,
 }
 
 fn parse_u32(s: &str, what: &str) -> Result<u32, String> {
@@ -402,7 +403,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
         }
         "preset" => {
             if rest.len() < 2 {
-                return Err("usage: preset list|apply|save|delete ...".to_owned());
+                return Err("usage: preset list|apply|save|delete|reset ...".to_owned());
             }
             let sub = match rest[1].as_str() {
                 "list" => {
@@ -437,6 +438,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                         return Err("usage: preset delete <name>".to_owned());
                     }
                     PresetCommand::Delete(rest[2].clone())
+                }
+                "reset" => {
+                    if rest.len() != 2 {
+                        return Err("usage: preset reset".to_owned());
+                    }
+                    PresetCommand::Reset
                 }
                 other => return Err(format!("invalid preset subcommand: {other}")),
             };
@@ -952,6 +959,13 @@ async fn run(cli: &Cli) -> Result<(), String> {
                     .map_err(|e| format!("failed to delete preset: {}", one_line(e)))?;
                 println!("Deleted preset '{name}'");
             }
+            PresetCommand::Reset => {
+                proxy
+                    .reset_default_presets()
+                    .await
+                    .map_err(|e| format!("failed to reset presets: {}", one_line(e)))?;
+                println!("Restored default presets (Silent, Performance, Turbo, Custom)");
+            }
         },
     }
     Ok(())
@@ -1240,6 +1254,10 @@ mod tests {
         assert_eq!(
             ok(&["preset", "delete", "Turbo"]).command,
             Command::Preset(PresetCommand::Delete("Turbo".into()))
+        );
+        assert_eq!(
+            ok(&["preset", "reset"]).command,
+            Command::Preset(PresetCommand::Reset)
         );
     }
 

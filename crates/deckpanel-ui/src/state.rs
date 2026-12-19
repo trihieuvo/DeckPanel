@@ -4,10 +4,9 @@
 use std::time::{Duration, Instant};
 
 use deckpanel_core::{
-    RgbEffect,
     BatteryReading, BatteryStatus, FanMode, FirmwareOption, PowerLimit, Profile,
-    RGB_PRESET_COLORS, Telemetry, Watts, default_fan_custom_points, enforce_fan_safety,
-    fan_safety_floor, valid_battery_time_secs,
+    RGB_PRESET_COLORS, RgbEffect, Telemetry, Watts, default_fan_custom_points, enforce_fan_safety,
+    fan_safety_floor, is_builtin_preset, valid_battery_time_secs,
 };
 use deckpanel_ipc::{
     AcPolicyDto, FanStateDto, FirmwareStateDto, InhibitorDto, InputMode, InputModeDto,
@@ -47,6 +46,7 @@ pub enum IoCommand {
     ApplyPreset(String),
     SavePreset(PresetDto),
     DeletePreset(String),
+    ResetDefaultPresets,
     SetFanMode(FanMode),
     SetCustomFanCurve(Vec<(u8, u8)>),
     SetCpuBoost(bool),
@@ -76,17 +76,30 @@ pub enum IoCommand {
 pub enum Tab {
     Quick,
     Performance,
+    Media,
+    Rgb,
+    Power,
     System,
 }
 
 impl Tab {
-    pub const ALL: [Self; 3] = [Self::Quick, Self::Performance, Self::System];
+    pub const ALL: [Self; 6] = [
+        Self::Quick,
+        Self::Performance,
+        Self::Media,
+        Self::Rgb,
+        Self::Power,
+        Self::System,
+    ];
 
     pub fn label(self, lang: Lang) -> &'static str {
         let s = lang.strings();
         match self {
             Self::Quick => s.tab_quick,
             Self::Performance => s.tab_performance,
+            Self::Media => s.tab_media,
+            Self::Rgb => s.tab_rgb,
+            Self::Power => s.tab_power,
             Self::System => s.tab_system,
         }
     }
@@ -96,6 +109,9 @@ impl Tab {
         match self {
             Self::Quick => s.rail_quick,
             Self::Performance => s.rail_performance,
+            Self::Media => s.rail_media,
+            Self::Rgb => s.rail_rgb,
+            Self::Power => s.rail_power,
             Self::System => s.rail_system,
         }
     }
@@ -137,6 +153,7 @@ pub enum UiAction {
     SavePreset,
     AddPreset,
     DeletePreset,
+    ResetDefaultPresets,
     SetScreen(ScreenPref),
     SetBrightness(u8),
     SetVolume(u8),
@@ -185,7 +202,6 @@ pub enum Row {
     Wifi,
     Bluetooth,
     InputMode,
-    SteamFps,
     Preset,
     Tdp,
     Spl,
@@ -208,9 +224,10 @@ pub enum Row {
     AcPreset,
     BatteryPreset,
     SavePreset,
-    /// "Add preset" and "Delete preset" share one line; left/right switches
+    /// "Add custom" and "Delete preset" share one line; left/right switches
     /// between the two buttons.
     PresetActions,
+    ResetPresets,
     Screen,
     Power,
     Tools,
@@ -297,10 +314,13 @@ pub struct App {
     pub presets: Vec<PresetDto>,
     pub active_preset: String,
     pub selected_preset: usize,
+    preset_selection_initialized: bool,
     pending_select_preset: Option<String>,
     /// Preset whose deletion waits for a second tap.
     pub confirm_delete: Option<String>,
-    /// 0 = "Add preset", 1 = "Delete preset" inside [`Row::PresetActions`].
+    /// True while "Restore default presets" waits for a second confirmation tap.
+    pub confirm_reset_presets: bool,
+    /// 0 = "Add custom", 1 = "Delete preset" inside [`Row::PresetActions`].
     pub preset_action_selected: usize,
     pub profile: Profile,
     /// 0 when the battery has no charge threshold.
@@ -401,8 +421,10 @@ impl App {
             presets: Vec::new(),
             active_preset: String::new(),
             selected_preset: 0,
+            preset_selection_initialized: false,
             pending_select_preset: None,
             confirm_delete: None,
+            confirm_reset_presets: false,
             preset_action_selected: 0,
             profile: Profile::Balanced,
             charge_limit: 0,
@@ -476,28 +498,14 @@ impl App {
 
     pub fn row_list(&self) -> Vec<Row> {
         match self.tab {
-            Tab::Quick => {
-                let mut rows = vec![
-                    Row::Brightness,
-                    Row::Volume,
-                    Row::AudioOutput,
-                    Row::MicMute,
-                    Row::RefreshRate,
-                    Row::Vrr,
-                    Row::Rotation,
-                ];
-                if self.display.rotation_pending {
-                    rows.push(Row::RotationConfirm);
-                }
-                rows.extend([
-                    Row::Wifi,
-                    Row::Bluetooth,
-                    Row::InputMode,
-                    Row::SteamFps,
-                    Row::Tools,
-                ]);
-                rows
-            }
+            Tab::Quick => vec![
+                Row::InputMode,
+                Row::Tools,
+                Row::Brightness,
+                Row::Volume,
+                Row::Wifi,
+                Row::Bluetooth,
+            ],
             Tab::Performance => {
                 let mut rows = vec![Row::Preset, Row::Tdp];
                 if self.tdp_expanded {
@@ -511,19 +519,20 @@ impl App {
                 if self.fan_mode == FanMode::Custom && self.fan_available {
                     rows.push(Row::FanCurve);
                 }
-                rows.extend([Row::SavePreset, Row::PresetActions]);
+                rows.extend([Row::SavePreset, Row::PresetActions, Row::ResetPresets]);
                 rows
             }
-            Tab::System => {
-                let mut rows = vec![
-                    Row::Charge,
-                    Row::AcPolicy,
-                    Row::AcPreset,
-                    Row::BatteryPreset,
-                    Row::Screen,
-                    Row::Rgb,
-                ];
-                if self.rgb_available {
+            Tab::Media => {
+                let mut rows = vec![Row::RefreshRate, Row::Vrr, Row::Rotation];
+                if self.display.rotation_pending {
+                    rows.push(Row::RotationConfirm);
+                }
+                rows.extend([Row::Screen, Row::AudioOutput, Row::MicMute]);
+                rows
+            }
+            Tab::Rgb => {
+                let mut rows = vec![Row::Rgb];
+                if self.rgb_available && self.rgb_enabled {
                     rows.push(Row::RgbEffect);
                     // Rainbow and battery pick their own colors.
                     if self.rgb_effect_uses_color() {
@@ -531,10 +540,16 @@ impl App {
                     }
                     rows.push(Row::RgbBrightness);
                 }
-                rows.extend([Row::BootSound, Row::McuPowersave]);
-                rows.push(Row::Power);
                 rows
             }
+            Tab::Power => vec![
+                Row::Power,
+                Row::Charge,
+                Row::AcPolicy,
+                Row::AcPreset,
+                Row::BatteryPreset,
+            ],
+            Tab::System => vec![Row::BootSound, Row::McuPowersave],
         }
     }
 
@@ -555,7 +570,6 @@ impl App {
                 Row::Rotation => 160.0, // 2x2 grid
                 Row::RotationConfirm => 126.0,
                 Row::InputMode => 132.0,
-                Row::SteamFps => 94.0,
                 Row::Tools => 108.0,
                 Row::Preset => 60.0 + 52.0 * preset_lines,
                 Row::Tdp => 164.0,
@@ -572,12 +586,13 @@ impl App {
                 Row::RgbBrightness => 108.0,
                 Row::AcPolicy => 72.0,
                 Row::AcPreset | Row::BatteryPreset => 102.0,
-                Row::SavePreset => 96.0,
+                Row::SavePreset => 104.0,
                 Row::PresetActions => 72.0,
+                Row::ResetPresets => 122.0,
             };
             body + card_gap
         };
-        const TELEMETRY: f32 = 196.0;
+        const TELEMETRY: f32 = 224.0;
         const SCROLL_PAD_V: f32 = 30.0;
         let rows = self.row_list();
         let selected = self.selected_row.min(rows.len() - 1);
@@ -628,8 +643,35 @@ impl App {
         rows[self.selected_row.min(rows.len().saturating_sub(1))]
     }
 
+    pub fn is_active_preset_locked(&self) -> bool {
+        is_builtin_preset(&self.active_preset)
+    }
+
+    pub fn is_selected_preset_locked(&self) -> bool {
+        self.presets
+            .get(self.selected_preset)
+            .is_some_and(|preset| is_builtin_preset(&preset.name))
+    }
+
+    pub fn selected_preset_has_unsaved_changes(&self) -> bool {
+        let Some(preset) = self.presets.get(self.selected_preset) else {
+            return false;
+        };
+        if is_builtin_preset(&preset.name) {
+            return false;
+        }
+        preset.spl != self.watts.spl
+            || preset.sppt != self.watts.sppt
+            || preset.fppt != self.watts.fppt
+            || preset.profile != self.profile.as_str()
+    }
+
     pub fn can_edit_tdp(&self) -> bool {
-        self.daemon_online && self.limits_known
+        self.daemon_online && self.limits_known && !self.is_active_preset_locked()
+    }
+
+    pub fn can_edit_profile(&self) -> bool {
+        self.daemon_online && !self.is_active_preset_locked()
     }
 
     /// The single TDP bar spans the sustained limit; boost limits are raised to
@@ -670,6 +712,23 @@ impl App {
         self.active_preset = state.active_preset;
         if self.presets.is_empty() {
             self.selected_preset = 0;
+        } else if !self.preset_selection_initialized {
+            self.preset_selection_initialized = true;
+            if let Some(index) = self
+                .presets
+                .iter()
+                .position(|p| !self.active_preset.is_empty() && p.name == self.active_preset)
+            {
+                self.selected_preset = index;
+            } else if let Some(index) = self
+                .presets
+                .iter()
+                .position(|p| !is_builtin_preset(&p.name))
+            {
+                self.selected_preset = index;
+            } else {
+                self.selected_preset = 0;
+            }
         } else {
             self.selected_preset = self.selected_preset.min(self.presets.len() - 1);
         }
@@ -977,7 +1036,7 @@ impl App {
     }
 
     fn select_power_row(&mut self) {
-        self.tab = Tab::System;
+        self.tab = Tab::Power;
         if let Some(index) = self.row_list().iter().position(|row| *row == Row::Power) {
             self.selected_row = index;
         }
@@ -990,6 +1049,7 @@ impl App {
             self.drop_unapplied_selection();
         }
         self.confirm_delete = None;
+        self.confirm_reset_presets = false;
         self.power_confirm = None;
         self.fan_editing = false;
     }
@@ -1267,11 +1327,19 @@ impl App {
         RgbEffect::from_u8(self.rgb_effect).is_none_or(RgbEffect::uses_color)
     }
 
+    fn clamp_selected_row(&mut self) {
+        let rows = self.row_list().len();
+        if rows > 0 && self.selected_row >= rows {
+            self.selected_row = rows - 1;
+        }
+    }
+
     fn set_rgb_effect(&mut self, effect: u8) -> Vec<IoCommand> {
         if !self.require_rgb() || (self.rgb_effect == effect && self.pending_rgb.is_none()) {
             return Vec::new();
         }
         self.rgb_effect = effect;
+        self.clamp_selected_row();
         self.rgb_command()
     }
 
@@ -1289,6 +1357,7 @@ impl App {
             return Vec::new();
         }
         self.rgb_enabled = enabled;
+        self.clamp_selected_row();
         self.rgb_command()
     }
 
@@ -1726,6 +1795,9 @@ impl App {
         if action != UiAction::DeletePreset {
             self.confirm_delete = None;
         }
+        if action != UiAction::ResetDefaultPresets {
+            self.confirm_reset_presets = false;
+        }
         if !matches!(action, UiAction::PowerPress(_)) {
             self.power_confirm = None;
         }
@@ -1785,6 +1857,7 @@ impl App {
             UiAction::SavePreset => self.save_selected_preset(),
             UiAction::AddPreset => self.add_preset(),
             UiAction::DeletePreset => self.delete_selected_preset(),
+            UiAction::ResetDefaultPresets => self.reset_default_presets(),
             UiAction::SetScreen(screen) => self.set_screen(screen),
             UiAction::SetBrightness(percent) => self.set_brightness(percent, now),
             UiAction::SetVolume(percent) => self.set_volume(percent, now),
@@ -1834,6 +1907,9 @@ impl App {
             false
         } else if !self.limits_known {
             self.warn(self.lang.strings().warn_tdp_limits_unknown);
+            false
+        } else if self.is_active_preset_locked() {
+            self.warn(self.lang.strings().warn_preset_locked);
             false
         } else {
             true
@@ -1996,6 +2072,10 @@ impl App {
             self.warn(self.lang.strings().warn_daemon_offline);
             return Vec::new();
         }
+        if self.is_active_preset_locked() {
+            self.warn(self.lang.strings().warn_preset_locked);
+            return Vec::new();
+        }
         if profile == self.profile {
             return Vec::new();
         }
@@ -2061,6 +2141,10 @@ impl App {
             self.warn(self.lang.strings().warn_no_presets);
             return Vec::new();
         };
+        if is_builtin_preset(&preset.name) {
+            self.warn(self.lang.strings().warn_preset_locked);
+            return Vec::new();
+        }
         let dto = self.current_preset_dto(preset.name.clone());
         vec![IoCommand::SavePreset(dto)]
     }
@@ -2092,6 +2176,10 @@ impl App {
         let Some(preset) = self.presets.get(self.selected_preset) else {
             return Vec::new();
         };
+        if is_builtin_preset(&preset.name) {
+            self.warn(self.lang.strings().warn_preset_locked);
+            return Vec::new();
+        }
         let name = preset.name.clone();
         if self.confirm_delete.as_ref() != Some(&name) {
             self.confirm_delete = Some(name);
@@ -2099,6 +2187,19 @@ impl App {
         }
         self.confirm_delete = None;
         vec![IoCommand::DeletePreset(name)]
+    }
+
+    fn reset_default_presets(&mut self) -> Vec<IoCommand> {
+        if !self.daemon_online {
+            self.warn(self.lang.strings().warn_daemon_offline);
+            return Vec::new();
+        }
+        if !self.confirm_reset_presets {
+            self.confirm_reset_presets = true;
+            return Vec::new();
+        }
+        self.confirm_reset_presets = false;
+        vec![IoCommand::ResetDefaultPresets]
     }
 
     fn cycle_preset(&mut self, delta: i32) {
@@ -2139,6 +2240,7 @@ impl App {
         }
         if action != NavAction::Enter {
             self.confirm_delete = None;
+            self.confirm_reset_presets = false;
         }
         let enter_on_power = action == NavAction::Enter && self.current_row() == Row::Power;
         if action != NavAction::Close && !enter_on_power {
@@ -2201,7 +2303,6 @@ impl App {
             Row::Wifi => self.set_wifi(delta > 0),
             Row::Bluetooth => self.set_bluetooth(delta > 0),
             Row::InputMode => self.cycle_input_mode(delta),
-            Row::SteamFps => Vec::new(),
             Row::Preset => {
                 self.cycle_preset(delta);
                 Vec::new()
@@ -2252,13 +2353,15 @@ impl App {
                 }
                 Vec::new()
             }
+            Row::ResetPresets => Vec::new(),
             Row::Screen => self.cycle_screen(delta),
             Row::Power => {
                 self.cycle_power_choice(delta);
                 Vec::new()
             }
             Row::Tools => {
-                self.tool_selected = if delta < 0 { 0 } else { 1 };
+                let current = (self.tool_selected.min(2)) as i32;
+                self.tool_selected = (current + delta).rem_euclid(3) as usize;
                 Vec::new()
             }
         }
@@ -2288,7 +2391,6 @@ impl App {
             Row::Wifi => self.set_wifi(!self.wifi.enabled),
             Row::Bluetooth => self.set_bluetooth(!self.bluetooth.enabled),
             Row::InputMode => self.cycle_input_mode(1),
-            Row::SteamFps => self.toggle_steam_fps(),
             Row::Preset => self.handle_ui(UiAction::ApplyPreset(self.selected_preset), now),
             Row::Tdp => {
                 self.tdp_expanded = !self.tdp_expanded;
@@ -2327,16 +2429,14 @@ impl App {
                     self.delete_selected_preset()
                 }
             }
+            Row::ResetPresets => self.reset_default_presets(),
             Row::Screen => self.cycle_screen(1),
             Row::Power => self.press_power(self.power_choice, now),
-            Row::Tools => {
-                let action = if self.tool_selected == 0 {
-                    PostCloseAction::VirtualKeyboard
-                } else {
-                    PostCloseAction::Screenshot
-                };
-                self.request_close_with(action)
-            }
+            Row::Tools => match self.tool_selected {
+                0 => self.toggle_steam_fps(),
+                1 => self.request_close_with(PostCloseAction::VirtualKeyboard),
+                _ => self.request_close_with(PostCloseAction::Screenshot),
+            },
         }
     }
 }
@@ -2422,8 +2522,8 @@ mod tests {
             limits: vec![limit(15, 5, 30), limit(18, 6, 35), limit(25, 8, 45)],
             profile: "balanced".to_owned(),
             charge_limit: 80,
-            presets: vec![preset("Silent", 10), preset("Turbo", 25)],
-            active_preset: "Silent".to_owned(),
+            presets: vec![preset("Silent", 10), preset("Turbo", 25), preset("Custom", 18)],
+            active_preset: "Custom".to_owned(),
         }
     }
 
@@ -2452,8 +2552,13 @@ mod tests {
         );
         assert_eq!(app.profile, Profile::Balanced);
         assert_eq!(app.charge_limit, 80);
-        assert_eq!(app.selected_preset, 1);
-        assert_eq!(app.presets.len(), 2);
+        // Initial load syncs to active_preset ("Custom" at index 2).
+        assert_eq!(app.selected_preset, 2);
+        assert_eq!(app.presets.len(), 3);
+        // Subsequent refresh clamps an out-of-range selected_preset.
+        app.selected_preset = 99;
+        app.apply_daemon_state(daemon_state());
+        assert_eq!(app.selected_preset, 2);
     }
 
     #[test]
@@ -2672,7 +2777,7 @@ mod tests {
         assert_eq!(
             cmds,
             vec![IoCommand::SavePreset(PresetDto {
-                name: "Silent".into(),
+                name: "Custom".into(),
                 spl: 22,
                 sppt: 22,
                 fppt: 22,
@@ -2694,12 +2799,14 @@ mod tests {
 
         app.handle_ui(UiAction::DeletePreset, now);
         let cmds = app.handle_ui(UiAction::DeletePreset, now);
-        assert_eq!(cmds, vec![IoCommand::DeletePreset("Silent".into())]);
+        assert_eq!(cmds, vec![IoCommand::DeletePreset("Custom".into())]);
 
         let cmds = app.handle_ui(UiAction::ApplyPreset(1), now);
         assert_eq!(cmds, vec![IoCommand::ApplyPreset("Turbo".into())]);
         assert_eq!(app.selected_preset, 1);
 
+        app.cycle_preset(1);
+        assert_eq!(app.selected_preset, 2);
         app.cycle_preset(1);
         assert_eq!(app.selected_preset, 0);
     }
@@ -2762,7 +2869,9 @@ mod tests {
             .position(|row| *row == Row::Preset)
             .unwrap();
         assert_eq!(app.current_row(), Row::Preset);
-        // Right cycles preset selection without applying.
+        // Right cycles preset selection without applying (2 -> 0 -> 1).
+        app.handle_nav(NavAction::Right, false, t0);
+        assert_eq!(app.selected_preset, 0);
         app.handle_nav(NavAction::Right, false, t0);
         assert_eq!(app.selected_preset, 1);
         // Enter applies the selected preset.
@@ -2807,6 +2916,7 @@ mod tests {
                 Row::FanMode,
                 Row::SavePreset,
                 Row::PresetActions,
+                Row::ResetPresets,
             ]
         );
         // Navigate to Profile row: Preset(0) Tdp(1) Spl(2) Sppt(3) Fppt(4) Profile(5)
@@ -2817,9 +2927,10 @@ mod tests {
         let cmds = app.handle_nav(NavAction::Right, false, now);
         assert_eq!(cmds.len(), 1);
         assert_eq!(app.profile, Profile::Performance);
-        // The System tab has Charge; it toggles between 80 and 100.
-        app.handle_nav(NavAction::NextTab, false, now);
-        assert_eq!(app.tab, Tab::System);
+        // The Power tab has Power then Charge; Charge toggles between 80 and 100.
+        app.handle_ui(UiAction::SelectTab(Tab::Power), now);
+        assert_eq!(app.tab, Tab::Power);
+        app.handle_nav(NavAction::Down, false, now);
         assert_eq!(app.current_row(), Row::Charge);
         assert_eq!(
             app.handle_nav(NavAction::Enter, false, now),
@@ -2922,7 +3033,7 @@ mod tests {
         let mut app = online();
         app.connectors = vec!["DP-2".into(), "eDP-1".into()];
         let now = Instant::now();
-        app.tab = Tab::System;
+        app.tab = Tab::Media;
         app.selected_row = app
             .row_list()
             .iter()
@@ -2948,7 +3059,7 @@ mod tests {
             .position(|row| *row == Row::PresetActions)
             .unwrap();
         assert_eq!(actions, save + 1);
-        assert_eq!(actions, rows.len() - 1);
+        assert_eq!(actions, rows.len() - 2);
         app.selected_row = actions;
         assert_eq!(app.current_row(), Row::PresetActions);
         assert_eq!(app.preset_action_selected, 0);
@@ -2960,13 +3071,13 @@ mod tests {
         assert!(app.handle_nav(NavAction::Left, false, now).is_empty());
         assert_eq!(app.preset_action_selected, 0);
 
-        // Enter on the delete button still needs two taps.
+        // Enter on the delete button still needs two taps (selected_preset is "Custom").
         app.handle_nav(NavAction::Right, false, now);
         assert!(app.handle_nav(NavAction::Enter, false, now).is_empty());
         assert!(app.confirm_delete.is_some());
         assert_eq!(
             app.handle_nav(NavAction::Enter, false, now),
-            vec![IoCommand::DeletePreset("Silent".into())]
+            vec![IoCommand::DeletePreset("Custom".into())]
         );
         assert_eq!(app.confirm_delete, None);
 
@@ -2995,6 +3106,8 @@ mod tests {
         app.handle_nav(NavAction::Down, false, now);
         assert_eq!(app.current_row(), Row::PresetActions);
         app.handle_nav(NavAction::Down, false, now);
+        assert_eq!(app.current_row(), Row::ResetPresets);
+        app.handle_nav(NavAction::Down, false, now);
         assert_eq!(app.current_row(), Row::Preset);
     }
 
@@ -3008,7 +3121,7 @@ mod tests {
         assert!(app.handle_ui(UiAction::DeletePreset, now).is_empty());
         assert_eq!(
             app.handle_ui(UiAction::DeletePreset, now),
-            vec![IoCommand::DeletePreset("Silent".into())]
+            vec![IoCommand::DeletePreset("Custom".into())]
         );
         assert_eq!(app.confirm_delete, None);
     }
@@ -3025,7 +3138,8 @@ mod tests {
             color: 0xFF_00_00,
             effect: 1,
         });
-        assert!(app.row_list().contains(&Row::RgbColor) || app.tab != Tab::System);
+        app.tab = Tab::Rgb;
+        assert!(app.row_list().contains(&Row::RgbColor));
         assert!(app.rgb_effect_uses_color());
         assert_eq!(
             app.handle_ui(UiAction::SetRgbEffect(3), now),
@@ -3037,7 +3151,6 @@ mod tests {
             }]
         );
         assert!(!app.rgb_effect_uses_color());
-        app.tab = Tab::System;
         assert!(app.row_list().contains(&Row::RgbEffect));
         assert!(!app.row_list().contains(&Row::RgbColor));
     }
@@ -3046,13 +3159,14 @@ mod tests {
     fn rgb_controls_only_work_when_led_is_available_and_debounce_brightness() {
         let mut app = online();
         let now = Instant::now();
-        app.tab = Tab::System;
+        app.tab = Tab::Rgb;
         assert!(!app.rgb_available);
         assert!(app.handle_ui(UiAction::SetRgbEnabled(true), now).is_empty());
         assert!(app.handle_ui(UiAction::SetRgbColor(0xFF_00_00), now).is_empty());
         assert!(app.handle_ui(UiAction::SetRgbBrightness(60), now).is_empty());
         assert!(app.notice.is_some());
 
+        // When RGB is off, child rows are hidden to keep the RGB tab tidy.
         app.apply_rgb_state(RgbStateDto {
             available: true,
             enabled: false,
@@ -3060,8 +3174,7 @@ mod tests {
             effect: 0,
             color: 0xFF_FF_FF,
         });
-        assert!(app.row_list().contains(&Row::RgbColor));
-        assert!(app.row_list().contains(&Row::RgbBrightness));
+        assert_eq!(app.row_list(), vec![Row::Rgb]);
 
         assert_eq!(
             app.handle_ui(UiAction::SetRgbEnabled(true), now),
@@ -3072,6 +3185,8 @@ mod tests {
                 effect: 0,
             }]
         );
+        assert!(app.row_list().contains(&Row::RgbColor));
+        assert!(app.row_list().contains(&Row::RgbBrightness));
         assert_eq!(
             app.handle_ui(UiAction::SetRgbColor(0xFF_00_00), now),
             vec![IoCommand::SetRgb {
@@ -3104,7 +3219,7 @@ mod tests {
         assert!(!app.pending_debounce());
 
         // D-pad: left/right on the brightness row nudges by 5 %, enters toggle.
-        app.tab = Tab::System;
+        app.tab = Tab::Rgb;
         app.selected_row = app
             .row_list()
             .iter()
@@ -3122,6 +3237,8 @@ mod tests {
                 effect: 0,
             }]
         );
+        // Turning RGB off collapses child rows immediately.
+        assert_eq!(app.row_list(), vec![Row::Rgb]);
 
         // Missing LED: rows collapse and commands are ignored.
         app.apply_rgb_state(RgbStateDto {
@@ -3223,25 +3340,19 @@ mod tests {
         assert_eq!(
             app.row_list(),
             vec![
+                Row::InputMode,
+                Row::Tools,
                 Row::Brightness,
                 Row::Volume,
-                Row::AudioOutput,
-                Row::MicMute,
-                Row::RefreshRate,
-                Row::Vrr,
-                Row::Rotation,
                 Row::Wifi,
                 Row::Bluetooth,
-                Row::InputMode,
-                Row::SteamFps,
-                Row::Tools,
             ]
         );
-        // Up from the first row wraps inside Nhanh, never into another tab.
+        // Up from the first row wraps inside Quick, never into another tab.
         app.handle_nav(NavAction::Up, false, now);
-        assert_eq!(app.current_row(), Row::Tools);
+        assert_eq!(app.current_row(), Row::Bluetooth);
         app.handle_nav(NavAction::Down, false, now);
-        assert_eq!(app.current_row(), Row::Brightness);
+        assert_eq!(app.current_row(), Row::InputMode);
 
         app.handle_nav(NavAction::NextTab, false, now);
         assert_eq!(app.tab, Tab::Performance);
@@ -3257,28 +3368,51 @@ mod tests {
                 Row::FanMode,
                 Row::SavePreset,
                 Row::PresetActions,
+                Row::ResetPresets,
             ]
         );
         app.handle_nav(NavAction::Up, false, now);
-        assert_eq!(app.current_row(), Row::PresetActions);
+        assert_eq!(app.current_row(), Row::ResetPresets);
 
         app.handle_nav(NavAction::NextTab, false, now);
-        assert_eq!(app.tab, Tab::System);
+        assert_eq!(app.tab, Tab::Media);
         assert_eq!(app.selected_row, 0);
         assert_eq!(
             app.row_list(),
             vec![
+                Row::RefreshRate,
+                Row::Vrr,
+                Row::Rotation,
+                Row::Screen,
+                Row::AudioOutput,
+                Row::MicMute,
+            ]
+        );
+
+        app.handle_nav(NavAction::NextTab, false, now);
+        assert_eq!(app.tab, Tab::Rgb);
+        assert_eq!(app.selected_row, 0);
+        assert_eq!(app.row_list(), vec![Row::Rgb]);
+
+        app.handle_nav(NavAction::NextTab, false, now);
+        assert_eq!(app.tab, Tab::Power);
+        assert_eq!(app.selected_row, 0);
+        assert_eq!(
+            app.row_list(),
+            vec![
+                Row::Power,
                 Row::Charge,
                 Row::AcPolicy,
                 Row::AcPreset,
                 Row::BatteryPreset,
-                Row::Screen,
-                Row::Rgb,
-                Row::BootSound,
-                Row::McuPowersave,
-                Row::Power,
             ]
         );
+
+        app.handle_nav(NavAction::NextTab, false, now);
+        assert_eq!(app.tab, Tab::System);
+        assert_eq!(app.selected_row, 0);
+        assert_eq!(app.row_list(), vec![Row::BootSound, Row::McuPowersave]);
+
         app.handle_nav(NavAction::NextTab, false, now);
         assert_eq!(app.tab, Tab::Quick);
         app.handle_nav(NavAction::PrevTab, false, now);
@@ -3302,19 +3436,26 @@ mod tests {
     fn changing_tab_cancels_confirmations() {
         let mut app = online();
         let now = Instant::now();
-        // Power confirmation is cancelled by leaving the System tab.
+        // Power confirmation is cancelled by leaving the Power tab.
         select_power_row(&mut app);
         app.handle_nav(NavAction::Enter, false, now);
         assert!(app.power_confirmation(now).is_some());
         app.handle_nav(NavAction::PrevTab, false, now);
-        assert_eq!(app.tab, Tab::Performance);
+        assert_eq!(app.tab, Tab::Rgb);
         assert_eq!(app.power_confirmation(now), None);
 
-        // Delete confirmation is cancelled by switching tabs too.
+        // Delete & reset confirmations are cancelled by switching tabs too.
+        app.handle_ui(UiAction::SelectTab(Tab::Performance), now);
         app.handle_ui(UiAction::DeletePreset, now);
         assert!(app.confirm_delete.is_some());
         app.handle_nav(NavAction::NextTab, false, now);
         assert_eq!(app.confirm_delete, None);
+
+        app.handle_ui(UiAction::SelectTab(Tab::Performance), now);
+        app.handle_ui(UiAction::ResetDefaultPresets, now);
+        assert!(app.confirm_reset_presets);
+        app.handle_nav(NavAction::NextTab, false, now);
+        assert!(!app.confirm_reset_presets);
 
         // Touch tab selection also cancels pending confirmations.
         select_power_row(&mut app);
@@ -3354,24 +3495,19 @@ mod tests {
         assert_eq!(
             app.row_list(),
             vec![
+                Row::InputMode,
+                Row::Tools,
                 Row::Brightness,
                 Row::Volume,
-                Row::AudioOutput,
-                Row::MicMute,
-                Row::RefreshRate,
-                Row::Vrr,
-                Row::Rotation,
                 Row::Wifi,
                 Row::Bluetooth,
-                Row::InputMode,
-                Row::SteamFps,
-                Row::Tools,
             ]
         );
         app.tab = Tab::Performance;
         assert_eq!(app.row_list()[0], Row::Preset);
         app.tab = Tab::Quick;
         let now = Instant::now();
+        app.selected_row = 2;
         assert_eq!(app.current_row(), Row::Brightness);
         assert!(app.handle_ui(UiAction::SetBrightness(40), now).is_empty());
         assert!(app.handle_nav(NavAction::Right, false, now).is_empty());
@@ -3404,6 +3540,11 @@ mod tests {
     fn gamepad_navigation_adjusts_by_five_percent_and_toggles_mute() {
         let mut app = quick_ready();
         let now = Instant::now();
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::Brightness)
+            .unwrap();
         assert_eq!(app.current_row(), Row::Brightness);
         assert_eq!(
             app.handle_nav(NavAction::Left, false, now),
@@ -3580,6 +3721,7 @@ mod tests {
     #[test]
     fn refresh_rate_and_vrr_lock_duplicate_changes() {
         let mut app = quick_ready();
+        app.tab = Tab::Media;
         let now = Instant::now();
         app.apply_quick_state(snapshot_with_display(display_state(59.95)), now);
         app.selected_row = app
@@ -3658,6 +3800,7 @@ mod tests {
     #[test]
     fn display_rotation_needs_confirmation_and_works_from_nav() {
         let mut app = quick_ready();
+        app.tab = Tab::Media;
         let now = Instant::now();
         app.apply_quick_state(snapshot_with_display(display_state(119.95)), now);
         assert!(app.row_list().contains(&Row::Rotation));
@@ -3722,8 +3865,9 @@ mod tests {
         app.selected_row = app
             .row_list()
             .iter()
-            .position(|row| *row == Row::SteamFps)
+            .position(|row| *row == Row::Tools)
             .unwrap();
+        app.tool_selected = 0;
         let commands = app.handle_nav(NavAction::Enter, false, now);
         assert!(commands.contains(&IoCommand::Shutdown));
         assert_eq!(app.post_close_action, Some(PostCloseAction::ToggleSteamFps));
@@ -3796,8 +3940,10 @@ mod tests {
         assert_eq!(app.tool_selected, 0);
         app.handle_nav(NavAction::Right, false, now);
         assert_eq!(app.tool_selected, 1);
+        app.handle_nav(NavAction::Right, false, now);
+        assert_eq!(app.tool_selected, 2);
         app.handle_nav(NavAction::Left, false, now);
-        assert_eq!(app.tool_selected, 0);
+        assert_eq!(app.tool_selected, 1);
         let commands = app.handle_nav(NavAction::Enter, false, now);
         assert!(commands.contains(&IoCommand::Shutdown));
         assert_eq!(app.post_close_action, Some(PostCloseAction::VirtualKeyboard));
@@ -3828,6 +3974,7 @@ mod tests {
     #[test]
     fn audio_output_and_mic_navigation_and_touch() {
         let mut app = quick_ready();
+        app.tab = Tab::Media;
         let now = Instant::now();
         app.selected_row = app
             .row_list()
@@ -3917,9 +4064,8 @@ mod tests {
         let mut snapshot = radio_snapshot(wifi_state(false), bluetooth_state(false));
         app.apply_quick_state(snapshot.clone(), now);
 
-        // Brightness(0) Volume(1) AudioOutput(2) MicMute(3) RefreshRate(4)
-        // Vrr(5) Rotation(6) Wifi(7) Bluetooth(8) Tools(9).
-        for _ in 0..7 {
+        // InputMode(0) Tools(1) Brightness(2) Volume(3) Wifi(4) Bluetooth(5).
+        for _ in 0..4 {
             app.handle_nav(NavAction::Down, false, now);
         }
         assert_eq!(app.current_row(), Row::Wifi);
@@ -4087,7 +4233,7 @@ mod tests {
     }
 
     fn select_power_row(app: &mut App) {
-        app.tab = Tab::System;
+        app.tab = Tab::Power;
         app.selected_row = app
             .row_list()
             .iter()
@@ -4299,7 +4445,7 @@ mod tests {
             Some(PowerAction::PowerOff)
         );
         assert_eq!(app.current_row(), Row::Power);
-        assert_eq!(app.tab, Tab::System);
+        assert_eq!(app.tab, Tab::Power);
         assert_eq!(
             app.selected_row,
             app.row_list()
@@ -4870,7 +5016,7 @@ mod tests {
             battery_preset: String::new(),
             on_ac: 1,
         });
-        app.tab = Tab::System;
+        app.tab = Tab::Power;
         let t0 = Instant::now();
         app.selected_row = app
             .row_list()
@@ -4909,7 +5055,7 @@ mod tests {
             vec![IoCommand::SetAcPolicy {
                 enabled: true,
                 ac_preset: "Silent".into(),
-                battery_preset: "Turbo".into(),
+                battery_preset: "Custom".into(),
             }]
         );
         assert_eq!(
@@ -4917,7 +5063,7 @@ mod tests {
             vec![IoCommand::SetAcPolicy {
                 enabled: false,
                 ac_preset: "Silent".into(),
-                battery_preset: "Turbo".into(),
+                battery_preset: "Custom".into(),
             }]
         );
         assert_eq!(
@@ -4925,8 +5071,100 @@ mod tests {
             vec![IoCommand::SetAcPolicy {
                 enabled: false,
                 ac_preset: "Turbo".into(),
-                battery_preset: "Turbo".into(),
+                battery_preset: "Custom".into(),
             }]
         );
+    }
+
+    #[test]
+    fn builtin_presets_lock_tdp_profile_save_and_delete() {
+        let mut app = App::new();
+        app.apply_daemon_state(DaemonState {
+            active_preset: "Performance".into(),
+            presets: vec![
+                preset("Silent", 10),
+                preset("Performance", 15),
+                preset("Turbo", 25),
+                preset("Custom", 18),
+            ],
+            ..daemon_state()
+        });
+        let now = Instant::now();
+        assert!(app.is_active_preset_locked());
+        assert!(app.is_selected_preset_locked());
+        assert!(!app.can_edit_tdp());
+        assert!(!app.can_edit_profile());
+
+        // Editing TDP, limits, profile, saving, or deleting built-in presets is refused.
+        assert!(app.handle_ui(UiAction::SetFlat(22), now).is_empty());
+        assert_eq!(app.watts.spl, 15);
+        assert!(app.handle_ui(UiAction::SetLimit(0, 20), now).is_empty());
+        assert!(app.handle_ui(UiAction::SetProfile(Profile::LowPower), now).is_empty());
+        assert!(app.handle_ui(UiAction::SavePreset, now).is_empty());
+        assert!(app.handle_ui(UiAction::DeletePreset, now).is_empty());
+        assert!(app.confirm_delete.is_none());
+        assert!(app.notice.is_some());
+
+        // Switching to Custom unlocks everything.
+        app.apply_daemon_state(DaemonState {
+            active_preset: "Custom".into(),
+            presets: vec![
+                preset("Silent", 10),
+                preset("Performance", 15),
+                preset("Turbo", 25),
+                preset("Custom", 18),
+            ],
+            ..daemon_state()
+        });
+        app.selected_preset = 3;
+        assert!(!app.is_active_preset_locked());
+        assert!(app.can_edit_tdp());
+        assert!(app.can_edit_profile());
+        app.handle_ui(UiAction::SetFlat(21), now);
+        assert_eq!(app.watts.spl, 21);
+        assert!(app.selected_preset_has_unsaved_changes());
+    }
+
+    #[test]
+    fn reset_default_presets_requires_confirmation_and_cancels_on_other_actions() {
+        let mut app = online();
+        let now = Instant::now();
+        app.tab = Tab::Performance;
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::ResetPresets)
+            .unwrap();
+        assert!(app.handle_nav(NavAction::Enter, false, now).is_empty());
+        assert!(app.confirm_reset_presets);
+        // Moving away cancels the confirmation.
+        app.handle_nav(NavAction::Up, false, now);
+        assert!(!app.confirm_reset_presets);
+
+        // Two consecutive taps confirm and emit ResetDefaultPresets.
+        assert!(app.handle_ui(UiAction::ResetDefaultPresets, now).is_empty());
+        assert!(app.confirm_reset_presets);
+        assert_eq!(
+            app.handle_ui(UiAction::ResetDefaultPresets, now),
+            vec![IoCommand::ResetDefaultPresets]
+        );
+        assert!(!app.confirm_reset_presets);
+    }
+
+    #[test]
+    fn initial_manual_mode_selects_first_custom_preset_not_silent() {
+        let mut app = App::new();
+        app.apply_daemon_state(DaemonState {
+            active_preset: String::new(),
+            presets: vec![
+                preset("Silent", 10),
+                preset("Performance", 15),
+                preset("Turbo", 25),
+                preset("Custom", 18),
+            ],
+            ..daemon_state()
+        });
+        assert_eq!(app.selected_preset, 3);
+        assert_eq!(app.presets[app.selected_preset].name, "Custom");
     }
 }

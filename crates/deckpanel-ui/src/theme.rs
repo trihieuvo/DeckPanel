@@ -38,11 +38,11 @@ pub const PANEL_WIDTH: f32 = RAIL_WIDTH + BLADE_GAP + SHEET_WIDTH;
 /// Default floating window width (matches wgpu surface width).
 pub const LAYER_SURFACE_WIDTH: u32 = (PANEL_WIDTH + SHADOW_PAD_LEFT + SHADOW_PAD_RIGHT) as u32;
 
-pub const RAIL_PAD_V: f32 = 14.0;
+pub const RAIL_PAD_V: f32 = 12.0;
 pub const RAIL_PAD_H: f32 = 7.0;
-pub const RAIL_GAP: f32 = 8.0;
-pub const RAIL_TAB_HEIGHT: f32 = 68.0;
-pub const RAIL_ICON_BTN_SIZE: f32 = 48.0;
+pub const RAIL_GAP: f32 = 6.0;
+pub const RAIL_TAB_HEIGHT: f32 = 56.0;
+pub const RAIL_ICON_BTN_SIZE: f32 = 44.0;
 
 pub const HEADER_PAD: Padding = Padding {
     top: 16.0,
@@ -86,7 +86,7 @@ pub const SWITCH_TRACK_H: f32 = 34.0;
 pub const SWITCH_KNOB_SIZE: f32 = 24.0;
 pub const CARD_ICON_BOX: f32 = 30.0;
 pub const CARD_ICON_SIZE: f32 = 17.0;
-pub const RAIL_ICON_SIZE: f32 = 22.0;
+pub const RAIL_ICON_SIZE: f32 = 20.0;
 
 // ---------------------------------------------------------------------------
 // Corner radii

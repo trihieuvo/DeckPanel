@@ -3,7 +3,9 @@
 
 use std::time::Instant;
 
-use deckpanel_core::{BatteryStatus, FAN_MIN_PCT, FanMode, Profile, RGB_PRESET_COLORS};
+use deckpanel_core::{
+    BatteryStatus, FAN_MIN_PCT, FanMode, Profile, RGB_PRESET_COLORS, is_builtin_preset,
+};
 use deckpanel_ipc::{InputMode, PowerAction};
 use iced::{
     Alignment, Color, Element, Font, Length, Padding, Task, Theme, font,
@@ -64,11 +66,10 @@ fn switch_index(icon: Icon) -> Option<usize> {
 }
 
 fn tab_index(tab: Tab) -> f32 {
-    match tab {
-        Tab::Quick => 0.0,
-        Tab::Performance => 1.0,
-        Tab::System => 2.0,
-    }
+    Tab::ALL
+        .iter()
+        .position(|t| *t == tab)
+        .unwrap_or(0) as f32
 }
 
 #[derive(Clone, Copy)]
@@ -1266,8 +1267,28 @@ fn rail_tab_icon(tab: Tab) -> Icon {
     match tab {
         Tab::Quick => Icon::Bolt,
         Tab::Performance => Icon::Gauge,
+        Tab::Media => Icon::Display,
+        Tab::Rgb => Icon::Rgb,
+        Tab::Power => Icon::Power,
         Tab::System => Icon::Settings,
     }
+}
+
+fn section_header<'a>(label: &'a str) -> El<'a> {
+    container(
+        text(label)
+            .size(10.5)
+            .font(FONT_EXTRABOLD)
+            .color(theme::TEXT_MUTED)
+            .wrapping(iced::widget::text::Wrapping::None),
+    )
+    .padding(Padding {
+        top: 4.0,
+        right: 4.0,
+        bottom: 0.0,
+        left: 6.0,
+    })
+    .into()
 }
 
 fn nav_rail(app: &App, tab_indicator_pos: f32) -> El<'_> {
@@ -1332,8 +1353,9 @@ fn nav_rail(app: &App, tab_indicator_pos: f32) -> El<'_> {
         })
         .collect();
 
+    let max_tab = (Tab::ALL.len().saturating_sub(1)) as f32;
     let indicator_top =
-        (tab_indicator_pos.clamp(0.0, 2.0)) * (theme::RAIL_TAB_HEIGHT + theme::RAIL_GAP);
+        (tab_indicator_pos.clamp(0.0, max_tab)) * (theme::RAIL_TAB_HEIGHT + theme::RAIL_GAP);
     let indicator_shadow = theme::focus_shadow(fx.is_gpu);
     let indicator_layer: El<'_> = container(
         container(space())
@@ -1997,68 +2019,54 @@ fn input_mode_section(app: &App) -> El<'_> {
     card(content, focused)
 }
 
-fn steam_fps_section(app: &App) -> El<'_> {
-    let s = app.lang.strings();
-    let focused = app.current_row() == StateRow::SteamFps;
-    let enabled = app.daemon_online;
-    let content = column![
-        card_head(
-            Icon::Hud,
-            if enabled {
-                theme::ACCENT_BRIGHT
-            } else {
-                theme::TEXT_MUTED
-            },
-            s.steam_fps,
-            Some(muted_value(if enabled { "F10" } else { s.unavailable })),
-        ),
-        pill_button(
-            s.steam_fps_action,
-            Message::Ui(UiAction::ToggleSteamFps),
-            if focused {
-                ButtonKind::Selected
-            } else {
-                ButtonKind::Secondary
-            },
-            enabled,
-            Length::Fill,
-        ),
-        text(s.steam_fps_hint)
-            .size(12)
-            .color(theme::TEXT_SECONDARY)
-            .wrapping(iced::widget::text::Wrapping::Word),
-    ]
-    .spacing(10);
-    card(content, focused)
-}
-
-fn tools_section(app: &App) -> El<'_> {
+fn quick_actions_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
     let focused = app.current_row() == StateRow::Tools;
+    let fps_enabled = app.daemon_online;
     let content = column![
-        card_head(Icon::Keyboard, theme::ACCENT_BRIGHT, s.tools, None),
+        card_head(Icon::Hud, theme::ACCENT_BRIGHT, s.quick_actions, None),
         row![
-            pill_button(
-                s.virtual_keyboard,
-                Message::Ui(UiAction::OpenVirtualKeyboard),
+            pill_button_sized(
+                s.steam_fps_short,
+                Message::Ui(UiAction::ToggleSteamFps),
                 if focused && app.tool_selected == 0 {
                     ButtonKind::Selected
                 } else {
                     ButtonKind::Secondary
                 },
-                true,
+                fps_enabled,
+                false,
                 Length::Fill,
+                13.0,
+                [6.0, 8.0],
             ),
-            pill_button(
-                s.screenshot,
-                Message::Ui(UiAction::TakeScreenshot),
+            pill_button_sized(
+                s.virtual_keyboard,
+                Message::Ui(UiAction::OpenVirtualKeyboard),
                 if focused && app.tool_selected == 1 {
                     ButtonKind::Selected
                 } else {
                     ButtonKind::Secondary
                 },
                 true,
+                false,
                 Length::Fill,
+                13.0,
+                [6.0, 8.0],
+            ),
+            pill_button_sized(
+                s.screenshot,
+                Message::Ui(UiAction::TakeScreenshot),
+                if focused && app.tool_selected == 2 {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Secondary
+                },
+                true,
+                false,
+                Length::Fill,
+                13.0,
+                [6.0, 8.0],
             ),
         ]
         .spacing(theme::CONTROL_GAP)
@@ -2168,19 +2176,42 @@ fn preset_section(app: &App) -> El<'_> {
             .map(|(index, preset)| {
                 let selected = index == app.selected_preset;
                 let active = preset.name == app.active_preset;
+                let locked = is_builtin_preset(&preset.name);
                 let label = preset_button_label(&preset.name, preset.spl, active);
-                pill_button_sized(
-                    label,
+                let text_color = if active {
+                    theme::TEXT_PRIMARY
+                } else {
+                    theme::TEXT_SECONDARY
+                };
+                let pill_inner: El<'_> = if locked {
+                    row![
+                        icons::icon(Icon::Lock, 12.0, text_color),
+                        text(label)
+                            .size(13.0)
+                            .font(FONT_BOLD)
+                            .wrapping(iced::widget::text::Wrapping::None),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center)
+                    .into()
+                } else {
+                    text(label)
+                        .size(13.0)
+                        .font(FONT_BOLD)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .into()
+                };
+                pill_button_content(
+                    pill_inner,
                     Message::Ui(UiAction::ApplyPreset(index)),
-                    if selected {
+                    if active {
                         ButtonKind::Selected
                     } else {
                         ButtonKind::Secondary
                     },
                     app.daemon_online,
-                    active,
+                    active || (focused && selected),
                     Length::Fill,
-                    13.0,
                     [6.0, 8.0],
                 )
                 .into()
@@ -2233,8 +2264,23 @@ fn tdp_section(app: &App) -> El<'_> {
         )),
     );
 
+    let locked = app.is_active_preset_locked();
     let mut controls: Vec<El<'_>> = Vec::new();
-    if editable && lo < hi {
+    if locked {
+        controls.push(
+            row![
+                icons::icon(Icon::Lock, 13.0, theme::WARN),
+                text(app.lang.preset_locked_edit_hint(&app.active_preset))
+                    .size(12)
+                    .color(theme::WARN)
+                    .wrapping(iced::widget::text::Wrapping::Word),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into(),
+        );
+    }
+    if app.daemon_online && app.limits_known && lo < hi {
         let value = app.flat_value();
         controls.push(
             row![
@@ -2317,7 +2363,7 @@ fn tdp_section(app: &App) -> El<'_> {
             ]
             .align_y(Alignment::Center);
             let mut lines: Vec<El<'_>> = vec![limit_head.into()];
-            if editable && min < max {
+            if app.daemon_online && app.limits_known && min < max {
                 lines.push(
                     row![
                         pill_button_sized(
@@ -2371,6 +2417,7 @@ fn profile_label(lang: Lang, profile: Profile) -> &'static str {
 fn profile_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
     let focused = app.current_row() == StateRow::Profile;
+    let editable = app.can_edit_profile();
     let buttons: Vec<El<'_>> = Profile::ALL
         .into_iter()
         .map(|profile| {
@@ -2382,7 +2429,7 @@ fn profile_section(app: &App) -> El<'_> {
                 } else {
                     ButtonKind::Secondary
                 },
-                app.daemon_online,
+                editable,
                 Length::Fill,
             )
             .into()
@@ -2696,32 +2743,78 @@ fn actions_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
     let save_focused = app.current_row() == StateRow::SavePreset;
     let actions_focused = app.current_row() == StateRow::PresetActions;
+    let reset_focused = app.current_row() == StateRow::ResetPresets;
 
     let selected_name = app
         .presets
         .get(app.selected_preset)
         .map(|preset| preset.name.clone())
         .unwrap_or_else(|| "—".to_owned());
-    let save_enabled = app.daemon_online && !app.presets.is_empty();
-    let save = card(
-        column![
-            text(app.lang.selected_preset(&selected_name))
-                .size(12)
-                .color(theme::TEXT_SECONDARY),
-            pill_button(
-                s.save_to_preset,
-                Message::Ui(UiAction::SavePreset),
-                ButtonKind::Primary,
-                save_enabled,
-                Length::Fill,
-            ),
-        ]
-        .spacing(8),
-        save_focused,
-    );
+    let selected_locked = app.is_selected_preset_locked();
+    let unsaved = app.selected_preset_has_unsaved_changes();
+    let save_enabled = app.daemon_online && !app.presets.is_empty() && !selected_locked;
+    let save_badge: Option<El<'_>> = if selected_locked {
+        Some(
+            row![
+                icons::icon(Icon::Lock, 12.0, theme::TEXT_MUTED),
+                text(s.preset_locked_badge)
+                    .size(11.5)
+                    .font(FONT_BOLD)
+                    .color(theme::TEXT_MUTED),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into(),
+        )
+    } else if unsaved {
+        Some(
+            text(s.preset_unsaved_badge)
+                .size(11.5)
+                .font(FONT_BOLD)
+                .color(theme::WARN)
+                .into(),
+        )
+    } else {
+        None
+    };
+    let mut save_header = row![
+        text(app.lang.selected_preset(&selected_name))
+            .size(12)
+            .color(theme::TEXT_SECONDARY),
+        space().width(Length::Fill),
+    ]
+    .align_y(Alignment::Center);
+    if let Some(badge) = save_badge {
+        save_header = save_header.push(badge);
+    }
+    let save_label = if selected_locked || app.presets.is_empty() {
+        s.save_to_preset.to_owned()
+    } else {
+        app.lang.preset_save_target(&selected_name)
+    };
+    let mut save_col = column![
+        save_header,
+        pill_button(
+            save_label,
+            Message::Ui(UiAction::SavePreset),
+            ButtonKind::Primary,
+            save_enabled,
+            Length::Fill,
+        ),
+    ]
+    .spacing(8);
+    if selected_locked {
+        save_col = save_col.push(
+            text(s.preset_locked_save_hint)
+                .size(11.5)
+                .color(theme::TEXT_MUTED)
+                .wrapping(iced::widget::text::Wrapping::Word),
+        );
+    }
+    let save = card(save_col, save_focused);
 
     let add_enabled = app.daemon_online && app.presets.len() < MAX_PRESETS;
-    let delete_enabled = app.daemon_online && app.presets.len() > 1;
+    let delete_enabled = app.daemon_online && app.presets.len() > 1 && !selected_locked;
     let preset_actions = card(
         row![
             pill_button(
@@ -2754,7 +2847,47 @@ fn actions_section(app: &App) -> El<'_> {
         .width(Length::Fill),
         actions_focused,
     );
-    column![save, preset_actions]
+
+    let reset_card = card(
+        column![
+            card_head(
+                Icon::Refresh,
+                if app.confirm_reset_presets {
+                    theme::WARN
+                } else {
+                    theme::TEXT_SECONDARY
+                },
+                s.reset_presets_title,
+                None,
+            ),
+            text(s.reset_presets_hint)
+                .size(11.5)
+                .color(theme::TEXT_SECONDARY)
+                .wrapping(iced::widget::text::Wrapping::Word),
+            pill_button_sized(
+                if app.confirm_reset_presets {
+                    s.reset_presets_confirm
+                } else {
+                    s.reset_presets_action
+                },
+                Message::Ui(UiAction::ResetDefaultPresets),
+                if app.confirm_reset_presets {
+                    ButtonKind::Danger
+                } else {
+                    ButtonKind::Secondary
+                },
+                app.daemon_online,
+                reset_focused,
+                Length::Fill,
+                13.0,
+                [6.0, 10.0],
+            ),
+        ]
+        .spacing(8),
+        reset_focused,
+    );
+
+    column![save, preset_actions, reset_card]
         .spacing(theme::CARD_GAP)
         .into()
 }
@@ -3515,24 +3648,20 @@ pub fn view(ui: &Ui) -> El<'_> {
 
     match app.tab {
         Tab::Quick => {
+            items.push(section_header(s.sec_control));
+            items.push(input_mode_section(app));
+            items.push(quick_actions_section(app));
+            items.push(section_header(s.sec_essentials));
             items.push(brightness_section(app));
             items.push(volume_section(app));
-            items.push(audio_output_section(app));
-            items.push(mic_section(app));
-            items.push(refresh_rate_section(app));
-            items.push(vrr_section(app));
-            items.push(rotation_section(app));
-            if app.display.rotation_pending {
-                items.push(rotation_confirm_section(app));
-            }
+            items.push(section_header(s.sec_wireless));
             items.push(wifi_section(app));
             items.push(bluetooth_section(app));
-            items.push(input_mode_section(app));
-            items.push(steam_fps_section(app));
-            items.push(tools_section(app));
         }
         Tab::Performance => {
+            items.push(section_header(s.sec_presets));
             items.push(preset_section(app));
+            items.push(section_header(s.sec_power_thermal));
             items.push(tdp_section(app));
             items.push(profile_section(app));
             items.push(cpu_boost_section(app));
@@ -3541,23 +3670,44 @@ pub fn view(ui: &Ui) -> El<'_> {
             if app.fan_mode == FanMode::Custom && app.fan_available {
                 items.push(fan_curve_section(app));
             }
+            items.push(section_header(s.sec_custom_presets));
             items.push(actions_section(app));
         }
-        Tab::System => {
-            items.push(charge_section(app));
-            items.push(ac_policy_section(app));
+        Tab::Media => {
+            items.push(section_header(s.sec_display));
+            items.push(refresh_rate_section(app));
+            items.push(vrr_section(app));
+            items.push(rotation_section(app));
+            if app.display.rotation_pending {
+                items.push(rotation_confirm_section(app));
+            }
             items.push(screen_section(app));
+            items.push(section_header(s.sec_audio));
+            items.push(audio_output_section(app));
+            items.push(mic_section(app));
+        }
+        Tab::Rgb => {
             items.push(rgb_section(app));
-            if app.rgb_available {
+            if app.rgb_available && app.rgb_enabled {
                 items.push(rgb_effect_section(app));
                 if app.rgb_effect_uses_color() {
                     items.push(rgb_color_section(app));
                 }
                 items.push(rgb_brightness_section(app));
             }
+        }
+        Tab::Power => {
+            items.push(section_header(s.sec_session));
+            items.push(power_section(app));
+            items.push(section_header(s.sec_battery));
+            items.push(charge_section(app));
+            items.push(ac_policy_section(app));
+        }
+        Tab::System => {
+            items.push(section_header(s.sec_hardware));
             items.push(boot_sound_section(app));
             items.push(mcu_powersave_section(app));
-            items.push(power_section(app));
+            items.push(section_header(s.sec_telemetry));
             items.push(telemetry_section(app));
         }
     }

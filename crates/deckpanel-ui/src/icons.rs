@@ -31,12 +31,12 @@ pub enum Icon {
     Bluetooth,
     Gamepad,
     Hud,
-    Keyboard,
     Cpu,
     Fan,
     Battery,
     Rgb,
     Power,
+    Lock,
 }
 
 pub fn icon<'a>(kind: Icon, size: f32, color: Color) -> Element<'a, Message> {
@@ -222,14 +222,6 @@ impl canvas::Program<Message> for IconProgram {
                 polyline(&mut frame, &[(3.5, 4.0), (3.5, 20.0), (20.5, 20.0)], false);
                 polyline(&mut frame, &[(6.5, 15.0), (10.5, 10.5), (14.0, 13.5), (19.5, 7.5)], false);
             }
-            Icon::Keyboard => {
-                rrect(&mut frame, 2.5, 5.5, 19.0, 13.0, 2.4);
-                fill_dot(&mut frame, 6.8, 9.8, 1.0);
-                fill_dot(&mut frame, 10.3, 9.8, 1.0);
-                fill_dot(&mut frame, 13.7, 9.8, 1.0);
-                fill_dot(&mut frame, 17.2, 9.8, 1.0);
-                line(&mut frame, 7.0, 14.2, 17.0, 14.2);
-            }
             Icon::Cpu => {
                 rrect(&mut frame, 6.5, 6.5, 11.0, 11.0, 2.0);
                 rrect(&mut frame, 9.8, 9.8, 4.4, 4.4, 0.8);
@@ -274,6 +266,13 @@ impl canvas::Program<Message> for IconProgram {
             Icon::Power => {
                 line(&mut frame, 12.0, 3.0, 12.0, 11.5);
                 arc_deg(&mut frame, 12.0, 12.8, 7.6, -55.0, 235.0);
+            }
+            Icon::Lock => {
+                rrect(&mut frame, 5.0, 11.0, 14.0, 10.0, 2.4);
+                arc_deg(&mut frame, 12.0, 9.0, 4.0, 180.0, 360.0);
+                line(&mut frame, 8.0, 9.0, 8.0, 11.0);
+                line(&mut frame, 16.0, 9.0, 16.0, 11.0);
+                fill_dot(&mut frame, 12.0, 16.0, 1.4);
             }
         }
 

@@ -93,6 +93,20 @@ impl Lang {
         }
     }
 
+    pub fn preset_locked_edit_hint(self, name: &str) -> String {
+        match self {
+            Self::En => format!("Locked by {name} • Select Custom to edit"),
+            Self::Vi => format!("Đang khoá theo {name} • Chọn Custom để chỉnh"),
+        }
+    }
+
+    pub fn preset_save_target(self, name: &str) -> String {
+        match self {
+            Self::En => format!("Save to {name}"),
+            Self::Vi => format!("Lưu vào {name}"),
+        }
+    }
+
     pub fn power_error(self, error: &str) -> String {
         match self {
             Self::En => format!("Power action failed: {error}"),
@@ -207,10 +221,30 @@ pub struct Strings {
     // Tabs
     pub tab_quick: &'static str,
     pub tab_performance: &'static str,
+    pub tab_media: &'static str,
+    pub tab_rgb: &'static str,
+    pub tab_power: &'static str,
     pub tab_system: &'static str,
     pub rail_quick: &'static str,
     pub rail_performance: &'static str,
+    pub rail_media: &'static str,
+    pub rail_rgb: &'static str,
+    pub rail_power: &'static str,
     pub rail_system: &'static str,
+
+    // Section headers
+    pub sec_control: &'static str,
+    pub sec_essentials: &'static str,
+    pub sec_wireless: &'static str,
+    pub sec_presets: &'static str,
+    pub sec_power_thermal: &'static str,
+    pub sec_custom_presets: &'static str,
+    pub sec_display: &'static str,
+    pub sec_audio: &'static str,
+    pub sec_session: &'static str,
+    pub sec_battery: &'static str,
+    pub sec_hardware: &'static str,
+    pub sec_telemetry: &'static str,
 
     // Header and status banners
     pub daemon_online: &'static str,
@@ -257,16 +291,14 @@ pub struct Strings {
     pub rotation_confirm_hint: &'static str,
     pub confirm: &'static str,
 
-    // Quick tab: input mode, Steam FPS, tools
+    // Quick tab: input mode, quick actions
     pub input_mode: &'static str,
     pub input_gamepad: &'static str,
     pub input_mouse: &'static str,
     pub input_deck: &'static str,
     pub input_armoury_hint: &'static str,
-    pub steam_fps: &'static str,
-    pub steam_fps_action: &'static str,
-    pub steam_fps_hint: &'static str,
-    pub tools: &'static str,
+    pub quick_actions: &'static str,
+    pub steam_fps_short: &'static str,
     pub virtual_keyboard: &'static str,
     pub screenshot: &'static str,
 
@@ -298,6 +330,13 @@ pub struct Strings {
     pub add_preset: &'static str,
     pub delete_preset: &'static str,
     pub delete_preset_confirm: &'static str,
+    pub preset_locked_badge: &'static str,
+    pub preset_unsaved_badge: &'static str,
+    pub preset_locked_save_hint: &'static str,
+    pub reset_presets_title: &'static str,
+    pub reset_presets_hint: &'static str,
+    pub reset_presets_action: &'static str,
+    pub reset_presets_confirm: &'static str,
 
     // System tab: charge, AC policy, screen, RGB, firmware, power, telemetry
     pub charge_limit: &'static str,
@@ -372,16 +411,36 @@ pub struct Strings {
     pub warn_no_presets: &'static str,
     pub warn_max_presets: &'static str,
     pub warn_delete_last_preset: &'static str,
+    pub warn_preset_locked: &'static str,
     pub notice_rotation_reverted: &'static str,
 }
 
 const EN: Strings = Strings {
     tab_quick: "Quick",
     tab_performance: "Performance",
+    tab_media: "Display & Audio",
+    tab_rgb: "Lighting",
+    tab_power: "Power & Battery",
     tab_system: "System",
     rail_quick: "Quick",
     rail_performance: "Perf",
+    rail_media: "Media",
+    rail_rgb: "RGB",
+    rail_power: "Power",
     rail_system: "System",
+
+    sec_control: "CONTROL",
+    sec_essentials: "BRIGHTNESS & VOLUME",
+    sec_wireless: "WIRELESS",
+    sec_presets: "POWER PRESETS",
+    sec_power_thermal: "TDP & THERMAL",
+    sec_custom_presets: "CUSTOM PRESETS",
+    sec_display: "DISPLAY",
+    sec_audio: "AUDIO",
+    sec_session: "SESSION",
+    sec_battery: "BATTERY",
+    sec_hardware: "HARDWARE",
+    sec_telemetry: "LIVE METRICS",
 
     daemon_online: "Daemon running",
     daemon_offline: "Daemon offline",
@@ -429,10 +488,8 @@ const EN: Strings = Strings {
     input_mouse: "Mouse + KB",
     input_deck: "Steam Deck",
     input_armoury_hint: "Armoury Crate still opens panel",
-    steam_fps: "Steam FPS",
-    steam_fps_action: "Toggle (F10)",
-    steam_fps_hint: "Closes panel and sends F10",
-    tools: "Tools",
+    quick_actions: "Quick actions",
+    steam_fps_short: "FPS (F10)",
     virtual_keyboard: "Keyboard",
     screenshot: "Screenshot",
 
@@ -460,9 +517,16 @@ const EN: Strings = Strings {
     fan_custom_title: "Custom 8 points",
     fan_custom_hint: "drag to adjust %",
     save_to_preset: "Save to this preset",
-    add_preset: "Add preset",
+    add_preset: "Add custom",
     delete_preset: "Delete preset",
     delete_preset_confirm: "Press again",
+    preset_locked_badge: "Locked",
+    preset_unsaved_badge: "Unsaved",
+    preset_locked_save_hint: "Built-in presets are locked. Select Custom or add a new preset.",
+    reset_presets_title: "Restore default presets",
+    reset_presets_hint: "Resets Silent (10W), Performance (15W), Turbo (25W) and Custom (18W) to defaults.",
+    reset_presets_action: "Restore defaults",
+    reset_presets_confirm: "Press again to restore",
 
     charge_limit: "Charge limit",
     charge_unsupported: "Charge limit not supported",
@@ -534,16 +598,36 @@ const EN: Strings = Strings {
     warn_no_presets: "No presets",
     warn_max_presets: "Maximum 8 presets",
     warn_delete_last_preset: "Cannot delete the last preset",
+    warn_preset_locked: "Built-in preset is locked — select Custom to edit",
     notice_rotation_reverted: "Reverted screen rotation (not confirmed)",
 };
 
 const VI: Strings = Strings {
     tab_quick: "Nhanh",
     tab_performance: "Hiệu năng",
+    tab_media: "Hiển thị & Âm",
+    tab_rgb: "Đèn RGB",
+    tab_power: "Nguồn & Pin",
     tab_system: "Hệ thống",
     rail_quick: "Nhanh",
     rail_performance: "H.năng",
+    rail_media: "Media",
+    rail_rgb: "RGB",
+    rail_power: "Nguồn",
     rail_system: "H.thống",
+
+    sec_control: "ĐIỀU KHIỂN",
+    sec_essentials: "ĐỘ SÁNG & ÂM LƯỢNG",
+    sec_wireless: "KHÔNG DÂY",
+    sec_presets: "MỨC ĐIỆN",
+    sec_power_thermal: "CÔNG SUẤT & TẢN NHIỆT",
+    sec_custom_presets: "QUẢN LÝ PRESET",
+    sec_display: "MÀN HÌNH",
+    sec_audio: "ÂM THANH",
+    sec_session: "NGUỒN MÁY",
+    sec_battery: "PIN & SẠC",
+    sec_hardware: "PHẦN CỨNG",
+    sec_telemetry: "THÔNG SỐ",
 
     daemon_online: "Daemon đang chạy",
     daemon_offline: "Daemon ngoại tuyến",
@@ -591,12 +675,10 @@ const VI: Strings = Strings {
     input_mouse: "Chuột + KB",
     input_deck: "Steam Deck",
     input_armoury_hint: "Armoury Crate vẫn mở bảng",
-    steam_fps: "FPS Steam",
-    steam_fps_action: "Bật / tắt (F10)",
-    steam_fps_hint: "Đóng bảng và gửi phím F10",
-    tools: "Công cụ",
-    virtual_keyboard: "Bàn phím ảo",
-    screenshot: "Chụp màn hình",
+    quick_actions: "Thao tác nhanh",
+    steam_fps_short: "FPS (F10)",
+    virtual_keyboard: "Bàn phím",
+    screenshot: "Chụp màn",
 
     presets: "Preset",
     no_presets: "Chưa có preset",
@@ -622,9 +704,16 @@ const VI: Strings = Strings {
     fan_custom_title: "Tuỳ chỉnh 8 mốc",
     fan_custom_hint: "kéo để đổi %",
     save_to_preset: "Lưu vào preset này",
-    add_preset: "Thêm preset",
+    add_preset: "Thêm custom",
     delete_preset: "Xoá preset",
     delete_preset_confirm: "Bấm lại để xoá",
+    preset_locked_badge: "Đã khoá",
+    preset_unsaved_badge: "Chưa lưu",
+    preset_locked_save_hint: "3 mức cơ bản đã khoá. Chọn Custom hoặc thêm preset mới.",
+    reset_presets_title: "Khôi phục mức điện mặc định",
+    reset_presets_hint: "Khôi phục Silent (10W), Performance (15W), Turbo (25W) và Custom (18W) về mặc định.",
+    reset_presets_action: "Khôi phục mặc định",
+    reset_presets_confirm: "Bấm lại để khôi phục",
 
     charge_limit: "Giới hạn sạc",
     charge_unsupported: "Máy không hỗ trợ giới hạn sạc",
@@ -696,6 +785,7 @@ const VI: Strings = Strings {
     warn_no_presets: "Chưa có preset",
     warn_max_presets: "Tối đa 8 preset",
     warn_delete_last_preset: "Không thể xoá preset cuối cùng",
+    warn_preset_locked: "Mức điện cơ bản đã khoá — chọn Custom để chỉnh",
     notice_rotation_reverted: "Đã trả lại hướng màn hình cũ do không xác nhận",
 };
 
