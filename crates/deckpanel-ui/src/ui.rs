@@ -14,7 +14,7 @@ use iced::{
 use crate::{
     io::{self, IoHandle},
     message::Message,
-    quick::{QuickCommand, RadioState},
+    quick::RadioState,
     runtime,
     screen::ScreenPref,
     state::{App, GamepadStatus, IoCommand, MAX_PRESETS, NavAction, Row as StateRow, UiAction},
@@ -65,11 +65,17 @@ impl Ui {
 
 impl Drop for Ui {
     fn drop(&mut self) {
-        if let Some(io) = &self.io
-            && !self.shutdown_sent
-        {
-            io.send(IoCommand::Shutdown);
+        if let Some(io) = &self.io {
+            if !self.shutdown_sent {
+                io.send(IoCommand::Shutdown);
+            }
             io.shutdown_quick();
+        } else {
+            let quick = runtime::try_get()
+                .and_then(|config| config.quick.lock().ok().and_then(|mut slot| slot.take()));
+            if let Some(quick) = quick {
+                quick.shutdown();
+            }
         }
     }
 }
@@ -215,29 +221,9 @@ fn apply_commands(ui: &mut Ui, commands: Vec<IoCommand>) -> Task<Message> {
     let mut exit_now = false;
     for command in commands {
         match command {
-            IoCommand::SetBrightness(percent) => {
+            IoCommand::Quick(command) => {
                 if let Some(io) = &ui.io {
-                    io.send_quick(QuickCommand::SetBrightness(percent));
-                }
-            }
-            IoCommand::SetVolume(percent) => {
-                if let Some(io) = &ui.io {
-                    io.send_quick(QuickCommand::SetVolume(percent));
-                }
-            }
-            IoCommand::SetMute(muted) => {
-                if let Some(io) = &ui.io {
-                    io.send_quick(QuickCommand::SetMute(muted));
-                }
-            }
-            IoCommand::SetWifi(enabled) => {
-                if let Some(io) = &ui.io {
-                    io.send_quick(QuickCommand::SetWifi(enabled));
-                }
-            }
-            IoCommand::SetBluetooth(enabled) => {
-                if let Some(io) = &ui.io {
-                    io.send_quick(QuickCommand::SetBluetooth(enabled));
+                    io.send_quick(command);
                 }
             }
             IoCommand::Shutdown => {
@@ -477,12 +463,9 @@ fn volume_section(app: &App) -> El<'_> {
                 true,
                 Length::Fixed(122.0),
             );
-            column![
-                head,
-                row![bar, mute].spacing(10).align_y(Alignment::Center)
-            ]
-            .spacing(8)
-            .into()
+            column![head, row![bar, mute].spacing(10).align_y(Alignment::Center)]
+                .spacing(8)
+                .into()
         }
         None => column![
             text("Âm lượng").size(16).color(MUTED_COLOR),
@@ -512,8 +495,9 @@ fn radio_status(state: RadioState) -> String {
 
 fn toggler_style(_theme: &Theme, status: toggler::Status) -> toggler::Style {
     let (toggled, disabled) = match status {
-        toggler::Status::Active { is_toggled }
-        | toggler::Status::Hovered { is_toggled } => (is_toggled, false),
+        toggler::Status::Active { is_toggled } | toggler::Status::Hovered { is_toggled } => {
+            (is_toggled, false)
+        }
         toggler::Status::Disabled { is_toggled } => (is_toggled, true),
     };
     let track = if disabled {

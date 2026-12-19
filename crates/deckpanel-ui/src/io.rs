@@ -5,11 +5,13 @@
 use std::{
     fmt,
     os::unix::net::UnixListener,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
+    task::{Context, Poll},
     thread,
     time::Duration,
 };
@@ -67,6 +69,25 @@ pub fn subscription() -> iced::Subscription<Message> {
     iced::Subscription::run(stream)
 }
 
+struct QuickSubscription {
+    rx: iced::futures::channel::mpsc::UnboundedReceiver<Message>,
+    quick: QuickHandle,
+}
+
+impl Stream for QuickSubscription {
+    type Item = Message;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Message>> {
+        Pin::new(&mut self.get_mut().rx).poll_next(cx)
+    }
+}
+
+impl Drop for QuickSubscription {
+    fn drop(&mut self) {
+        self.quick.shutdown();
+    }
+}
+
 fn stream() -> impl Stream<Item = Message> {
     let (out, rx) = iced::futures::channel::mpsc::unbounded::<Message>();
     let (cmd_tx, cmd_rx) = mpsc::channel::<IoCommand>();
@@ -84,9 +105,8 @@ fn stream() -> impl Stream<Item = Message> {
 
     let quick = {
         let out = out.clone();
-        quick::spawn_with_backend(
-            quick::backend_for(use_session, &sysfs_root),
-            move |event| match event {
+        quick::spawn_with_backend(quick::backend_for(use_session, &sysfs_root), move |event| {
+            match event {
                 QuickEvent::State(state) => {
                     let _ = out.unbounded_send(Message::QuickState(state));
                 }
@@ -96,24 +116,27 @@ fn stream() -> impl Stream<Item = Message> {
                 QuickEvent::ShutdownComplete => {
                     let _ = out.unbounded_send(Message::QuickShutdownComplete);
                 }
-            },
-        )
+            }
+        })
     };
     let _ = out.unbounded_send(Message::IoReady(IoHandle {
         tx: cmd_tx,
         quick: quick.clone(),
         tick_tx,
     }));
+    if let Ok(mut slot) = config.quick.lock() {
+        *slot = Some(quick.clone());
+    }
 
     spawn_daemon_worker(out.clone(), cmd_rx, shutdown.clone(), use_session);
-    spawn_telemetry(out.clone(), shutdown.clone(), sysfs_root, quick);
+    spawn_telemetry(out.clone(), shutdown.clone(), sysfs_root, quick.clone());
     spawn_ticker(out.clone(), tick_rx);
     spawn_input_listener(out.clone(), use_session);
     if let Some(listener) = listener {
         spawn_socket_listener(out, listener);
     }
 
-    rx
+    QuickSubscription { rx, quick }
 }
 
 async fn connect_bus(use_session: bool) -> zbus::Result<zbus::Connection> {
@@ -358,11 +381,7 @@ impl WorkerState {
                     eprintln!("deckpanel-ui: không lưu được lựa chọn màn hình: {error}");
                 }
             }
-            IoCommand::SetBrightness(_)
-            | IoCommand::SetVolume(_)
-            | IoCommand::SetMute(_)
-            | IoCommand::SetWifi(_)
-            | IoCommand::SetBluetooth(_) => {}
+            IoCommand::Quick(_) => {}
             IoCommand::Shutdown => {}
         }
     }

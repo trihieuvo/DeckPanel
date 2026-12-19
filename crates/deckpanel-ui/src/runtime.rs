@@ -6,7 +6,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-use crate::screen::ScreenPref;
+use crate::{quick::QuickHandle, screen::ScreenPref};
 
 pub struct RunConfig {
     pub use_session_bus: bool,
@@ -15,6 +15,7 @@ pub struct RunConfig {
     pub connectors: Vec<String>,
     pub screen: ScreenPref,
     pub listener: Mutex<Option<UnixListener>>,
+    pub quick: Mutex<Option<QuickHandle>>,
 }
 
 pub fn try_get() -> Option<&'static RunConfig> {

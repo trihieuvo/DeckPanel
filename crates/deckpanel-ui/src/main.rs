@@ -54,6 +54,7 @@ fn main() {
         connectors,
         screen,
         listener: Mutex::new(Some(listener)),
+        quick: Mutex::new(None),
     };
     if runtime::install(config).is_err() {
         eprintln!("deckpanel-ui: runtime đã được cấu hình trước đó");

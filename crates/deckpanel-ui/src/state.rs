@@ -7,7 +7,7 @@ use deckpanel_core::{PowerLimit, Profile, Telemetry, Watts};
 use deckpanel_ipc::{PresetDto, State as DaemonState};
 
 use crate::{
-    quick::{ADJUST_SUPPRESS, QuickSnapshot, RadioState},
+    quick::{ADJUST_SUPPRESS, QuickCommand, QuickSnapshot, RadioState},
     screen::{ScreenPref, is_builtin},
 };
 
@@ -27,11 +27,7 @@ pub enum IoCommand {
     SavePreset(PresetDto),
     DeletePreset(String),
     SaveScreen(ScreenPref),
-    SetBrightness(u8),
-    SetVolume(u8),
-    SetMute(bool),
-    SetWifi(bool),
-    SetBluetooth(bool),
+    Quick(QuickCommand),
     EnableIntercept,
     Shutdown,
 }
@@ -392,6 +388,10 @@ impl App {
 
     pub fn set_quick_notice(&mut self, notice: String) {
         self.notice = Some(notice);
+        // A failed write is followed by the real hardware snapshot; let it
+        // through instead of keeping the optimistic drag value.
+        self.last_brightness_adjust = None;
+        self.last_volume_adjust = None;
     }
 
     fn set_brightness(&mut self, percent: u8, now: Instant) -> Vec<IoCommand> {
@@ -404,7 +404,7 @@ impl App {
         }
         self.brightness = Some(percent);
         self.last_brightness_adjust = Some(now);
-        vec![IoCommand::SetBrightness(percent)]
+        vec![IoCommand::Quick(QuickCommand::SetBrightness(percent))]
     }
 
     fn nudge_brightness(&mut self, delta: i32, now: Instant) -> Vec<IoCommand> {
@@ -425,7 +425,7 @@ impl App {
         }
         self.volume = Some(percent);
         self.last_volume_adjust = Some(now);
-        vec![IoCommand::SetVolume(percent)]
+        vec![IoCommand::Quick(QuickCommand::SetVolume(percent))]
     }
 
     fn nudge_volume(&mut self, delta: i32, now: Instant) -> Vec<IoCommand> {
@@ -443,7 +443,7 @@ impl App {
         let muted = !self.volume_muted;
         self.volume_muted = muted;
         self.last_volume_adjust = Some(now);
-        vec![IoCommand::SetMute(muted)]
+        vec![IoCommand::Quick(QuickCommand::SetMute(muted))]
     }
 
     fn set_wifi(&mut self, enabled: bool) -> Vec<IoCommand> {
@@ -459,7 +459,7 @@ impl App {
         if self.wifi.busy || self.wifi.enabled == enabled {
             return Vec::new();
         }
-        vec![IoCommand::SetWifi(enabled)]
+        vec![IoCommand::Quick(QuickCommand::SetWifi(enabled))]
     }
 
     fn set_bluetooth(&mut self, enabled: bool) -> Vec<IoCommand> {
@@ -475,7 +475,7 @@ impl App {
         if self.bluetooth.busy || self.bluetooth.enabled == enabled {
             return Vec::new();
         }
-        vec![IoCommand::SetBluetooth(enabled)]
+        vec![IoCommand::Quick(QuickCommand::SetBluetooth(enabled))]
     }
 
     pub fn handle_input_ready(&mut self, result: Result<(), String>) -> Vec<IoCommand> {
@@ -1440,18 +1440,18 @@ mod tests {
         assert_eq!(app.current_row(), Row::Brightness);
         assert_eq!(
             app.handle_nav(NavAction::Left, false, now),
-            vec![IoCommand::SetBrightness(45)]
+            vec![IoCommand::Quick(QuickCommand::SetBrightness(45))]
         );
         assert_eq!(app.brightness, Some(45));
         assert_eq!(
             app.handle_nav(NavAction::Right, false, now),
-            vec![IoCommand::SetBrightness(50)]
+            vec![IoCommand::Quick(QuickCommand::SetBrightness(50))]
         );
         // Brightness never goes below 1 %.
         app.handle_ui(UiAction::SetBrightness(3), now);
         assert_eq!(
             app.handle_nav(NavAction::Left, false, now),
-            vec![IoCommand::SetBrightness(1)]
+            vec![IoCommand::Quick(QuickCommand::SetBrightness(1))]
         );
         assert!(app.handle_nav(NavAction::Left, false, now).is_empty());
 
@@ -1459,16 +1459,16 @@ mod tests {
         assert_eq!(app.current_row(), Row::Volume);
         assert_eq!(
             app.handle_nav(NavAction::Right, false, now),
-            vec![IoCommand::SetVolume(55)]
+            vec![IoCommand::Quick(QuickCommand::SetVolume(55))]
         );
         assert_eq!(
             app.handle_nav(NavAction::Enter, false, now),
-            vec![IoCommand::SetMute(true)]
+            vec![IoCommand::Quick(QuickCommand::SetMute(true))]
         );
         assert!(app.volume_muted);
         assert_eq!(
             app.handle_nav(NavAction::Enter, false, now),
-            vec![IoCommand::SetMute(false)]
+            vec![IoCommand::Quick(QuickCommand::SetMute(false))]
         );
         assert!(!app.volume_muted);
     }
@@ -1479,15 +1479,15 @@ mod tests {
         let now = Instant::now();
         assert_eq!(
             app.handle_ui(UiAction::SetBrightness(73), now),
-            vec![IoCommand::SetBrightness(73)]
+            vec![IoCommand::Quick(QuickCommand::SetBrightness(73))]
         );
         assert_eq!(
             app.handle_ui(UiAction::SetVolume(42), now),
-            vec![IoCommand::SetVolume(42)]
+            vec![IoCommand::Quick(QuickCommand::SetVolume(42))]
         );
         assert_eq!(
             app.handle_ui(UiAction::ToggleMute, now),
-            vec![IoCommand::SetMute(true)]
+            vec![IoCommand::Quick(QuickCommand::SetMute(true))]
         );
     }
 
@@ -1497,7 +1497,7 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(
             app.handle_ui(UiAction::SetBrightness(70), t0),
-            vec![IoCommand::SetBrightness(70)]
+            vec![IoCommand::Quick(QuickCommand::SetBrightness(70))]
         );
         // External change within 350 ms is ignored for the edited slider only.
         app.apply_quick_state(
@@ -1517,7 +1517,7 @@ mod tests {
         let volume_adjust = t0 + Duration::from_millis(200);
         assert_eq!(
             app.handle_ui(UiAction::SetVolume(80), volume_adjust),
-            vec![IoCommand::SetVolume(80)]
+            vec![IoCommand::Quick(QuickCommand::SetVolume(80))]
         );
         // 200 ms later volume is still protected; brightness protection ended.
         app.apply_quick_state(
@@ -1549,6 +1549,27 @@ mod tests {
         assert!(!app.volume_muted);
     }
 
+    #[test]
+    fn notice_after_failed_write_allows_real_values_through_suppression() {
+        let mut app = quick_ready();
+        let t0 = Instant::now();
+        app.handle_ui(UiAction::SetBrightness(70), t0);
+        app.handle_ui(UiAction::SetVolume(80), t0);
+        app.set_quick_notice("Độ sáng: không ghi được".into());
+        app.apply_quick_state(
+            QuickSnapshot {
+                brightness: Some(50),
+                volume: Some(50),
+                volume_muted: false,
+                wifi: wifi_state(true),
+                bluetooth: bluetooth_state(false),
+            },
+            t0 + Duration::from_millis(10),
+        );
+        assert_eq!(app.brightness, Some(50));
+        assert_eq!(app.volume, Some(50));
+    }
+
     fn radio_snapshot(wifi: RadioState, bluetooth: RadioState) -> QuickSnapshot {
         QuickSnapshot {
             brightness: Some(50),
@@ -1574,13 +1595,13 @@ mod tests {
         // Right turns on, left turns off.
         assert_eq!(
             app.handle_nav(NavAction::Right, false, now),
-            vec![IoCommand::SetWifi(true)]
+            vec![IoCommand::Quick(QuickCommand::SetWifi(true))]
         );
         snapshot.wifi = wifi_state(true);
         app.apply_quick_state(snapshot, now);
         assert_eq!(
             app.handle_nav(NavAction::Left, false, now),
-            vec![IoCommand::SetWifi(false)]
+            vec![IoCommand::Quick(QuickCommand::SetWifi(false))]
         );
         snapshot.wifi = wifi_state(false);
         app.apply_quick_state(snapshot, now);
@@ -1588,13 +1609,13 @@ mod tests {
         // A (Enter) toggles both ways.
         assert_eq!(
             app.handle_nav(NavAction::Enter, false, now),
-            vec![IoCommand::SetWifi(true)]
+            vec![IoCommand::Quick(QuickCommand::SetWifi(true))]
         );
         snapshot.wifi = wifi_state(true);
         app.apply_quick_state(snapshot, now);
         assert_eq!(
             app.handle_nav(NavAction::Enter, false, now),
-            vec![IoCommand::SetWifi(false)]
+            vec![IoCommand::Quick(QuickCommand::SetWifi(false))]
         );
         snapshot.wifi = wifi_state(false);
         app.apply_quick_state(snapshot, now);
@@ -1603,25 +1624,25 @@ mod tests {
         assert_eq!(app.current_row(), Row::Bluetooth);
         assert_eq!(
             app.handle_nav(NavAction::Right, false, now),
-            vec![IoCommand::SetBluetooth(true)]
+            vec![IoCommand::Quick(QuickCommand::SetBluetooth(true))]
         );
         snapshot.bluetooth = bluetooth_state(true);
         app.apply_quick_state(snapshot, now);
         assert_eq!(
             app.handle_nav(NavAction::Left, false, now),
-            vec![IoCommand::SetBluetooth(false)]
+            vec![IoCommand::Quick(QuickCommand::SetBluetooth(false))]
         );
         snapshot.bluetooth = bluetooth_state(false);
         app.apply_quick_state(snapshot, now);
         assert_eq!(
             app.handle_nav(NavAction::Enter, false, now),
-            vec![IoCommand::SetBluetooth(true)]
+            vec![IoCommand::Quick(QuickCommand::SetBluetooth(true))]
         );
         snapshot.bluetooth = bluetooth_state(true);
         app.apply_quick_state(snapshot, now);
         assert_eq!(
             app.handle_nav(NavAction::Enter, false, now),
-            vec![IoCommand::SetBluetooth(false)]
+            vec![IoCommand::Quick(QuickCommand::SetBluetooth(false))]
         );
     }
 
@@ -1633,11 +1654,11 @@ mod tests {
         app.apply_quick_state(snapshot, now);
         assert_eq!(
             app.handle_ui(UiAction::SetWifi(true), now),
-            vec![IoCommand::SetWifi(true)]
+            vec![IoCommand::Quick(QuickCommand::SetWifi(true))]
         );
         assert_eq!(
             app.handle_ui(UiAction::SetBluetooth(true), now),
-            vec![IoCommand::SetBluetooth(true)]
+            vec![IoCommand::Quick(QuickCommand::SetBluetooth(true))]
         );
     }
 
@@ -1683,10 +1704,7 @@ mod tests {
             ..RadioState::default()
         };
         app.notice = None;
-        app.apply_quick_state(
-            radio_snapshot(blocked_wifi, blocked_bluetooth),
-            now,
-        );
+        app.apply_quick_state(radio_snapshot(blocked_wifi, blocked_bluetooth), now);
         app.selected_row = wifi_row;
         assert!(app.handle_nav(NavAction::Right, false, now).is_empty());
         assert!(app.notice.as_deref().is_some_and(|n| n.contains("Wi-Fi")));
