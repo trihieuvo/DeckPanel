@@ -11,7 +11,8 @@ _restart_user_agents() {
     runuser -u "$user" -- env \
       XDG_RUNTIME_DIR="$runtime" \
       DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
-      systemctl --user "$action" deckpanel-agent.service >/dev/null 2>&1 || true
+      sh -c 'systemctl --user daemon-reload; systemctl --user "$1" deckpanel-agent.service' \
+      sh "$action" >/dev/null 2>&1 || true
   done
 }
 
@@ -21,7 +22,8 @@ post_install() {
   systemctl enable --now deckpaneld.service
   # Global enable: every user session starts the agent at login.
   systemctl --global enable deckpanel-agent.service
-  _restart_user_agents start
+  # restart, not start: an agent from install.sh may still run the old binary.
+  _restart_user_agents restart
 }
 
 post_upgrade() {

@@ -9,9 +9,10 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc="Quick power settings panel for ROG Ally on Linux"
 arch=('x86_64')
-url="https://example.invalid/deckpanel"
+url="https://github.com/trihieuvo/DeckPanel"
 license=('custom')
-depends=('glibc' 'gcc-libs')
+depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon')
+makedepends=('cargo')
 optdepends=(
   'wireplumber: volume, microphone and audio output via wpctl'
   'libpulse: audio change sync via pactl'
@@ -30,7 +31,8 @@ _repo_dir="$(cd "$startdir/../.." && pwd)"
 build() {
   cd "$_repo_dir"
   # Build from the local checkout; --locked never updates Cargo.lock.
-  cargo build --release --locked
+  # package() reads target/release, so ignore any user-wide target directory.
+  CARGO_TARGET_DIR="$_repo_dir/target" cargo build --release --locked
 }
 
 package() {

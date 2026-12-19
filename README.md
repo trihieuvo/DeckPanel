@@ -83,8 +83,8 @@ Nếu vừa cài bằng `install.sh`, gỡ bản đó trước để tránh hai 
 sudo packaging/install.sh --uninstall
 cd packaging/arch && makepkg -f
 sudo pacman -U deckpanel-*.pkg.tar.zst
-# Agent của phiên hiện tại (nếu chưa đăng xuất/đăng nhập lại):
-systemctl --user enable --now deckpanel-agent.service
+# Gói tự bật daemon và khởi động lại agent của phiên đang mở; kiểm tra lại:
+deckpanelctl doctor
 ```
 
 Cập nhật: build lại và `sudo pacman -U ...` (script `.install` tự restart daemon).
