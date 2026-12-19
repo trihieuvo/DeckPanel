@@ -20,4 +20,5 @@ ProtectKernelTunables=yes
 ReadWritePaths=/sys/devices /sys/firmware/acpi
 
 [Install]
-WantedBy=multi-user.target
+# power-profiles-daemon starts After=multi-user.target, so wanting us from there is a boot cycle.
+WantedBy=graphical.target

@@ -29,7 +29,7 @@ install -Dm644 packaging/deckpanel-agent.service /etc/systemd/user/deckpanel-age
 install -Dm644 packaging/deckpanel.desktop /usr/local/share/applications/deckpanel.desktop
 systemctl daemon-reload
 systemctl reload dbus.service
-systemctl enable deckpaneld.service
+systemctl reenable deckpaneld.service
 systemctl restart deckpaneld.service
 # Each user's session starts it at login.
 systemctl --global enable deckpanel-agent.service
