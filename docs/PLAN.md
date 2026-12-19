@@ -62,3 +62,39 @@ Armoury Crate (bấm ngắn, InputPlumber gọi là `QuickAccess`) mở và đó
 ## Lưu ý build
 
 `Cargo.lock` ghim `winit-core` 0.31.0-beta.2: bản mới hơn làm `iced_layershell` 0.19.1 không biên dịch. Đừng chạy `cargo update` bừa.
+
+## Chỉnh nhanh: độ sáng, âm lượng, Wi-Fi, Bluetooth
+
+Cả bốn chạy trong `deckpanel-ui` (quyền user). Không sửa `deckpaneld`, `deckpanel-ipc`, không thêm crate ngoài, không `cargo update`.
+Chúng vẫn dùng được khi daemon tắt. Module mới `crates/deckpanel-ui/src/quick.rs` (hoặc thư mục `quick/`), worker chạy trên thread riêng
+để không chặn lệnh TDP/intercept. Backend nằm sau trait, có bản giả trong bộ nhớ. **Bản giả được dùng tự động khi có `--session-bus`
+hoặc `--sysfs-root` khác `/sys`**, và trong test: test không bao giờ đổi độ sáng, âm lượng, sóng thật.
+
+Dòng trong bảng, đặt trên cùng: `Brightness`, `Volume`, `Wifi`, `Bluetooth`, rồi các dòng cũ.
+
+### Phần 1: độ sáng và âm lượng
+
+- Độ sáng: chỉ màn hình máy. Đọc `<sysfs>/class/backlight/<dev>/{brightness,max_brightness}` (đọc `brightness`, fallback
+  `actual_brightness`); nhiều thiết bị thì ưu tiên nối với connector eDP/LVDS/DSI, rồi `type` raw > platform > firmware, rồi tên.
+  Ghi bằng logind trên system bus: `org.freedesktop.login1.Session.SetBrightness("backlight", dev, raw)` tại
+  `/org/freedesktop/login1/session/auto`; lỗi thì thử session trong property `Display` của `/org/freedesktop/login1/user/self`.
+  Không cho xuống 0: tối thiểu `max(max/100, 1)`. Đồng bộ thay đổi bên ngoài bằng nhịp telemetry 1s đã có, chỉ gửi khi đổi.
+  Phần đọc sysfs và hàm quy đổi % ↔ raw nằm trong `deckpanel-core`.
+- Âm lượng: `wpctl get-volume|set-volume -l 1.0|set-mute @DEFAULT_AUDIO_SINK@` với `LC_ALL=C`. Đồng bộ bằng một tiến trình
+  `pactl subscribe` (`LC_ALL=C`), chỉ đọc lại khi có sự kiện `sink` hoặc `server` (không phải `sink-input`), gộp ~40ms.
+  Đóng bảng thì `kill` + `wait`. Thiếu `pactl` thì chỉ mất đồng bộ; `pactl` tự thoát thì chờ 2s rồi chạy lại.
+  Lệnh ngắn có timeout 2s, quá hạn thì `kill` + `wait`, không để zombie.
+- Kéo thanh trượt: chỉ giữ giá trị mới nhất, hai lần ghi cách nhau ≥ 50ms, luôn ghi giá trị cuối (kể cả khi đóng bảng ngay).
+  Trong ~350ms sau lần chỉnh, giá trị từ ngoài không ghi đè thanh đang kéo.
+- Tay cầm: trái/phải ±5%; A ở dòng âm lượng là tắt/bật tiếng; cảm ứng kéo bước 1%.
+- Không có đèn nền hoặc âm thanh: dòng hiện mờ, không gửi lệnh.
+
+### Phần 2: Wi-Fi và Bluetooth
+
+- Wi-Fi: NetworkManager qua D-Bus (zbus), property `WirelessEnabled` (ghi), `WirelessHardwareEnabled` (false = khoá phần cứng).
+  Nghe `PropertiesChanged` và `NameOwnerChanged`, không poll.
+- Bluetooth: BlueZ `org.bluez.Adapter1.Powered`, tìm adapter bằng `GetManagedObjects`. Nghe `PropertiesChanged`,
+  `InterfacesAdded/Removed`, `NameOwnerChanged`. Khi bật mà bị rfkill soft-block thì chạy `rfkill unblock bluetooth`
+  (có timeout) trước; hard-block thì báo và không bật.
+- Tay cầm: A đảo trạng thái, trái tắt, phải bật. Đang chuyển trạng thái thì bỏ lệnh trùng (tối đa 3s).
+- Không có adapter hoặc dịch vụ tắt: hiện "Không có", không gửi lệnh. Lỗi thì hiện thông báo và đọc lại trạng thái thật.
