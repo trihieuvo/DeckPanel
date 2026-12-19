@@ -2,6 +2,7 @@ mod cli;
 mod desktop;
 mod display;
 mod i18n;
+mod icons;
 mod input;
 mod io;
 mod mangohud;
@@ -12,6 +13,7 @@ mod screen;
 mod single;
 mod sleep;
 mod state;
+mod theme;
 mod ui;
 
 use std::{path::PathBuf, sync::Mutex};

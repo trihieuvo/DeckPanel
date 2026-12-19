@@ -58,20 +58,6 @@ impl Lang {
         }
     }
 
-    pub fn display_named(self, output: &str) -> String {
-        match self {
-            Self::En => format!("Display ({output})"),
-            Self::Vi => format!("Màn hình ({output})"),
-        }
-    }
-
-    pub fn refresh_rate_heading(self, output: &str) -> String {
-        match self {
-            Self::En => format!("Refresh rate • {output}"),
-            Self::Vi => format!("Tần số quét • {output}"),
-        }
-    }
-
     pub fn tdp_range(self, lo: u32, hi: u32) -> String {
         match self {
             Self::En => format!("TDP range {lo}–{hi} W"),
@@ -222,6 +208,9 @@ pub struct Strings {
     pub tab_quick: &'static str,
     pub tab_performance: &'static str,
     pub tab_system: &'static str,
+    pub rail_quick: &'static str,
+    pub rail_performance: &'static str,
+    pub rail_system: &'static str,
 
     // Header and status banners
     pub daemon_online: &'static str,
@@ -391,6 +380,9 @@ const EN: Strings = Strings {
     tab_quick: "Quick",
     tab_performance: "Performance",
     tab_system: "System",
+    rail_quick: "Quick",
+    rail_performance: "Perf",
+    rail_system: "System",
 
     daemon_online: "Daemon running",
     daemon_offline: "Daemon offline",
@@ -551,6 +543,9 @@ const VI: Strings = Strings {
     tab_quick: "Nhanh",
     tab_performance: "Hiệu năng",
     tab_system: "Hệ thống",
+    rail_quick: "Nhanh",
+    rail_performance: "Hiệu năng",
+    rail_system: "Hệ thống",
 
     daemon_online: "Daemon đang chạy",
     daemon_offline: "Daemon ngoại tuyến",

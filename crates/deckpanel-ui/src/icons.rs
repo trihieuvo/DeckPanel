@@ -1,0 +1,524 @@
+//! Crisp vector icons, liquid-fill slider visual, and fan-curve graph drawn
+//! with `iced::widget::canvas` (software `tiny-skia`, zero external assets).
+
+use std::f32::consts::PI;
+
+use iced::{
+    Color, Element, Length, Point, Radians, Rectangle, Renderer, Size, Theme, border, mouse,
+    widget::canvas::{
+        self, Frame, Geometry, LineCap, LineJoin, Path, Stroke,
+        gradient::Linear,
+        path::{Arc, Builder},
+    },
+};
+
+use crate::{message::Message, theme};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Bolt,
+    Gauge,
+    Settings,
+    Refresh,
+    Close,
+    Sun,
+    Volume,
+    Speaker,
+    Mic,
+    Display,
+    Rotate,
+    Wifi,
+    Bluetooth,
+    Gamepad,
+    Hud,
+    Keyboard,
+    Cpu,
+    Fan,
+    Battery,
+    Rgb,
+    Power,
+}
+
+pub fn icon<'a>(kind: Icon, size: f32, color: Color) -> Element<'a, Message> {
+    canvas::Canvas::new(IconProgram { kind, color })
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .into()
+}
+
+struct IconProgram {
+    kind: Icon,
+    color: Color,
+}
+
+impl canvas::Program<Message> for IconProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let s = bounds.width.min(bounds.height) / 24.0;
+        let stroke = Stroke::default()
+            .with_color(self.color)
+            .with_width((2.05 * s).max(1.2))
+            .with_line_cap(LineCap::Round)
+            .with_line_join(LineJoin::Round);
+
+        let p = |x: f32, y: f32| Point::new(x * s, y * s);
+        let line = |frame: &mut Frame<Renderer>, x1: f32, y1: f32, x2: f32, y2: f32| {
+            frame.stroke(&Path::line(p(x1, y1), p(x2, y2)), stroke);
+        };
+        let circle = |frame: &mut Frame<Renderer>, cx: f32, cy: f32, r: f32| {
+            frame.stroke(&Path::circle(p(cx, cy), r * s), stroke);
+        };
+        let fill_dot = |frame: &mut Frame<Renderer>, cx: f32, cy: f32, r: f32| {
+            frame.fill(&Path::circle(p(cx, cy), r * s), self.color);
+        };
+        let rrect = |frame: &mut Frame<Renderer>, x: f32, y: f32, w: f32, h: f32, r: f32| {
+            frame.stroke(
+                &Path::rounded_rectangle(p(x, y), Size::new(w * s, h * s), border::Radius::new(r * s)),
+                stroke,
+            );
+        };
+        let polyline = |frame: &mut Frame<Renderer>, pts: &[(f32, f32)], close: bool| {
+            let mut b = Builder::new();
+            if let Some(&(x0, y0)) = pts.first() {
+                b.move_to(p(x0, y0));
+                for &(x, y) in &pts[1..] {
+                    b.line_to(p(x, y));
+                }
+                if close {
+                    b.close();
+                }
+            }
+            frame.stroke(&b.build(), stroke);
+        };
+        let arc_deg = |frame: &mut Frame<Renderer>,
+                       cx: f32,
+                       cy: f32,
+                       r: f32,
+                       start_deg: f32,
+                       end_deg: f32| {
+            let mut b = Builder::new();
+            b.arc(Arc {
+                center: p(cx, cy),
+                radius: r * s,
+                start_angle: Radians(start_deg * PI / 180.0),
+                end_angle: Radians(end_deg * PI / 180.0),
+            });
+            frame.stroke(&b.build(), stroke);
+        };
+
+        match self.kind {
+            Icon::Bolt => {
+                polyline(
+                    &mut frame,
+                    &[(13.0, 2.0), (3.5, 13.5), (11.5, 13.5), (10.5, 22.0), (20.5, 10.0), (12.5, 10.0)],
+                    true,
+                );
+            }
+            Icon::Gauge => {
+                arc_deg(&mut frame, 12.0, 13.0, 8.5, 145.0, 395.0);
+                line(&mut frame, 12.0, 13.0, 17.5, 7.5);
+                fill_dot(&mut frame, 12.0, 13.0, 1.8);
+            }
+            Icon::Settings => {
+                circle(&mut frame, 12.0, 12.0, 3.2);
+                circle(&mut frame, 12.0, 12.0, 7.2);
+                for i in 0..8 {
+                    let a = (i as f32) * (PI / 4.0);
+                    let (sa, ca) = a.sin_cos();
+                    line(
+                        &mut frame,
+                        12.0 + ca * 7.2,
+                        12.0 + sa * 7.2,
+                        12.0 + ca * 10.2,
+                        12.0 + sa * 10.2,
+                    );
+                }
+            }
+            Icon::Refresh => {
+                arc_deg(&mut frame, 12.0, 12.0, 8.0, -35.0, 260.0);
+                polyline(&mut frame, &[(16.0, 3.2), (20.0, 7.4), (15.0, 8.4)], false);
+            }
+            Icon::Close => {
+                let thick = Stroke::default()
+                    .with_color(self.color)
+                    .with_width((2.35 * s).max(1.5))
+                    .with_line_cap(LineCap::Round);
+                frame.stroke(&Path::line(p(6.5, 6.5), p(17.5, 17.5)), thick);
+                frame.stroke(&Path::line(p(17.5, 6.5), p(6.5, 17.5)), thick);
+            }
+            Icon::Sun => {
+                circle(&mut frame, 12.0, 12.0, 4.0);
+                for i in 0..8 {
+                    let a = (i as f32) * (PI / 4.0);
+                    let (sa, ca) = a.sin_cos();
+                    line(
+                        &mut frame,
+                        12.0 + ca * 7.2,
+                        12.0 + sa * 7.2,
+                        12.0 + ca * 9.8,
+                        12.0 + sa * 9.8,
+                    );
+                }
+            }
+            Icon::Volume => {
+                polyline(
+                    &mut frame,
+                    &[(11.0, 5.0), (6.0, 9.0), (2.5, 9.0), (2.5, 15.0), (6.0, 15.0), (11.0, 19.0)],
+                    true,
+                );
+                arc_deg(&mut frame, 11.5, 12.0, 4.6, -42.0, 42.0);
+                arc_deg(&mut frame, 11.5, 12.0, 8.5, -44.0, 44.0);
+            }
+            Icon::Speaker => {
+                rrect(&mut frame, 5.0, 2.5, 14.0, 19.0, 3.0);
+                circle(&mut frame, 12.0, 14.2, 3.8);
+                fill_dot(&mut frame, 12.0, 6.8, 1.2);
+            }
+            Icon::Mic => {
+                rrect(&mut frame, 9.0, 2.5, 6.0, 11.0, 3.0);
+                arc_deg(&mut frame, 12.0, 10.5, 6.5, 0.0, 180.0);
+                line(&mut frame, 12.0, 17.0, 12.0, 21.0);
+                line(&mut frame, 8.5, 21.0, 15.5, 21.0);
+            }
+            Icon::Display => {
+                rrect(&mut frame, 2.5, 4.0, 19.0, 13.0, 2.2);
+                line(&mut frame, 8.0, 20.5, 16.0, 20.5);
+                line(&mut frame, 12.0, 17.0, 12.0, 20.5);
+            }
+            Icon::Rotate => {
+                arc_deg(&mut frame, 12.0, 12.0, 8.0, -35.0, 250.0);
+                polyline(&mut frame, &[(16.2, 3.2), (20.2, 7.2), (15.2, 8.2)], false);
+            }
+            Icon::Wifi => {
+                arc_deg(&mut frame, 12.0, 18.0, 12.5, -135.0, -45.0);
+                arc_deg(&mut frame, 12.0, 18.0, 8.2, -135.0, -45.0);
+                arc_deg(&mut frame, 12.0, 18.0, 4.0, -135.0, -45.0);
+                fill_dot(&mut frame, 12.0, 18.5, 1.3);
+            }
+            Icon::Bluetooth => {
+                polyline(
+                    &mut frame,
+                    &[(7.0, 7.0), (17.0, 16.5), (12.0, 21.5), (12.0, 2.5), (17.0, 7.5), (7.0, 17.0)],
+                    false,
+                );
+            }
+            Icon::Gamepad => {
+                rrect(&mut frame, 2.5, 6.0, 19.0, 12.0, 6.0);
+                line(&mut frame, 6.5, 12.0, 10.5, 12.0);
+                line(&mut frame, 8.5, 10.0, 8.5, 14.0);
+                fill_dot(&mut frame, 15.2, 10.6, 1.25);
+                fill_dot(&mut frame, 17.8, 13.4, 1.25);
+            }
+            Icon::Hud => {
+                polyline(&mut frame, &[(3.5, 4.0), (3.5, 20.0), (20.5, 20.0)], false);
+                polyline(&mut frame, &[(6.5, 15.0), (10.5, 10.5), (14.0, 13.5), (19.5, 7.5)], false);
+            }
+            Icon::Keyboard => {
+                rrect(&mut frame, 2.5, 5.5, 19.0, 13.0, 2.4);
+                fill_dot(&mut frame, 6.8, 9.8, 1.0);
+                fill_dot(&mut frame, 10.3, 9.8, 1.0);
+                fill_dot(&mut frame, 13.7, 9.8, 1.0);
+                fill_dot(&mut frame, 17.2, 9.8, 1.0);
+                line(&mut frame, 7.0, 14.2, 17.0, 14.2);
+            }
+            Icon::Cpu => {
+                rrect(&mut frame, 6.5, 6.5, 11.0, 11.0, 2.0);
+                rrect(&mut frame, 9.8, 9.8, 4.4, 4.4, 0.8);
+                for pos in [9.5, 14.5] {
+                    line(&mut frame, pos, 2.5, pos, 6.5);
+                    line(&mut frame, pos, 17.5, pos, 21.5);
+                    line(&mut frame, 2.5, pos, 6.5, pos);
+                    line(&mut frame, 17.5, pos, 21.5, pos);
+                }
+            }
+            Icon::Fan => {
+                circle(&mut frame, 12.0, 12.0, 2.2);
+                for i in 0..4 {
+                    let a = (i as f32) * (PI / 2.0);
+                    let (sa, ca) = a.sin_cos();
+                    let (pa, qa) = (a + 0.55).sin_cos();
+                    let (pb, qb) = (a + 1.15).sin_cos();
+                    let mut b = Builder::new();
+                    b.move_to(p(12.0 + ca * 2.2, 12.0 + sa * 2.2));
+                    b.bezier_curve_to(
+                        p(12.0 + qa * 6.5, 12.0 + pa * 6.5),
+                        p(12.0 + qb * 10.2, 12.0 + pb * 10.2),
+                        p(12.0 + ca * 9.2, 12.0 + sa * 9.2),
+                    );
+                    b.quadratic_curve_to(
+                        p(12.0 + ca * 5.2, 12.0 + sa * 5.2),
+                        p(12.0 + ca * 2.2, 12.0 + sa * 2.2),
+                    );
+                    frame.stroke(&b.build(), stroke);
+                }
+            }
+            Icon::Battery => {
+                rrect(&mut frame, 2.5, 7.0, 17.0, 10.0, 2.2);
+                line(&mut frame, 21.5, 10.2, 21.5, 13.8);
+                line(&mut frame, 6.5, 10.0, 6.5, 14.0);
+                line(&mut frame, 10.2, 10.0, 10.2, 14.0);
+            }
+            Icon::Rgb => {
+                circle(&mut frame, 12.0, 12.0, 8.8);
+                circle(&mut frame, 12.0, 12.0, 4.0);
+            }
+            Icon::Power => {
+                line(&mut frame, 12.0, 3.0, 12.0, 11.5);
+                arc_deg(&mut frame, 12.0, 12.8, 7.6, -55.0, 235.0);
+            }
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Liquid-fill slider visual (44px tall, layered beneath a transparent slider)
+// ---------------------------------------------------------------------------
+
+pub fn liquid_fill_bar<'a>(fraction: f32, enabled: bool) -> Element<'a, Message> {
+    canvas::Canvas::new(LiquidFillProgram {
+        fraction: fraction.clamp(0.0, 1.0),
+        enabled,
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(theme::SLIDER_HEIGHT))
+    .into()
+}
+
+struct LiquidFillProgram {
+    fraction: f32,
+    enabled: bool,
+}
+
+impl canvas::Program<Message> for LiquidFillProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width.max(1.0);
+        let h = bounds.height.max(1.0);
+        let r = theme::RADIUS_SLIDER.min(h / 2.0);
+
+        // Track background
+        let track = Path::rounded_rectangle(Point::ORIGIN, bounds.size(), border::Radius::new(r));
+        frame.fill(&track, theme::GLASS_TRACK);
+
+        // Liquid fill bar
+        let inner = 1.0;
+        let fill_max_w = (w - inner * 2.0).max(0.0);
+        let fill_w = fill_max_w * self.fraction;
+        if fill_w > 2.0 {
+            let fr = (r - 1.0).min(fill_w / 2.0).max(2.0);
+            let fill_path = Path::rounded_rectangle(
+                Point::new(inner, inner),
+                Size::new(fill_w, (h - inner * 2.0).max(0.0)),
+                border::Radius::new(fr),
+            );
+            let (left_color, right_color) = if self.enabled {
+                (theme::rgba(51, 134, 235, 0.42), theme::ACCENT)
+            } else {
+                (theme::rgba(140, 155, 180, 0.25), theme::rgba(140, 155, 180, 0.35))
+            };
+            let grad = Linear::new(Point::new(inner, 0.0), Point::new(inner + fill_w, 0.0))
+                .add_stop(0.0, left_color)
+                .add_stop(1.0, right_color);
+            frame.fill(&fill_path, grad);
+
+            // Top specular highlight line inside liquid fill
+            if fill_w > fr * 2.0 {
+                let sheen = Path::line(
+                    Point::new(inner + fr * 0.7, inner + 1.0),
+                    Point::new(inner + fill_w - fr * 0.7, inner + 1.0),
+                );
+                frame.stroke(
+                    &sheen,
+                    Stroke::default()
+                        .with_color(theme::rgba(255, 255, 255, 0.38))
+                        .with_width(1.2)
+                        .with_line_cap(LineCap::Round),
+                );
+            }
+        }
+
+        // Crisp vertical white pill thumb inside the fill edge
+        let thumb_w = 6.0;
+        let thumb_h = 22.0;
+        let thumb_x = (fill_w - 10.0).clamp(8.0, (w - thumb_w - 8.0).max(8.0));
+        let thumb_y = (h - thumb_h) / 2.0;
+        let thumb_path = Path::rounded_rectangle(
+            Point::new(thumb_x, thumb_y),
+            Size::new(thumb_w, thumb_h),
+            border::Radius::new(3.0),
+        );
+        frame.fill(
+            &thumb_path,
+            if self.enabled {
+                Color::from_rgba8(255, 255, 255, 0.96)
+            } else {
+                Color::from_rgba8(200, 210, 225, 0.5)
+            },
+        );
+
+        // Outer subtle glass border
+        let border_path = Path::rounded_rectangle(
+            Point::new(0.5, 0.5),
+            Size::new((w - 1.0).max(0.0), (h - 1.0).max(0.0)),
+            border::Radius::new((r - 0.5).max(1.0)),
+        );
+        frame.stroke(
+            &border_path,
+            Stroke::default()
+                .with_color(theme::RIM_CARD)
+                .with_width(1.0),
+        );
+
+        vec![frame.into_geometry()]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Custom 8-point fan curve mini-graph (matching renderFanSvg() in a.html)
+// ---------------------------------------------------------------------------
+
+pub fn fan_curve_graph<'a>(points: [(u8, u8); 8], selected: usize) -> Element<'a, Message> {
+    canvas::Canvas::new(FanCurveProgram {
+        points,
+        selected: selected.min(7),
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(74.0))
+    .into()
+}
+
+struct FanCurveProgram {
+    points: [(u8, u8); 8],
+    selected: usize,
+}
+
+impl canvas::Program<Message> for FanCurveProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width.max(1.0);
+        let h = bounds.height.max(1.0);
+        let r = 14.0;
+
+        let bg = Path::rounded_rectangle(Point::ORIGIN, bounds.size(), border::Radius::new(r));
+        frame.fill(&bg, theme::GRAPH_BG);
+
+        // Subtle horizontal guide lines (25%, 50%, 75%)
+        let pad_x = 18.0;
+        let pad_top = 12.0;
+        let pad_bot = 10.0;
+        let graph_w = (w - pad_x * 2.0).max(1.0);
+        let graph_h = (h - pad_top - pad_bot).max(1.0);
+        let base_y = pad_top + graph_h;
+
+        let guide_stroke = Stroke::default()
+            .with_color(theme::rgba(255, 255, 255, 0.06))
+            .with_width(1.0);
+        for frac in [0.25_f32, 0.5, 0.75] {
+            let gy = base_y - graph_h * frac;
+            frame.stroke(
+                &Path::line(Point::new(pad_x, gy), Point::new(w - pad_x, gy)),
+                guide_stroke,
+            );
+        }
+
+        let coords: [Point; 8] = std::array::from_fn(|i| {
+            let pct = (self.points[i].1 as f32).clamp(0.0, 100.0) / 100.0;
+            let x = pad_x + (i as f32 / 7.0) * graph_w;
+            let y = base_y - pct * graph_h;
+            Point::new(x, y)
+        });
+
+        // Shaded area under curve
+        let mut area = Builder::new();
+        area.move_to(Point::new(coords[0].x, base_y));
+        for pt in coords {
+            area.line_to(pt);
+        }
+        area.line_to(Point::new(coords[7].x, base_y));
+        area.close();
+        let area_grad = Linear::new(Point::new(0.0, pad_top), Point::new(0.0, base_y))
+            .add_stop(0.0, theme::rgba(78, 152, 247, 0.44))
+            .add_stop(1.0, theme::rgba(78, 152, 247, 0.03));
+        frame.fill(&area.build(), area_grad);
+
+        // Curve polyline
+        let mut line_b = Builder::new();
+        line_b.move_to(coords[0]);
+        for pt in &coords[1..] {
+            line_b.line_to(*pt);
+        }
+        frame.stroke(
+            &line_b.build(),
+            Stroke::default()
+                .with_color(theme::ACCENT_BRIGHT)
+                .with_width(2.5)
+                .with_line_cap(LineCap::Round)
+                .with_line_join(LineJoin::Round),
+        );
+
+        // Point dots
+        for (i, pt) in coords.into_iter().enumerate() {
+            let is_sel = i == self.selected;
+            let radius = if is_sel { 6.0 } else { 3.5 };
+            let dot = Path::circle(pt, radius);
+            frame.fill(
+                &dot,
+                if is_sel {
+                    theme::ACCENT_BRIGHT
+                } else {
+                    Color::WHITE
+                },
+            );
+            frame.stroke(
+                &dot,
+                Stroke::default()
+                    .with_color(theme::rgba(0, 0, 0, 0.42))
+                    .with_width(1.5),
+            );
+        }
+
+        // Border
+        let border_path = Path::rounded_rectangle(
+            Point::new(0.5, 0.5),
+            Size::new((w - 1.0).max(0.0), (h - 1.0).max(0.0)),
+            border::Radius::new(r - 0.5),
+        );
+        frame.stroke(
+            &border_path,
+            Stroke::default()
+                .with_color(theme::RIM_CARD)
+                .with_width(1.0),
+        );
+
+        vec![frame.into_geometry()]
+    }
+}

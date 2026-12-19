@@ -1,19 +1,20 @@
-//! iced view and message adapter. Pure state transitions live in `state.rs`.
+//! iced view and message adapter for Direction A ("Floating Glass Blade").
+//! Pure state transitions live in `state.rs`; design tokens live in `theme.rs`.
 
 use std::time::Instant;
 
 use deckpanel_core::{BatteryStatus, FAN_MIN_PCT, FanMode, Profile, RGB_PRESET_COLORS};
 use deckpanel_ipc::PowerAction;
 use iced::{
-    Alignment, Border, Color, Element, Length, Shadow, Task, Theme,
+    Alignment, Color, Element, Font, Length, Padding, Task, Theme, font,
     widget::{
-        button, column, container, operation::snap_to, row, scrollable, slider, space, text,
-        toggler,
+        button, column, container, operation::snap_to, row, scrollable, slider, space, stack, text,
     },
 };
 
 use crate::{
     i18n::Lang,
+    icons::{self, Icon},
     io::{self, IoHandle},
     message::Message,
     quick::{RadioState, Rotation, VrrPolicy},
@@ -22,19 +23,25 @@ use crate::{
     state::{
         App, GamepadStatus, IoCommand, MAX_PRESETS, NavAction, Row as StateRow, Tab, UiAction,
     },
+    theme::{self, BannerKind, ButtonKind},
 };
 
-const BG: Color = Color::from_rgb8(15, 17, 22);
-const CARD: Color = Color::from_rgb8(27, 31, 39);
-const CARD_HI: Color = Color::from_rgb8(34, 39, 49);
-const BORDER_COLOR: Color = Color::from_rgb8(52, 58, 72);
-const ACCENT: Color = Color::from_rgb8(53, 132, 228);
-const ACCENT_DIM: Color = Color::from_rgb8(33, 71, 122);
-const TEXT_COLOR: Color = Color::from_rgb8(237, 241, 247);
-const MUTED_COLOR: Color = Color::from_rgb8(154, 163, 181);
-const DANGER: Color = Color::from_rgb8(165, 60, 60);
-const WARN_BG: Color = Color::from_rgb8(64, 49, 21);
-const OK: Color = Color::from_rgb8(72, 180, 110);
+const FONT_MEDIUM: Font = Font {
+    weight: font::Weight::Medium,
+    ..Font::DEFAULT
+};
+const FONT_SEMIBOLD: Font = Font {
+    weight: font::Weight::Semibold,
+    ..Font::DEFAULT
+};
+const FONT_BOLD: Font = Font {
+    weight: font::Weight::Bold,
+    ..Font::DEFAULT
+};
+const FONT_EXTRABOLD: Font = Font {
+    weight: font::Weight::ExtraBold,
+    ..Font::DEFAULT
+};
 
 pub struct Ui {
     pub app: App,
@@ -344,240 +351,312 @@ fn apply_commands(ui: &mut Ui, commands: Vec<IoCommand>) -> Task<Message> {
 pub fn layer_style(_ui: &Ui, _theme: &Theme) -> iced::theme::Style {
     iced::theme::Style {
         background_color: Color::TRANSPARENT,
-        text_color: TEXT_COLOR,
+        text_color: theme::TEXT_PRIMARY,
     }
 }
 
 type El<'a> = Element<'a, Message>;
 
-#[derive(Clone, Copy)]
-enum ButtonKind {
-    Primary,
-    Secondary,
-    Selected,
-    Danger,
-    Ghost,
+// ---------------------------------------------------------------------------
+// Reusable UI primitives (Direction A: Floating Glass Blade)
+// ---------------------------------------------------------------------------
+
+fn icon_badge<'a>(kind: Icon, color: Color) -> El<'a> {
+    container(icons::icon(kind, theme::CARD_ICON_SIZE, color))
+        .width(Length::Fixed(theme::CARD_ICON_BOX))
+        .height(Length::Fixed(theme::CARD_ICON_BOX))
+        .center_x(Length::Fixed(theme::CARD_ICON_BOX))
+        .center_y(Length::Fixed(theme::CARD_ICON_BOX))
+        .style(theme::icon_box_style)
+        .into()
 }
 
-fn shade(color: Color, factor: f32) -> Color {
-    Color::from_rgb(
-        (color.r * factor).clamp(0.0, 1.0),
-        (color.g * factor).clamp(0.0, 1.0),
-        (color.b * factor).clamp(0.0, 1.0),
-    )
+fn card_head<'a>(kind: Icon, icon_color: Color, title: &'a str, trailing: Option<El<'a>>) -> El<'a> {
+    let mut r = row![
+        icon_badge(kind, icon_color),
+        text(title)
+            .size(14.5)
+            .font(FONT_BOLD)
+            .color(theme::TEXT_PRIMARY),
+        space().width(Length::Fill),
+    ]
+    .spacing(9)
+    .align_y(Alignment::Center);
+    if let Some(trail) = trailing {
+        r = r.push(trail);
+    }
+    r.into()
 }
 
-fn button_style(
-    kind: ButtonKind,
-    enabled: bool,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let base = match kind {
-            ButtonKind::Primary => ACCENT,
-            ButtonKind::Secondary => Color::from_rgb8(43, 49, 62),
-            ButtonKind::Selected => ACCENT_DIM,
-            ButtonKind::Danger => DANGER,
-            ButtonKind::Ghost => CARD_HI,
-        };
-        let background = if !enabled {
-            Color::from_rgb8(30, 34, 42)
-        } else {
-            match status {
-                button::Status::Hovered => shade(base, 1.18),
-                button::Status::Pressed => shade(base, 0.82),
-                _ => base,
-            }
-        };
-        let border_color = if !enabled {
-            BORDER_COLOR
-        } else if matches!(kind, ButtonKind::Selected) {
-            ACCENT
-        } else {
-            shade(base, 1.25)
-        };
-        button::Style {
-            background: Some(background.into()),
-            text_color: if enabled { TEXT_COLOR } else { MUTED_COLOR },
-            border: Border {
-                color: border_color,
-                width: 1.0,
-                radius: 10.0.into(),
-            },
-            shadow: Shadow::default(),
-            snap: true,
-        }
+fn card<'a>(content: impl Into<El<'a>>, focused: bool) -> El<'a> {
+    let base: El<'a> = container(content)
+        .width(Length::Fill)
+        .padding(theme::CARD_PAD)
+        .style(theme::card_style(focused))
+        .into();
+    if focused {
+        let bar: El<'a> = container(
+            container(space())
+                .width(Length::Fixed(4.0))
+                .height(Length::Fill)
+                .style(theme::focus_bar_style),
+        )
+        .padding(Padding {
+            top: 17.0,
+            right: 0.0,
+            bottom: 17.0,
+            left: 1.0,
+        })
+        .height(Length::Fill)
+        .into();
+        stack![base, bar].into()
+    } else {
+        base
     }
 }
 
-fn action_button_sized<'a>(
-    label: impl Into<String>,
+fn sub_card<'a>(content: impl Into<El<'a>>, focused: bool) -> El<'a> {
+    container(content)
+        .width(Length::Fill)
+        .padding(theme::SUB_CARD_PAD)
+        .style(theme::sub_card_style(focused))
+        .into()
+}
+
+fn pill_button_content<'a>(
+    content: impl Into<El<'a>>,
     message: Message,
     kind: ButtonKind,
     enabled: bool,
+    active_ring: bool,
     width: Length,
-    font_size: f32,
     padding: [f32; 2],
 ) -> iced::widget::Button<'a, Message> {
-    let label = text(label.into())
-        .size(font_size)
-        .wrapping(iced::widget::text::Wrapping::None)
-        .color(if enabled { TEXT_COLOR } else { MUTED_COLOR });
-    let mut widget = button(label)
-        .width(width)
-        .height(48)
-        .padding(padding)
-        .style(button_style(kind, enabled));
+    let mut widget = button(
+        container(content)
+            .width(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    )
+    .width(width)
+    .height(Length::Fixed(theme::TOUCH_HEIGHT))
+    .padding(padding)
+    .style(theme::pill_button_style(kind, enabled, active_ring));
     if enabled {
         widget = widget.on_press(message);
     }
     widget
 }
 
-fn action_button<'a>(
+fn pill_button<'a>(
     label: impl Into<String>,
     message: Message,
     kind: ButtonKind,
     enabled: bool,
     width: Length,
 ) -> iced::widget::Button<'a, Message> {
-    action_button_sized(label, message, kind, enabled, width, 17.0, [8.0, 12.0])
+    pill_button_sized(label, message, kind, enabled, false, width, 13.0, [6.0, 10.0])
 }
 
-fn card<'a>(content: impl Into<El<'a>>, highlighted: bool) -> El<'a> {
-    container(content)
-        .width(Length::Fill)
-        .padding(12)
+#[allow(clippy::too_many_arguments)]
+fn pill_button_sized<'a>(
+    label: impl Into<String>,
+    message: Message,
+    kind: ButtonKind,
+    enabled: bool,
+    active_ring: bool,
+    width: Length,
+    font_size: f32,
+    padding: [f32; 2],
+) -> iced::widget::Button<'a, Message> {
+    let txt = text(label.into())
+        .size(font_size)
+        .font(FONT_BOLD)
+        .align_x(Alignment::Center)
+        .wrapping(iced::widget::text::Wrapping::Word)
+        .color(theme::button_text_color(kind, enabled));
+    pill_button_content(txt, message, kind, enabled, active_ring, width, padding)
+}
+
+fn m3_switch<'a>(
+    toggled: bool,
+    enabled: bool,
+    on_press: Option<Message>,
+) -> El<'a> {
+    let track_bg = if !enabled {
+        theme::rgba(255, 255, 255, 0.06)
+    } else if toggled {
+        theme::ACCENT
+    } else {
+        theme::GLASS_TRACK
+    };
+    let track_border = if !enabled {
+        theme::rgba(255, 255, 255, 0.08)
+    } else if toggled {
+        theme::ACCENT_BRIGHT
+    } else {
+        theme::RIM_CARD
+    };
+    let knob_color = if !enabled {
+        theme::TEXT_MUTED
+    } else if toggled {
+        theme::ON_ACCENT
+    } else {
+        theme::TEXT_SECONDARY
+    };
+    let knob = container(space())
+        .width(Length::Fixed(theme::SWITCH_KNOB_SIZE))
+        .height(Length::Fixed(theme::SWITCH_KNOB_SIZE))
         .style(move |_theme| container::Style {
-            background: Some((if highlighted { CARD_HI } else { CARD }).into()),
-            border: Border {
-                color: if highlighted { ACCENT } else { BORDER_COLOR },
-                width: if highlighted { 2.0 } else { 1.0 },
-                radius: 12.0.into(),
-            },
-            text_color: Some(TEXT_COLOR),
+            background: Some(knob_color.into()),
+            border: iced::border::rounded(theme::RADIUS_FULL),
+            shadow: iced::Shadow::default(),
             ..container::Style::default()
+        });
+    let track = container(knob)
+        .width(Length::Fixed(theme::SWITCH_TRACK_W))
+        .height(Length::Fixed(theme::SWITCH_TRACK_H))
+        .padding(Padding::from(4.0))
+        .align_y(Alignment::Center)
+        .align_x(if toggled {
+            Alignment::End
+        } else {
+            Alignment::Start
         })
+        .style(move |_theme| container::Style {
+            background: Some(track_bg.into()),
+            border: iced::Border {
+                color: track_border,
+                width: 1.5,
+                radius: theme::RADIUS_FULL.into(),
+            },
+            shadow: if toggled && enabled {
+                theme::FOCUS_SHADOW
+            } else {
+                iced::Shadow::default()
+            },
+            ..container::Style::default()
+        });
+    let mut btn = button(
+        container(track)
+            .width(Length::Fixed(theme::SWITCH_TRACK_W))
+            .height(Length::Fixed(theme::TOUCH_HEIGHT))
+            .center_x(Length::Fixed(theme::SWITCH_TRACK_W))
+            .center_y(Length::Fixed(theme::TOUCH_HEIGHT)),
+    )
+    .padding(0)
+    .width(Length::Fixed(theme::SWITCH_TRACK_W))
+    .height(Length::Fixed(theme::TOUCH_HEIGHT))
+    .style(theme::transparent_button_style);
+    if enabled
+        && let Some(msg) = on_press
+    {
+        btn = btn.on_press(msg);
+    }
+    btn.into()
+}
+
+fn liquid_slider_u8<'a>(
+    min: u8,
+    max: u8,
+    value: u8,
+    step: u8,
+    enabled: bool,
+    on_change: impl Fn(u8) -> Message + 'a,
+) -> El<'a> {
+    let clamped = value.clamp(min, max);
+    let span = f32::from(max.saturating_sub(min)).max(1.0);
+    let fraction = f32::from(clamped.saturating_sub(min)) / span;
+    let fill = icons::liquid_fill_bar(fraction, enabled);
+    if !enabled || min >= max {
+        return fill;
+    }
+    let input = slider(min..=max, clamped, on_change)
+        .step(step)
+        .width(Length::Fill)
+        .height(theme::SLIDER_HEIGHT)
+        .style(theme::transparent_slider_style);
+    stack![fill, input].width(Length::Fill).into()
+}
+
+fn liquid_slider_u32<'a>(
+    min: u32,
+    max: u32,
+    value: u32,
+    step: u32,
+    enabled: bool,
+    on_change: impl Fn(u32) -> Message + 'a,
+) -> El<'a> {
+    let clamped = value.clamp(min, max);
+    let span = (max.saturating_sub(min) as f32).max(1.0);
+    let fraction = clamped.saturating_sub(min) as f32 / span;
+    let fill = icons::liquid_fill_bar(fraction, enabled);
+    if !enabled || min >= max {
+        return fill;
+    }
+    let input = slider(min..=max, clamped, on_change)
+        .step(step)
+        .width(Length::Fill)
+        .height(theme::SLIDER_HEIGHT)
+        .style(theme::transparent_slider_style);
+    stack![fill, input].width(Length::Fill).into()
+}
+
+fn two_col_grid<'a>(mut items: Vec<El<'a>>) -> El<'a> {
+    let mut rows: Vec<El<'a>> = Vec::new();
+    let mut iter = items.drain(..);
+    while let Some(first) = iter.next() {
+        let second = iter
+            .next()
+            .unwrap_or_else(|| space().width(Length::Fill).into());
+        rows.push(
+            row![first, second]
+                .spacing(theme::CONTROL_GAP)
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+    column(rows)
+        .spacing(theme::CONTROL_GAP)
+        .width(Length::Fill)
         .into()
 }
 
-fn section_title<'a>(title: &'a str, trailing: String) -> El<'a> {
-    row![
-        text(title).size(16).color(MUTED_COLOR),
-        space().width(Length::Fill),
-        text(trailing).size(13).color(MUTED_COLOR),
-    ]
-    .align_y(Alignment::Center)
+fn three_col_grid<'a>(items: Vec<El<'a>>) -> El<'a> {
+    let mut rows: Vec<El<'a>> = Vec::new();
+    let mut iter = items.into_iter();
+    while let Some(first) = iter.next() {
+        let second = iter
+            .next()
+            .unwrap_or_else(|| space().width(Length::Fill).into());
+        let third = iter
+            .next()
+            .unwrap_or_else(|| space().width(Length::Fill).into());
+        rows.push(
+            row![first, second, third]
+                .spacing(theme::CONTROL_GAP)
+                .width(Length::Fill)
+                .into(),
+        );
+    }
+    column(rows)
+        .spacing(theme::CONTROL_GAP)
+        .width(Length::Fill)
+        .into()
+}
+
+fn status_banner<'a>(message: String, kind: BannerKind) -> El<'a> {
+    container(
+        text(message)
+            .size(12.5)
+            .font(FONT_SEMIBOLD)
+            .color(theme::TEXT_PRIMARY)
+            .wrapping(iced::widget::text::Wrapping::Word),
+    )
+    .width(Length::Fill)
+    .padding([10.0, 13.0])
+    .style(theme::banner_style(kind))
     .into()
-}
-
-fn header(app: &App) -> El<'_> {
-    let s = app.lang.strings();
-    let (status_color, status_text) = if app.daemon_online {
-        (OK, s.daemon_online)
-    } else {
-        (DANGER, s.daemon_offline)
-    };
-    row![
-        column![
-            text("DeckPanel").size(26).color(TEXT_COLOR),
-            text(status_text).size(13).color(status_color),
-        ]
-        .spacing(2),
-        space().width(Length::Fill),
-        action_button(
-            "↻",
-            Message::Ui(UiAction::Refresh),
-            ButtonKind::Ghost,
-            true,
-            Length::Fixed(48.0),
-        ),
-        action_button(
-            "✕",
-            Message::RemoteClose,
-            ButtonKind::Danger,
-            true,
-            Length::Fixed(48.0),
-        ),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center)
-    .into()
-}
-
-fn brightness_section(app: &App) -> El<'_> {
-    let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::Brightness;
-    let content: El<'_> = match app.brightness {
-        Some(percent) => {
-            let percent = percent.clamp(1, 100);
-            let head = row![
-                text(s.brightness).size(16).color(MUTED_COLOR),
-                space().width(Length::Fill),
-                text(format!("{percent}%")).size(20).color(TEXT_COLOR),
-            ]
-            .align_y(Alignment::Center);
-            let bar = slider(1..=100u8, percent, |value| {
-                Message::Ui(UiAction::SetBrightness(value))
-            })
-            .step(1u8)
-            .width(Length::Fill);
-            column![head, bar].spacing(8).into()
-        }
-        None => column![
-            text(s.brightness).size(16).color(MUTED_COLOR),
-            text(s.no_backlight).size(14).color(MUTED_COLOR),
-        ]
-        .spacing(6)
-        .into(),
-    };
-    card(content, highlighted)
-}
-
-fn volume_section(app: &App) -> El<'_> {
-    let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::Volume;
-    let content: El<'_> = match app.volume {
-        Some(percent) => {
-            let percent = percent.min(100);
-            let trailing = if app.volume_muted {
-                app.lang.muted_percent(percent)
-            } else {
-                format!("{percent}%")
-            };
-            let head = row![
-                text(s.volume).size(16).color(MUTED_COLOR),
-                space().width(Length::Fill),
-                text(trailing).size(20).color(TEXT_COLOR),
-            ]
-            .align_y(Alignment::Center);
-            let bar = slider(0..=100u8, percent, |value| {
-                Message::Ui(UiAction::SetVolume(value))
-            })
-            .step(1u8)
-            .width(Length::Fill);
-            let mute = action_button(
-                if app.volume_muted { s.unmute } else { s.mute },
-                Message::Ui(UiAction::ToggleMute),
-                if app.volume_muted {
-                    ButtonKind::Selected
-                } else {
-                    ButtonKind::Secondary
-                },
-                true,
-                Length::Fixed(122.0),
-            );
-            column![head, row![bar, mute].spacing(10).align_y(Alignment::Center)]
-                .spacing(8)
-                .into()
-        }
-        None => column![
-            text(s.volume).size(16).color(MUTED_COLOR),
-            text(s.no_audio).size(14).color(MUTED_COLOR),
-        ]
-        .spacing(6)
-        .into(),
-    };
-    card(content, highlighted)
 }
 
 fn truncate_label(name: &str, max_chars: usize) -> String {
@@ -590,100 +669,512 @@ fn truncate_label(name: &str, max_chars: usize) -> String {
     }
 }
 
-fn audio_output_section(app: &App) -> El<'_> {
-    let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::AudioOutput;
-    let content: El<'_> = match app.current_audio_output() {
-        Some(output) => {
-            let switchable = app.audio_outputs.len() > 1;
-            let label = truncate_label(&output.name, 26);
-            column![
-                text(s.audio_output).size(16).color(MUTED_COLOR),
-                row![
-                    action_button(
-                        "<",
-                        Message::Ui(UiAction::CycleAudioOutput(-1)),
-                        ButtonKind::Secondary,
-                        switchable,
-                        Length::Fixed(48.0),
-                    ),
-                    action_button_sized(
-                        label,
-                        Message::Ui(UiAction::CycleAudioOutput(1)),
-                        ButtonKind::Secondary,
-                        switchable,
-                        Length::Fill,
-                        14.0,
-                        [8.0, 8.0],
-                    ),
-                    action_button(
-                        ">",
-                        Message::Ui(UiAction::CycleAudioOutput(1)),
-                        ButtonKind::Secondary,
-                        switchable,
-                        Length::Fixed(48.0),
-                    ),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+fn value_text<'a>(val: impl Into<String>, size: f32, color: Color) -> El<'a> {
+    text(val.into())
+        .size(size)
+        .font(FONT_EXTRABOLD)
+        .color(color)
+        .wrapping(iced::widget::text::Wrapping::None)
+        .into()
+}
+
+fn muted_value<'a>(val: impl Into<String>) -> El<'a> {
+    text(val.into())
+        .size(12.5)
+        .font(FONT_BOLD)
+        .color(theme::TEXT_SECONDARY)
+        .wrapping(iced::widget::text::Wrapping::None)
+        .into()
+}
+
+// ---------------------------------------------------------------------------
+// Vertical navigation rail (detached left capsule)
+// ---------------------------------------------------------------------------
+
+fn bumper_hint<'a>(label: &'static str) -> El<'a> {
+    container(
+        text(label)
+            .size(11)
+            .font(FONT_EXTRABOLD)
+            .color(theme::TEXT_MUTED)
+            .wrapping(iced::widget::text::Wrapping::None),
+    )
+    .padding([3.0, 10.0])
+    .style(theme::bumper_hint_style)
+    .into()
+}
+
+fn rail_tab_icon(tab: Tab) -> Icon {
+    match tab {
+        Tab::Quick => Icon::Bolt,
+        Tab::Performance => Icon::Gauge,
+        Tab::System => Icon::Settings,
+    }
+}
+
+fn nav_rail(app: &App) -> El<'_> {
+    let tab_buttons: Vec<El<'_>> = Tab::ALL
+        .into_iter()
+        .map(|tab| {
+            let active = app.tab == tab;
+            let icon_color = if active {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_SECONDARY
+            };
+            let content = column![
+                icons::icon(rail_tab_icon(tab), theme::RAIL_ICON_SIZE, icon_color),
+                text(tab.rail_label(app.lang))
+                    .size(10)
+                    .font(FONT_BOLD)
+                    .align_x(Alignment::Center)
+                    .color(icon_color)
+                    .wrapping(iced::widget::text::Wrapping::None),
             ]
-            .spacing(8)
+            .spacing(5)
+            .align_x(Alignment::Center);
+            button(
+                container(content)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(theme::RAIL_TAB_HEIGHT))
+            .padding([4.0, 2.0])
+            .style(theme::rail_tab_style(active))
+            .on_press(Message::Ui(UiAction::SelectTab(tab)))
+            .into()
+        })
+        .collect();
+
+    let bat_pct = app
+        .telemetry
+        .battery_percent
+        .map_or_else(|| "—".to_owned(), |p| format!("{p}%"));
+    let bat_color = match app.weak_battery() {
+        Some((_, true)) => theme::DANGER,
+        Some((_, false)) => theme::WARN,
+        None => theme::OK,
+    };
+    let watts_str = app
+        .telemetry
+        .apu_watts
+        .map_or_else(|| "—".to_owned(), |w| format!("{w:.1}W"));
+    let bat_pill = container(
+        column![
+            text(bat_pct)
+                .size(14)
+                .font(FONT_EXTRABOLD)
+                .color(bat_color)
+                .wrapping(iced::widget::text::Wrapping::None),
+            text(watts_str)
+                .size(10)
+                .font(FONT_BOLD)
+                .color(theme::TEXT_SECONDARY)
+                .wrapping(iced::widget::text::Wrapping::None),
+        ]
+        .spacing(2)
+        .align_x(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .center_x(Length::Fill)
+    .padding([8.0, 3.0])
+    .style(theme::rail_battery_style);
+
+    let refresh_btn = button(
+        container(icons::icon(Icon::Refresh, 20.0, theme::TEXT_PRIMARY))
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    )
+    .width(Length::Fixed(theme::RAIL_ICON_BTN_SIZE))
+    .height(Length::Fixed(theme::RAIL_ICON_BTN_SIZE))
+    .padding(0)
+    .style(theme::rail_icon_btn_style(false))
+    .on_press(Message::Ui(UiAction::Refresh));
+
+    let close_btn = button(
+        container(icons::icon(Icon::Close, 20.0, theme::DANGER))
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    )
+    .width(Length::Fixed(theme::RAIL_ICON_BTN_SIZE))
+    .height(Length::Fixed(theme::RAIL_ICON_BTN_SIZE))
+    .padding(0)
+    .style(theme::rail_icon_btn_style(true))
+    .on_press(Message::RemoteClose);
+
+    let rail_inner = container(
+        column![
+            bumper_hint("LB"),
+            column(tab_buttons).spacing(theme::RAIL_GAP).width(Length::Fill),
+            bumper_hint("RB"),
+            space().height(Length::Fill),
+            bat_pill,
+            refresh_btn,
+            close_btn,
+        ]
+        .spacing(theme::RAIL_GAP)
+        .align_x(Alignment::Center)
+        .padding([theme::RAIL_PAD_V, theme::RAIL_PAD_H])
+        .width(Length::Fill)
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(theme::rail_inner_style);
+
+    container(rail_inner)
+        .width(Length::Fixed(theme::RAIL_WIDTH))
+        .height(Length::Fill)
+        .padding(1.0)
+        .style(theme::rim_style(theme::RADIUS_RAIL))
+        .into()
+}
+
+// ---------------------------------------------------------------------------
+// Sheet header & telemetry strip
+// ---------------------------------------------------------------------------
+
+fn tele_chip<'a>(label: &'a str, value: String, portion: u16) -> El<'a> {
+    container(
+        column![
+            text(label.to_uppercase())
+                .size(9.5)
+                .font(FONT_BOLD)
+                .color(theme::TEXT_MUTED)
+                .wrapping(iced::widget::text::Wrapping::None),
+            text(value)
+                .size(12.0)
+                .font(FONT_EXTRABOLD)
+                .color(theme::TEXT_PRIMARY)
+                .wrapping(iced::widget::text::Wrapping::None),
+        ]
+        .spacing(2),
+    )
+    .width(Length::FillPortion(portion))
+    .padding([6.0, 8.0])
+    .style(theme::tele_chip_style)
+    .into()
+}
+
+fn blade_header(app: &App) -> El<'_> {
+    let s = app.lang.strings();
+    let (dot_color, status_text) = if app.daemon_online {
+        (theme::OK, s.daemon_online)
+    } else {
+        (theme::DANGER, s.daemon_offline)
+    };
+    let daemon_pill = container(
+        row![
+            container(space())
+                .width(Length::Fixed(7.0))
+                .height(Length::Fixed(7.0))
+                .style(theme::dot_style(dot_color)),
+            text(status_text)
+                .size(11.5)
+                .font(FONT_BOLD)
+                .color(dot_color)
+                .wrapping(iced::widget::text::Wrapping::None),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .padding([5.0, 11.0])
+    .style(theme::daemon_pill_style(app.daemon_online));
+
+    let header_top = row![
+        row![
+            text("DeckPanel")
+                .size(21)
+                .font(FONT_EXTRABOLD)
+                .color(theme::TEXT_PRIMARY)
+                .wrapping(iced::widget::text::Wrapping::None),
+            text(app.tab.label(app.lang))
+                .size(13.5)
+                .font(FONT_BOLD)
+                .color(theme::ACCENT_BRIGHT)
+                .wrapping(iced::widget::text::Wrapping::None),
+        ]
+        .spacing(9)
+        .align_y(Alignment::End),
+        space().width(Length::Fill),
+        daemon_pill,
+    ]
+    .align_y(Alignment::Center);
+
+    let bat_chip_val = match (app.telemetry.battery_percent, app.battery_time_secs()) {
+        (Some(p), Some(secs)) => format!("{p}% · {}", app.lang.format_battery_time(secs)),
+        (Some(p), None) => format!("{p}%"),
+        (None, _) => "—".to_owned(),
+    };
+    let fan_chip_val = if app.telemetry.fan_rpm.is_empty() {
+        "—".to_owned()
+    } else {
+        app.telemetry
+            .fan_rpm
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    let strip = row![
+        tele_chip(s.metric_battery, bat_chip_val, 14),
+        tele_chip(s.metric_power, fmt_watts(app.telemetry.apu_watts), 10),
+        tele_chip(s.metric_temp, fmt_temp(app.telemetry.temp_c), 9),
+        tele_chip(s.metric_fan, fan_chip_val, 11),
+    ]
+    .spacing(6)
+    .width(Length::Fill);
+
+    column![header_top, strip]
+        .spacing(10)
+        .padding(theme::HEADER_PAD)
+        .width(Length::Fill)
+        .into()
+}
+
+fn horizontal_divider<'a>() -> El<'a> {
+    container(space())
+        .width(Length::Fill)
+        .height(Length::Fixed(1.0))
+        .style(theme::divider_style)
+        .into()
+}
+
+// ---------------------------------------------------------------------------
+// Quick tab sections
+// ---------------------------------------------------------------------------
+
+fn brightness_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
+    let focused = app.current_row() == StateRow::Brightness;
+    let content: El<'_> = match app.brightness {
+        Some(percent) => {
+            let percent = percent.clamp(1, 100);
+            column![
+                card_head(
+                    Icon::Sun,
+                    theme::ACCENT_BRIGHT,
+                    s.brightness,
+                    Some(value_text(format!("{percent}%"), 15.0, theme::TEXT_PRIMARY)),
+                ),
+                liquid_slider_u8(1, 100, percent, 1, true, |value| {
+                    Message::Ui(UiAction::SetBrightness(value))
+                }),
+            ]
+            .spacing(10)
             .into()
         }
         None => column![
-            text(s.audio_output).size(16).color(MUTED_COLOR),
-            text(s.no_audio).size(14).color(MUTED_COLOR),
+            card_head(Icon::Sun, theme::TEXT_MUTED, s.brightness, None),
+            text(s.no_backlight).size(12.5).color(theme::TEXT_SECONDARY),
         ]
         .spacing(6)
         .into(),
     };
-    card(content, highlighted)
+    card(content, focused)
+}
+
+fn volume_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
+    let focused = app.current_row() == StateRow::Volume;
+    let content: El<'_> = match app.volume {
+        Some(percent) => {
+            let percent = percent.min(100);
+            let trailing = if app.volume_muted {
+                app.lang.muted_percent(percent)
+            } else {
+                format!("{percent}%")
+            };
+            let mute = pill_button(
+                if app.volume_muted { s.unmute } else { s.mute },
+                Message::Ui(UiAction::ToggleMute),
+                if app.volume_muted {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Secondary
+                },
+                true,
+                Length::Fixed(110.0),
+            );
+            column![
+                card_head(
+                    Icon::Volume,
+                    theme::ACCENT_BRIGHT,
+                    s.volume,
+                    Some(value_text(trailing, 15.0, theme::TEXT_PRIMARY)),
+                ),
+                row![
+                    liquid_slider_u8(0, 100, percent, 1, true, |value| {
+                        Message::Ui(UiAction::SetVolume(value))
+                    }),
+                    mute,
+                ]
+                .spacing(theme::CONTROL_GAP)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10)
+            .into()
+        }
+        None => column![
+            card_head(Icon::Volume, theme::TEXT_MUTED, s.volume, None),
+            text(s.no_audio).size(12.5).color(theme::TEXT_SECONDARY),
+        ]
+        .spacing(6)
+        .into(),
+    };
+    card(content, focused)
+}
+
+fn audio_output_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
+    let focused = app.current_row() == StateRow::AudioOutput;
+    let content: El<'_> = match app.current_audio_output() {
+        Some(output) => {
+            let switchable = app.audio_outputs.len() > 1;
+            let label = truncate_label(&output.name, 34);
+            column![
+                card_head(Icon::Speaker, theme::ACCENT_BRIGHT, s.audio_output, None),
+                row![
+                    pill_button_sized(
+                        "‹",
+                        Message::Ui(UiAction::CycleAudioOutput(-1)),
+                        ButtonKind::Secondary,
+                        switchable,
+                        false,
+                        Length::Fixed(theme::STEP_BTN_WIDTH),
+                        18.0,
+                        [0.0, 0.0],
+                    ),
+                    pill_button_sized(
+                        label,
+                        Message::Ui(UiAction::CycleAudioOutput(1)),
+                        ButtonKind::Secondary,
+                        switchable,
+                        false,
+                        Length::Fill,
+                        13.0,
+                        [6.0, 10.0],
+                    ),
+                    pill_button_sized(
+                        "›",
+                        Message::Ui(UiAction::CycleAudioOutput(1)),
+                        ButtonKind::Secondary,
+                        switchable,
+                        false,
+                        Length::Fixed(theme::STEP_BTN_WIDTH),
+                        18.0,
+                        [0.0, 0.0],
+                    ),
+                ]
+                .spacing(theme::CONTROL_GAP)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10)
+            .into()
+        }
+        None => column![
+            card_head(Icon::Speaker, theme::TEXT_MUTED, s.audio_output, None),
+            text(s.no_audio).size(12.5).color(theme::TEXT_SECONDARY),
+        ]
+        .spacing(6)
+        .into(),
+    };
+    card(content, focused)
+}
+
+struct ToggleCard<'a> {
+    icon: Icon,
+    icon_color: Color,
+    title: &'a str,
+    status: String,
+    status_color: Color,
+    toggled: bool,
+    enabled: bool,
+    focused: bool,
+    on_press: Option<Message>,
+    note: Option<&'a str>,
+}
+
+fn toggle_card(spec: ToggleCard<'_>) -> El<'_> {
+    let top = row![
+        icon_badge(spec.icon, spec.icon_color),
+        column![
+            text(spec.title)
+                .size(14.5)
+                .font(FONT_BOLD)
+                .color(theme::TEXT_PRIMARY),
+            text(spec.status)
+                .size(12)
+                .font(FONT_MEDIUM)
+                .color(spec.status_color),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        m3_switch(spec.toggled, spec.enabled, spec.on_press),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    match spec.note {
+        Some(n) => card(
+            column![
+                top,
+                text(n)
+                    .size(12)
+                    .color(theme::TEXT_SECONDARY)
+                    .wrapping(iced::widget::text::Wrapping::Word),
+            ]
+            .spacing(6),
+            spec.focused,
+        ),
+        None => card(top, spec.focused),
+    }
 }
 
 fn mic_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::MicMute;
+    let focused = app.current_row() == StateRow::MicMute;
     let (status, color, enabled, toggled) = match app.mic_muted {
-        None => (s.no_mic, MUTED_COLOR, false, false),
-        Some(true) => (s.mic_muted, MUTED_COLOR, true, false),
-        Some(false) => (s.mic_active, OK, true, true),
+        None => (s.no_mic, theme::TEXT_MUTED, false, false),
+        Some(true) => (s.mic_muted, theme::TEXT_SECONDARY, true, false),
+        Some(false) => (s.mic_active, theme::OK, true, true),
     };
-    let switch = toggler(toggled)
-        .size(30)
-        .on_toggle_maybe(enabled.then_some(move |value: bool| {
-            Message::Ui(UiAction::SetMicMute(!value))
-        }))
-        .style(toggler_style);
-    let content: El<'_> = row![
-        column![
-            text(s.mic).size(16).color(MUTED_COLOR),
-            text(status).size(14).color(color),
-        ]
-        .spacing(4),
-        space().width(Length::Fill),
-        switch,
-    ]
-    .align_y(Alignment::Center)
-    .into();
-    card(content, highlighted)
+    toggle_card(ToggleCard {
+        icon: Icon::Mic,
+        icon_color: if enabled {
+            theme::ACCENT_BRIGHT
+        } else {
+            theme::TEXT_MUTED
+        },
+        title: s.mic,
+        status: status.to_owned(),
+        status_color: color,
+        toggled,
+        enabled,
+        focused,
+        on_press: enabled.then_some(Message::Ui(UiAction::SetMicMute(toggled))),
+        note: None,
+    })
 }
 
 fn refresh_rate_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::RefreshRate;
+    let focused = app.current_row() == StateRow::RefreshRate;
     let locked = app.display_busy(Instant::now());
     let content: El<'_> = if app.display.available {
         let output = if app.display.output.is_empty() {
             s.display_unknown.to_owned()
         } else {
-            app.lang.display_named(&app.display.output)
+            app.display.output.clone()
         };
         let buttons: Vec<El<'_>> = [60u32, 120]
             .into_iter()
             .map(|hz| {
                 let selected = app.display.is_current_hz(hz);
                 let enabled = app.display.hz_available(hz) && !locked;
-                action_button(
+                pill_button(
                     format!("{hz} Hz"),
                     Message::Ui(UiAction::SetRefreshRate(hz)),
                     if selected {
@@ -698,34 +1189,37 @@ fn refresh_rate_section(app: &App) -> El<'_> {
             })
             .collect();
         column![
-            text(app.lang.refresh_rate_heading(&output))
-                .size(16)
-                .color(MUTED_COLOR),
-            row(buttons).spacing(8).width(Length::Fill),
+            card_head(
+                Icon::Display,
+                theme::ACCENT_BRIGHT,
+                s.refresh_rate,
+                Some(muted_value(output)),
+            ),
+            row(buttons).spacing(theme::CONTROL_GAP).width(Length::Fill),
         ]
-        .spacing(8)
+        .spacing(10)
         .into()
     } else {
         column![
-            text(s.refresh_rate).size(16).color(MUTED_COLOR),
-            text(s.unsupported).size(14).color(MUTED_COLOR),
+            card_head(Icon::Display, theme::TEXT_MUTED, s.refresh_rate, None),
+            text(s.unsupported).size(12.5).color(theme::TEXT_SECONDARY),
         ]
         .spacing(6)
         .into()
     };
-    card(content, highlighted)
+    card(content, focused)
 }
 
 fn vrr_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::Vrr;
+    let focused = app.current_row() == StateRow::Vrr;
     let locked = app.display_busy(Instant::now());
     let content: El<'_> = if app.display.available && app.display.vrr_supported {
         let buttons: Vec<El<'_>> = VrrPolicy::ALL
             .into_iter()
             .map(|policy| {
                 let selected = app.display.vrr == Some(policy);
-                action_button(
+                pill_button(
                     policy.label(app.lang),
                     Message::Ui(UiAction::SetVrr(policy)),
                     if selected {
@@ -740,20 +1234,20 @@ fn vrr_section(app: &App) -> El<'_> {
             })
             .collect();
         column![
-            text(s.vrr).size(16).color(MUTED_COLOR),
-            row(buttons).spacing(8).width(Length::Fill),
+            card_head(Icon::Display, theme::ACCENT_BRIGHT, s.vrr, None),
+            row(buttons).spacing(theme::CONTROL_GAP).width(Length::Fill),
         ]
-        .spacing(8)
+        .spacing(10)
         .into()
     } else {
         column![
-            text(s.vrr).size(16).color(MUTED_COLOR),
-            text(s.unsupported).size(14).color(MUTED_COLOR),
+            card_head(Icon::Display, theme::TEXT_MUTED, s.vrr, None),
+            text(s.unsupported).size(12.5).color(theme::TEXT_SECONDARY),
         ]
         .spacing(6)
         .into()
     };
-    card(content, highlighted)
+    card(content, focused)
 }
 
 fn rotation_section(app: &App) -> El<'_> {
@@ -765,7 +1259,7 @@ fn rotation_section(app: &App) -> El<'_> {
             .into_iter()
             .map(|rotation| {
                 let selected = app.display.rotation == Some(rotation);
-                action_button_sized(
+                pill_button(
                     rotation.label(app.lang),
                     Message::Ui(UiAction::SetRotation(rotation)),
                     if selected {
@@ -775,22 +1269,20 @@ fn rotation_section(app: &App) -> El<'_> {
                     },
                     !locked,
                     Length::Fill,
-                    14.0,
-                    [8.0, 4.0],
                 )
                 .into()
             })
             .collect();
         column![
-            text(s.rotation).size(16).color(MUTED_COLOR),
-            row(buttons).spacing(8).width(Length::Fill),
+            card_head(Icon::Rotate, theme::ACCENT_BRIGHT, s.rotation, None),
+            two_col_grid(buttons),
         ]
-        .spacing(8)
+        .spacing(10)
         .into()
     } else {
         column![
-            text(s.rotation).size(16).color(MUTED_COLOR),
-            text(s.unsupported).size(14).color(MUTED_COLOR),
+            card_head(Icon::Rotate, theme::TEXT_MUTED, s.rotation, None),
+            text(s.unsupported).size(12.5).color(theme::TEXT_SECONDARY),
         ]
         .spacing(6)
         .into()
@@ -800,140 +1292,149 @@ fn rotation_section(app: &App) -> El<'_> {
 
 fn rotation_confirm_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::RotationConfirm;
-    let content = column![
-        text(s.rotation_confirm_title).size(16).color(TEXT_COLOR),
-        text(s.rotation_confirm_hint).size(13).color(MUTED_COLOR),
-        action_button(
-            s.confirm,
-            Message::Ui(UiAction::ConfirmRotation),
-            ButtonKind::Primary,
-            true,
-            Length::Fill,
-        ),
-    ]
-    .spacing(8);
-    card(content, highlighted)
+    let focused = app.current_row() == StateRow::RotationConfirm;
+    let banner = container(
+        column![
+            text(s.rotation_confirm_title)
+                .size(14)
+                .font(FONT_BOLD)
+                .color(theme::TEXT_PRIMARY),
+            text(s.rotation_confirm_hint)
+                .size(12)
+                .color(theme::TEXT_SECONDARY),
+            pill_button(
+                s.confirm,
+                Message::Ui(UiAction::ConfirmRotation),
+                ButtonKind::Primary,
+                true,
+                Length::Fill,
+            ),
+        ]
+        .spacing(8),
+    )
+    .width(Length::Fill)
+    .padding(12)
+    .style(theme::banner_style(BannerKind::Warn));
+    card(banner, focused)
 }
 
 fn input_mode_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::InputMode;
+    let focused = app.current_row() == StateRow::InputMode;
     let enabled = app.daemon_online && app.input_mode_available;
     let trailing = if !app.input_mode_available {
-        s.unsupported.to_owned()
+        s.unsupported
     } else if app.input_mouse_mode {
-        s.input_mouse.to_owned()
+        s.input_mouse
     } else {
-        s.input_gamepad.to_owned()
-    };
-    let gamepad_kind = if app.input_mouse_mode {
-        ButtonKind::Secondary
-    } else {
-        ButtonKind::Selected
-    };
-    let mouse_kind = if app.input_mouse_mode {
-        ButtonKind::Selected
-    } else {
-        ButtonKind::Secondary
+        s.input_gamepad
     };
     let content = column![
-        section_title(s.input_mode, trailing),
+        card_head(
+            Icon::Gamepad,
+            theme::ACCENT_BRIGHT,
+            s.input_mode,
+            Some(muted_value(trailing)),
+        ),
         row![
-            action_button(
+            pill_button(
                 s.input_gamepad,
                 Message::Ui(UiAction::SetInputMode(false)),
-                gamepad_kind,
+                if app.input_mouse_mode {
+                    ButtonKind::Secondary
+                } else {
+                    ButtonKind::Selected
+                },
                 enabled,
                 Length::Fill,
             ),
-            action_button(
+            pill_button(
                 s.input_mouse,
                 Message::Ui(UiAction::SetInputMode(true)),
-                mouse_kind,
+                if app.input_mouse_mode {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Secondary
+                },
                 enabled,
                 Length::Fill,
             ),
         ]
-        .spacing(8)
+        .spacing(theme::CONTROL_GAP)
         .width(Length::Fill),
-        text(s.input_armoury_hint).size(13).color(MUTED_COLOR),
+        text(s.input_armoury_hint)
+            .size(12)
+            .color(theme::TEXT_SECONDARY)
+            .wrapping(iced::widget::text::Wrapping::Word),
     ]
-    .spacing(8);
-    card(content, highlighted)
+    .spacing(10);
+    card(content, focused)
 }
 
 fn mangohud_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::MangoHud;
-    let status = if !app.mangohud_available {
-        s.mangohud_missing
+    let focused = app.current_row() == StateRow::MangoHud;
+    let (status, color) = if !app.mangohud_available {
+        (s.mangohud_missing, theme::TEXT_MUTED)
     } else if app.mangohud_visible {
-        s.mangohud_shown
+        (s.mangohud_shown, theme::OK)
     } else {
-        s.mangohud_hidden
+        (s.mangohud_hidden, theme::TEXT_SECONDARY)
     };
-    let switch = toggler(app.mangohud_visible)
-        .size(30)
-        .on_toggle_maybe(
-            app.mangohud_available
-                .then_some(|value: bool| Message::Ui(UiAction::SetMangoHudVisible(value))),
-        )
-        .style(toggler_style);
-    let content = column![
-        row![
-            column![
-                text("MangoHud").size(16).color(MUTED_COLOR),
-                text(status).size(14).color(if !app.mangohud_available {
-                    MUTED_COLOR
-                } else if app.mangohud_visible {
-                    OK
-                } else {
-                    TEXT_COLOR
-                }),
-            ]
-            .spacing(4),
-            space().width(Length::Fill),
-            switch,
-        ]
-        .align_y(Alignment::Center),
-        text(s.mangohud_hint).size(13).color(MUTED_COLOR),
-    ]
-    .spacing(6);
-    card(content, highlighted)
+    toggle_card(ToggleCard {
+        icon: Icon::Hud,
+        icon_color: if app.mangohud_available {
+            theme::ACCENT_BRIGHT
+        } else {
+            theme::TEXT_MUTED
+        },
+        title: "MangoHud",
+        status: status.to_owned(),
+        status_color: color,
+        toggled: app.mangohud_visible,
+        enabled: app.mangohud_available,
+        focused,
+        on_press: app
+            .mangohud_available
+            .then_some(Message::Ui(UiAction::SetMangoHudVisible(!app.mangohud_visible))),
+        note: Some(s.mangohud_hint),
+    })
 }
 
 fn tools_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::Tools;
-    let selected_tool = app.current_row() == StateRow::Tools;
-    let content = row![
-        action_button(
-            s.virtual_keyboard,
-            Message::Ui(UiAction::OpenVirtualKeyboard),
-            if selected_tool && app.tool_selected == 0 {
-                ButtonKind::Selected
-            } else {
-                ButtonKind::Secondary
-            },
-            true,
-            Length::Fill,
-        ),
-        action_button(
-            s.screenshot,
-            Message::Ui(UiAction::TakeScreenshot),
-            if selected_tool && app.tool_selected == 1 {
-                ButtonKind::Selected
-            } else {
-                ButtonKind::Secondary
-            },
-            true,
-            Length::Fill,
-        ),
+    let focused = app.current_row() == StateRow::Tools;
+    let content = column![
+        card_head(Icon::Keyboard, theme::ACCENT_BRIGHT, s.tools, None),
+        row![
+            pill_button(
+                s.virtual_keyboard,
+                Message::Ui(UiAction::OpenVirtualKeyboard),
+                if focused && app.tool_selected == 0 {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Secondary
+                },
+                true,
+                Length::Fill,
+            ),
+            pill_button(
+                s.screenshot,
+                Message::Ui(UiAction::TakeScreenshot),
+                if focused && app.tool_selected == 1 {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Secondary
+                },
+                true,
+                Length::Fill,
+            ),
+        ]
+        .spacing(theme::CONTROL_GAP)
+        .width(Length::Fill),
     ]
-    .spacing(8)
-    .width(Length::Fill);
-    card(column![text(s.tools).size(16).color(MUTED_COLOR), content].spacing(8), highlighted)
+    .spacing(10);
+    card(content, focused)
 }
 
 fn radio_status(lang: Lang, state: RadioState) -> String {
@@ -953,76 +1454,45 @@ fn radio_status(lang: Lang, state: RadioState) -> String {
     }
 }
 
-fn toggler_style(_theme: &Theme, status: toggler::Status) -> toggler::Style {
-    let (toggled, disabled) = match status {
-        toggler::Status::Active { is_toggled } | toggler::Status::Hovered { is_toggled } => {
-            (is_toggled, false)
-        }
-        toggler::Status::Disabled { is_toggled } => (is_toggled, true),
-    };
-    let track = if disabled {
-        Color::from_rgb8(38, 43, 53)
-    } else if toggled {
-        ACCENT
-    } else {
-        BORDER_COLOR
-    };
-    let knob = if disabled {
-        MUTED_COLOR
-    } else if toggled {
-        TEXT_COLOR
-    } else {
-        Color::from_rgb8(205, 212, 223)
-    };
-    toggler::Style {
-        background: track.into(),
-        background_border_width: 1.0,
-        background_border_color: track,
-        foreground: knob.into(),
-        foreground_border_width: 0.0,
-        foreground_border_color: knob,
-        text_color: Some(if disabled { MUTED_COLOR } else { TEXT_COLOR }),
-        border_radius: Some(15.0.into()),
-        padding_ratio: 0.15,
-    }
-}
-
 fn radio_section<'a>(
     lang: Lang,
+    kind: Icon,
     title: &'a str,
     state: RadioState,
-    highlighted: bool,
-    on_toggle: impl Fn(bool) -> UiAction + 'a,
+    focused: bool,
+    on_toggle: impl Fn(bool) -> UiAction,
 ) -> El<'a> {
     let status = radio_status(lang, state);
     let status_color = if !state.available || state.hardware_blocked {
-        MUTED_COLOR
+        theme::TEXT_MUTED
     } else if state.enabled {
-        OK
+        theme::OK
     } else {
-        TEXT_COLOR
+        theme::TEXT_SECONDARY
     };
     let enabled = state.available && !state.hardware_blocked && !state.busy;
-    let switch = toggler(state.enabled)
-        .size(30)
-        .on_toggle_maybe(enabled.then_some(move |value: bool| Message::Ui(on_toggle(value))))
-        .style(toggler_style);
-    let content = row![
-        column![
-            text(title).size(16).color(MUTED_COLOR),
-            text(status).size(14).color(status_color),
-        ]
-        .spacing(4),
-        space().width(Length::Fill),
-        switch,
-    ]
-    .align_y(Alignment::Center);
-    card(content, highlighted)
+    toggle_card(ToggleCard {
+        icon: kind,
+        icon_color: if enabled {
+            theme::ACCENT_BRIGHT
+        } else {
+            theme::TEXT_MUTED
+        },
+        title,
+        status,
+        status_color,
+        toggled: state.enabled,
+        enabled,
+        focused,
+        on_press: enabled.then_some(Message::Ui(on_toggle(!state.enabled))),
+        note: None,
+    })
 }
 
 fn wifi_section(app: &App) -> El<'_> {
     radio_section(
         app.lang,
+        Icon::Wifi,
         "Wi-Fi",
         app.wifi,
         app.current_row() == StateRow::Wifi,
@@ -1033,12 +1503,17 @@ fn wifi_section(app: &App) -> El<'_> {
 fn bluetooth_section(app: &App) -> El<'_> {
     radio_section(
         app.lang,
+        Icon::Bluetooth,
         "Bluetooth",
         app.bluetooth,
         app.current_row() == StateRow::Bluetooth,
         UiAction::SetBluetooth,
     )
 }
+
+// ---------------------------------------------------------------------------
+// Performance tab sections
+// ---------------------------------------------------------------------------
 
 fn preset_button_label(name: &str, spl: u32, active: bool) -> String {
     let name = truncate_label(name, 12);
@@ -1051,51 +1526,37 @@ fn preset_button_label(name: &str, spl: u32, active: bool) -> String {
 
 fn preset_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::Preset;
-    let mut items: Vec<El<'_>> = Vec::new();
-    if app.presets.is_empty() {
-        items.push(text(s.no_presets).size(15).color(MUTED_COLOR).into());
-    }
-    for (index, preset) in app.presets.iter().enumerate() {
-        let selected = index == app.selected_preset;
-        let active = preset.name == app.active_preset;
-        let label = preset_button_label(&preset.name, preset.spl, active);
-        let kind = if selected {
-            ButtonKind::Selected
-        } else {
-            ButtonKind::Secondary
-        };
-        let widget = action_button_sized(
-            label,
-            Message::Ui(UiAction::ApplyPreset(index)),
-            kind,
-            app.daemon_online,
-            Length::Fill,
-            14.0,
-            [8.0, 4.0],
-        );
-        let wrapper = container(widget)
-            .width(Length::Fill)
-            .padding(0)
-            .style(move |_theme| container::Style {
-                border: Border {
-                    color: if active { OK } else { Color::TRANSPARENT },
-                    width: if active { 2.0 } else { 0.0 },
-                    radius: 12.0.into(),
-                },
-                ..container::Style::default()
-            });
-        items.push(wrapper.into());
-    }
-    let mut grid: Vec<El<'_>> = Vec::new();
-    let mut items = items.into_iter();
-    while let Some(first) = items.next() {
-        let second = items
-            .next()
-            .unwrap_or_else(|| space().width(Length::Fill).into());
-        grid.push(row![first, second].spacing(8).into());
-    }
-    let list = column(grid).spacing(8).width(Length::Fill);
+    let focused = app.current_row() == StateRow::Preset;
+    let body: El<'_> = if app.presets.is_empty() {
+        text(s.no_presets).size(13).color(theme::TEXT_SECONDARY).into()
+    } else {
+        let items: Vec<El<'_>> = app
+            .presets
+            .iter()
+            .enumerate()
+            .map(|(index, preset)| {
+                let selected = index == app.selected_preset;
+                let active = preset.name == app.active_preset;
+                let label = preset_button_label(&preset.name, preset.spl, active);
+                pill_button_sized(
+                    label,
+                    Message::Ui(UiAction::ApplyPreset(index)),
+                    if selected {
+                        ButtonKind::Selected
+                    } else {
+                        ButtonKind::Secondary
+                    },
+                    app.daemon_online,
+                    active,
+                    Length::Fill,
+                    13.0,
+                    [6.0, 8.0],
+                )
+                .into()
+            })
+            .collect();
+        two_col_grid(items)
+    };
     let counter = format!(
         "{}/{}",
         if app.presets.is_empty() {
@@ -1105,67 +1566,87 @@ fn preset_section(app: &App) -> El<'_> {
         },
         app.presets.len()
     );
-    let content = column![section_title(s.presets, counter), list].spacing(8);
-    card(content, highlighted)
+    card(
+        column![
+            card_head(
+                Icon::Bolt,
+                theme::ACCENT_BRIGHT,
+                s.presets,
+                Some(muted_value(counter)),
+            ),
+            body,
+        ]
+        .spacing(10),
+        focused,
+    )
 }
 
 fn tdp_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
     let current_row = app.current_row();
-    let highlighted = current_row == StateRow::Tdp;
+    let card_focused = matches!(
+        current_row,
+        StateRow::Tdp | StateRow::Spl | StateRow::Sppt | StateRow::Fppt
+    );
     let editable = app.can_edit_tdp();
     let (lo, hi) = app.flat_bounds();
 
-    let head = row![
-        text("TDP").size(16).color(MUTED_COLOR),
-        space().width(Length::Fill),
-        text(format!("{} W", app.watts.spl))
-            .size(26)
-            .color(TEXT_COLOR),
-    ]
-    .align_y(Alignment::Center);
+    let head = card_head(
+        Icon::Bolt,
+        theme::ACCENT_BRIGHT,
+        "TDP",
+        Some(value_text(
+            format!("{} W", app.watts.spl),
+            21.0,
+            theme::ACCENT_BRIGHT,
+        )),
+    );
 
     let mut controls: Vec<El<'_>> = Vec::new();
     if editable && lo < hi {
         let value = app.flat_value();
         controls.push(
             row![
-                action_button(
+                pill_button_sized(
                     "−",
                     Message::Ui(UiAction::NudgeFlat(-1)),
                     ButtonKind::Secondary,
                     editable,
-                    Length::Fixed(52.0),
+                    false,
+                    Length::Fixed(theme::STEP_BTN_WIDTH),
+                    17.0,
+                    [0.0, 0.0],
                 ),
-                slider(lo..=hi, value, |value| Message::Ui(UiAction::SetFlat(
-                    value
-                )))
-                .step(1u32)
-                .width(Length::Fill),
-                action_button(
+                liquid_slider_u32(lo, hi, value, 1, editable, |value| {
+                    Message::Ui(UiAction::SetFlat(value))
+                }),
+                pill_button_sized(
                     "+",
                     Message::Ui(UiAction::NudgeFlat(1)),
                     ButtonKind::Secondary,
                     editable,
-                    Length::Fixed(52.0),
+                    false,
+                    Length::Fixed(theme::STEP_BTN_WIDTH),
+                    17.0,
+                    [0.0, 0.0],
                 ),
             ]
-            .spacing(10)
+            .spacing(theme::CONTROL_GAP)
             .align_y(Alignment::Center)
             .into(),
         );
     } else if !app.daemon_online {
         controls.push(
             text(s.wait_daemon_tdp)
-                .size(14)
-                .color(MUTED_COLOR)
+                .size(12.5)
+                .color(theme::TEXT_SECONDARY)
                 .into(),
         );
     } else {
         controls.push(
             text(app.lang.tdp_range(lo, hi))
-                .size(14)
-                .color(MUTED_COLOR)
+                .size(12.5)
+                .color(theme::TEXT_SECONDARY)
                 .into(),
         );
     }
@@ -1176,7 +1657,7 @@ fn tdp_section(app: &App) -> El<'_> {
         s.tdp_expand
     };
     controls.push(
-        action_button(
+        pill_button(
             expand_label,
             Message::Ui(UiAction::ToggleExpand),
             ButtonKind::Ghost,
@@ -1189,77 +1670,67 @@ fn tdp_section(app: &App) -> El<'_> {
     if app.tdp_expanded {
         let values = [app.watts.spl, app.watts.sppt, app.watts.fppt];
         for (index, name) in ["SPL", "SPPT", "FPPT"].into_iter().enumerate() {
-            let limit_highlighted = matches!(
+            let limit_focused = matches!(
                 (index, current_row),
                 (0, StateRow::Spl) | (1, StateRow::Sppt) | (2, StateRow::Fppt)
             );
             let (min, max) = app.limit_range(index);
             let current = values[index];
             let limit_head = row![
-                text(name).size(15).color(MUTED_COLOR),
-                text(format!("{} W", current)).size(18).color(TEXT_COLOR),
+                text(format!("{name} · {current} W"))
+                    .size(13.5)
+                    .font(FONT_BOLD)
+                    .color(theme::TEXT_PRIMARY),
                 space().width(Length::Fill),
-                text(format!("{}–{} W", min, max))
-                    .size(13)
-                    .color(MUTED_COLOR),
+                muted_value(format!("{min}–{max} W")),
             ]
-            .spacing(8)
             .align_y(Alignment::Center);
             let mut lines: Vec<El<'_>> = vec![limit_head.into()];
             if editable && min < max {
                 lines.push(
                     row![
-                        action_button(
+                        pill_button_sized(
                             "−",
                             Message::Ui(UiAction::NudgeLimit(index, -1)),
                             ButtonKind::Secondary,
                             editable,
-                            Length::Fixed(46.0),
+                            false,
+                            Length::Fixed(theme::STEP_BTN_WIDTH),
+                            16.0,
+                            [0.0, 0.0],
                         ),
-                        slider(min..=max, current.clamp(min, max), move |value| {
+                        liquid_slider_u32(min, max, current, 1, editable, move |value| {
                             Message::Ui(UiAction::SetLimit(index, value))
-                        })
-                        .step(1u32)
-                        .width(Length::Fill),
-                        action_button(
+                        }),
+                        pill_button_sized(
                             "+",
                             Message::Ui(UiAction::NudgeLimit(index, 1)),
                             ButtonKind::Secondary,
                             editable,
-                            Length::Fixed(46.0),
+                            false,
+                            Length::Fixed(theme::STEP_BTN_WIDTH),
+                            16.0,
+                            [0.0, 0.0],
                         ),
                     ]
-                    .spacing(8)
+                    .spacing(theme::CONTROL_GAP)
                     .align_y(Alignment::Center)
                     .into(),
                 );
             }
-            let inner = container(column(lines).spacing(6))
-                .width(Length::Fill)
-                .padding(8)
-                .style(move |_theme| container::Style {
-                    border: Border {
-                        color: if limit_highlighted {
-                            ACCENT_DIM
-                        } else {
-                            Color::TRANSPARENT
-                        },
-                        width: 1.0,
-                        radius: 8.0.into(),
-                    },
-                    ..container::Style::default()
-                });
-            controls.push(inner.into());
+            controls.push(sub_card(column(lines).spacing(8), limit_focused));
         }
     }
 
-    let content = column![head, column(controls).spacing(8)].spacing(10);
-    card(content, highlighted)
+    card(
+        column![head, column(controls).spacing(theme::CONTROL_GAP)].spacing(10),
+        card_focused,
+    )
 }
 
 fn profile_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::Profile;
+    let focused = app.current_row() == StateRow::Profile;
     let buttons: Vec<El<'_>> = Profile::ALL
         .into_iter()
         .map(|profile| {
@@ -1268,70 +1739,68 @@ fn profile_section(app: &App) -> El<'_> {
                 Profile::Balanced => s.profile_balanced,
                 Profile::Performance => s.profile_performance,
             };
-            let kind = if app.profile == profile {
-                ButtonKind::Selected
-            } else {
-                ButtonKind::Secondary
-            };
-            action_button_sized(
+            pill_button(
                 label,
                 Message::Ui(UiAction::SetProfile(profile)),
-                kind,
+                if app.profile == profile {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Secondary
+                },
                 app.daemon_online,
                 Length::Fill,
-                14.0,
-                [8.0, 4.0],
             )
             .into()
         })
         .collect();
-    let content = column![
-        section_title(s.profile_title, app.profile.as_str().to_owned()),
-        row(buttons).spacing(8).width(Length::Fill),
-    ]
-    .spacing(8);
-    card(content, highlighted)
+    card(
+        column![
+            card_head(
+                Icon::Gauge,
+                theme::ACCENT_BRIGHT,
+                s.profile_title,
+                Some(muted_value(app.profile.as_str())),
+            ),
+            row(buttons).spacing(theme::CONTROL_GAP).width(Length::Fill),
+        ]
+        .spacing(10),
+        focused,
+    )
 }
 
 fn cpu_boost_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::CpuBoost;
+    let focused = app.current_row() == StateRow::CpuBoost;
     let enabled = app.daemon_online && app.cpu_boost_supported;
-    let status = if !app.cpu_boost_supported {
-        s.unsupported
+    let (status, color) = if !app.cpu_boost_supported {
+        (s.unsupported, theme::TEXT_MUTED)
     } else if app.cpu_boost {
-        s.on
+        (s.on, theme::OK)
     } else {
-        s.off
+        (s.off, theme::TEXT_SECONDARY)
     };
-    let status_color = if enabled && app.cpu_boost {
-        OK
-    } else if app.cpu_boost_supported {
-        TEXT_COLOR
-    } else {
-        MUTED_COLOR
-    };
-    let switch = toggler(app.cpu_boost)
-        .size(30)
-        .on_toggle_maybe(enabled.then_some(|value: bool| Message::Ui(UiAction::SetCpuBoost(value))))
-        .style(toggler_style);
-    let content = row![
-        column![
-            text(s.cpu_boost).size(16).color(MUTED_COLOR),
-            text(status).size(14).color(status_color),
-        ]
-        .spacing(4),
-        space().width(Length::Fill),
-        switch,
-    ]
-    .align_y(Alignment::Center);
-    card(content, highlighted)
+    toggle_card(ToggleCard {
+        icon: Icon::Cpu,
+        icon_color: if app.cpu_boost_supported {
+            theme::ACCENT_BRIGHT
+        } else {
+            theme::TEXT_MUTED
+        },
+        title: s.cpu_boost,
+        status: status.to_owned(),
+        status_color: color,
+        toggled: app.cpu_boost,
+        enabled,
+        focused,
+        on_press: enabled.then_some(Message::Ui(UiAction::SetCpuBoost(!app.cpu_boost))),
+        note: None,
+    })
 }
 
 fn gpu_clock_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
     let current_row = app.current_row();
-    let highlighted = matches!(current_row, StateRow::GpuClock | StateRow::GpuClockValue);
+    let card_focused = matches!(current_row, StateRow::GpuClock | StateRow::GpuClockValue);
     let enabled = app.daemon_online && app.gpu_supported;
     let (min, max) = app.gpu_clock_bounds();
     let trailing = if !app.gpu_supported {
@@ -1342,103 +1811,97 @@ fn gpu_clock_section(app: &App) -> El<'_> {
         s.auto.to_owned()
     };
     let selected_lock = app.selected_gpu_lock();
-    let auto_kind = if selected_lock {
-        ButtonKind::Secondary
-    } else {
-        ButtonKind::Selected
-    };
-    let lock_kind = if selected_lock {
-        ButtonKind::Selected
-    } else {
-        ButtonKind::Secondary
-    };
     let mut lines: Vec<El<'_>> = vec![
-        section_title(s.gpu_clock, trailing),
+        card_head(
+            Icon::Cpu,
+            if app.gpu_supported {
+                theme::ACCENT_BRIGHT
+            } else {
+                theme::TEXT_MUTED
+            },
+            s.gpu_clock,
+            Some(muted_value(trailing)),
+        ),
         row![
-            action_button(
+            pill_button(
                 s.auto,
                 Message::Ui(UiAction::SetGpuMode(false)),
-                auto_kind,
+                if selected_lock {
+                    ButtonKind::Secondary
+                } else {
+                    ButtonKind::Selected
+                },
                 enabled,
                 Length::Fill,
             ),
-            action_button(
+            pill_button(
                 s.gpu_lock,
                 Message::Ui(UiAction::SetGpuMode(true)),
-                lock_kind,
+                if selected_lock {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Secondary
+                },
                 enabled,
                 Length::Fill,
             ),
         ]
-        .spacing(8)
+        .spacing(theme::CONTROL_GAP)
         .width(Length::Fill)
         .into(),
     ];
     if !app.gpu_supported {
         lines.push(
             text(s.gpu_unsupported)
-                .size(14)
-                .color(MUTED_COLOR)
+                .size(12.5)
+                .color(theme::TEXT_SECONDARY)
                 .into(),
         );
     } else if app.gpu_manual && max > 0 && min < max {
         let value = app.gpu_clock_mhz.clamp(min, max);
-        lines.push(
-            row![
-                text(format!("{value} MHz")).size(18).color(TEXT_COLOR),
-                space().width(Length::Fill),
-                text(format!("{min}–{max} MHz")).size(13).color(MUTED_COLOR),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into(),
-        );
         let value_focused = current_row == StateRow::GpuClockValue;
-        let slider_row = row![
-            action_button_sized(
-                "−100",
-                Message::Ui(UiAction::NudgeGpuClock(-100)),
-                ButtonKind::Secondary,
-                enabled,
-                Length::Fixed(60.0),
-                14.0,
-                [8.0, 4.0],
-            ),
-            slider(min..=max, value, |value| Message::Ui(
-                UiAction::SetGpuClock(value)
-            ))
-            .step(50u32)
-            .width(Length::Fill),
-            action_button_sized(
-                "+100",
-                Message::Ui(UiAction::NudgeGpuClock(100)),
-                ButtonKind::Secondary,
-                enabled,
-                Length::Fixed(60.0),
-                14.0,
-                [8.0, 4.0],
-            ),
+        let sub = column![
+            row![
+                text(format!("{value} MHz"))
+                    .size(14)
+                    .font(FONT_BOLD)
+                    .color(theme::TEXT_PRIMARY),
+                space().width(Length::Fill),
+                muted_value(format!("{min}–{max} MHz")),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                pill_button_sized(
+                    "−100",
+                    Message::Ui(UiAction::NudgeGpuClock(-100)),
+                    ButtonKind::Secondary,
+                    enabled,
+                    false,
+                    Length::Fixed(theme::STEP_WIDE_WIDTH),
+                    12.5,
+                    [0.0, 4.0],
+                ),
+                liquid_slider_u32(min, max, value, 50, enabled, |value| {
+                    Message::Ui(UiAction::SetGpuClock(value))
+                }),
+                pill_button_sized(
+                    "+100",
+                    Message::Ui(UiAction::NudgeGpuClock(100)),
+                    ButtonKind::Secondary,
+                    enabled,
+                    false,
+                    Length::Fixed(theme::STEP_WIDE_WIDTH),
+                    12.5,
+                    [0.0, 4.0],
+                ),
+            ]
+            .spacing(theme::CONTROL_GAP)
+            .align_y(Alignment::Center),
         ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-        let slider_focus = container(slider_row)
-            .width(Length::Fill)
-            .padding(4)
-            .style(move |_theme| container::Style {
-                border: Border {
-                    color: if value_focused {
-                        ACCENT
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                    width: if value_focused { 2.0 } else { 0.0 },
-                    radius: 10.0.into(),
-                },
-                ..container::Style::default()
-            });
-        lines.push(slider_focus.into());
+        .spacing(8);
+        lines.push(sub_card(sub, value_focused));
     }
-    card(column(lines).spacing(8), highlighted)
+    card(column(lines).spacing(10), card_focused)
 }
 
 fn fan_mode_label(lang: Lang, mode: FanMode) -> &'static str {
@@ -1453,65 +1916,80 @@ fn fan_mode_label(lang: Lang, mode: FanMode) -> &'static str {
 
 fn fan_mode_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::FanMode;
+    let focused = app.current_row() == StateRow::FanMode;
     let enabled = app.daemon_online && app.fan_available;
     let trailing = if app.fan_available {
-        fan_mode_label(app.lang, app.fan_mode).to_owned()
+        fan_mode_label(app.lang, app.fan_mode)
     } else {
-        s.unsupported.to_owned()
+        s.unsupported
     };
     let selected_mode = app.selected_fan_mode();
-    let mut lines: Vec<El<'_>> = vec![section_title(s.fan_curve, trailing)];
+    let mut lines: Vec<El<'_>> = vec![card_head(
+        Icon::Fan,
+        if app.fan_available {
+            theme::ACCENT_BRIGHT
+        } else {
+            theme::TEXT_MUTED
+        },
+        s.fan_curve,
+        Some(muted_value(trailing)),
+    )];
     if !app.fan_available {
         lines.push(
             text(s.fan_unsupported)
-                .size(14)
-                .color(MUTED_COLOR)
+                .size(12.5)
+                .color(theme::TEXT_SECONDARY)
                 .into(),
         );
     } else {
         let buttons: Vec<El<'_>> = FanMode::ALL
             .into_iter()
             .map(|mode| {
-                let kind = if selected_mode == mode {
-                    ButtonKind::Selected
-                } else {
-                    ButtonKind::Secondary
-                };
-                action_button_sized(
+                pill_button(
                     fan_mode_label(app.lang, mode),
                     Message::Ui(UiAction::SetFanMode(mode)),
-                    kind,
+                    if selected_mode == mode {
+                        ButtonKind::Selected
+                    } else {
+                        ButtonKind::Secondary
+                    },
                     enabled,
                     Length::Fill,
-                    14.0,
-                    [8.0, 4.0],
                 )
                 .into()
             })
             .collect();
-        lines.push(row(buttons).spacing(6).width(Length::Fill).into());
+        lines.push(two_col_grid(buttons));
     }
-    card(column(lines).spacing(8), highlighted)
+    card(column(lines).spacing(10), focused)
 }
 
 fn fan_chip<'a>(index: usize, point: (u8, u8), selected: bool, enabled: bool) -> El<'a> {
     let content = column![
-        text(format!("{}°C", point.0)).size(11).color(MUTED_COLOR),
-        text(format!("{}%", point.1)).size(14).color(TEXT_COLOR),
+        text(format!("{}°C", point.0))
+            .size(10.5)
+            .font(FONT_SEMIBOLD)
+            .color(theme::TEXT_SECONDARY)
+            .wrapping(iced::widget::text::Wrapping::None),
+        text(format!("{}%", point.1))
+            .size(13)
+            .font(FONT_EXTRABOLD)
+            .color(theme::TEXT_PRIMARY)
+            .wrapping(iced::widget::text::Wrapping::None),
     ]
     .align_x(Alignment::Center)
-    .spacing(2);
-    let kind = if selected {
-        ButtonKind::Selected
-    } else {
-        ButtonKind::Secondary
-    };
-    let mut widget = button(content)
-        .width(Length::Fill)
-        .height(56)
-        .padding([4, 2])
-        .style(button_style(kind, enabled));
+    .spacing(1);
+    let mut widget = button(
+        container(content)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fixed(46.0))
+    .padding([2.0, 2.0])
+    .style(theme::fan_chip_style(selected, enabled));
     if enabled {
         widget = widget.on_press(Message::Ui(UiAction::SelectFanPoint(index)));
     }
@@ -1520,39 +1998,191 @@ fn fan_chip<'a>(index: usize, point: (u8, u8), selected: bool, enabled: bool) ->
 
 fn fan_curve_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::FanCurve;
+    let focused = app.current_row() == StateRow::FanCurve;
     let selected = app.fan_selected_point.min(7);
     let editable = app.daemon_online && app.fan_available;
-    let chips: Vec<El<'_>> = (0..8)
-        .map(|index| fan_chip(index, app.fan_custom[index], index == selected, editable))
-        .collect();
     let (temp, pct) = app.fan_custom[selected];
-    let hint = if app.fan_editing {
-        text(s.fan_edit_active).size(13).color(ACCENT)
+    let hint_color = if app.fan_editing {
+        theme::ACCENT_BRIGHT
     } else {
-        text(s.fan_edit_hint).size(13).color(MUTED_COLOR)
+        theme::TEXT_SECONDARY
     };
-    let head = row![
-        text(app.lang.fan_point_status(selected + 1, temp, pct))
-            .size(14)
-            .color(TEXT_COLOR),
-        space().width(Length::Fill),
-        hint,
-    ]
-    .align_y(Alignment::Center);
-    let bar = slider(FAN_MIN_PCT..=100u8, pct, move |value| {
-        Message::Ui(UiAction::SetFanPoint(selected, value))
-    })
-    .step(5u8)
-    .width(Length::Fill);
+    let hint_text = if app.fan_editing {
+        s.fan_edit_active
+    } else {
+        s.fan_edit_hint
+    };
+
+    let row1: Vec<El<'_>> = (0..4)
+        .map(|i| fan_chip(i, app.fan_custom[i], i == selected, editable))
+        .collect();
+    let row2: Vec<El<'_>> = (4..8)
+        .map(|i| fan_chip(i, app.fan_custom[i], i == selected, editable))
+        .collect();
+
     let content = column![
-        section_title(s.fan_custom_title, s.fan_custom_hint.to_owned()),
-        row(chips).spacing(4).width(Length::Fill),
-        head,
-        bar,
+        row![
+            text(s.fan_custom_title)
+                .size(14)
+                .font(FONT_BOLD)
+                .color(theme::TEXT_PRIMARY),
+            space().width(Length::Fill),
+            text(hint_text)
+                .size(12)
+                .font(FONT_BOLD)
+                .color(hint_color)
+                .wrapping(iced::widget::text::Wrapping::None),
+        ]
+        .align_y(Alignment::Center),
+        icons::fan_curve_graph(app.fan_custom, selected),
+        column![
+            row(row1).spacing(6).width(Length::Fill),
+            row(row2).spacing(6).width(Length::Fill),
+        ]
+        .spacing(6),
+        row![
+            text(app.lang.fan_point_status(selected + 1, temp, pct))
+                .size(13)
+                .font(FONT_BOLD)
+                .color(theme::TEXT_PRIMARY),
+            space().width(Length::Fill),
+            muted_value(s.fan_custom_hint),
+        ]
+        .align_y(Alignment::Center),
+        liquid_slider_u8(FAN_MIN_PCT, 100, pct, 5, editable, move |value| {
+            Message::Ui(UiAction::SetFanPoint(selected, value))
+        }),
     ]
-    .spacing(8);
-    card(content, highlighted)
+    .spacing(10);
+    card(content, focused)
+}
+
+fn actions_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
+    let save_focused = app.current_row() == StateRow::SavePreset;
+    let actions_focused = app.current_row() == StateRow::PresetActions;
+
+    let selected_name = app
+        .presets
+        .get(app.selected_preset)
+        .map(|preset| preset.name.clone())
+        .unwrap_or_else(|| "—".to_owned());
+    let save_enabled = app.daemon_online && !app.presets.is_empty();
+    let save = card(
+        column![
+            text(app.lang.selected_preset(&selected_name))
+                .size(12)
+                .color(theme::TEXT_SECONDARY),
+            pill_button(
+                s.save_to_preset,
+                Message::Ui(UiAction::SavePreset),
+                ButtonKind::Primary,
+                save_enabled,
+                Length::Fill,
+            ),
+        ]
+        .spacing(8),
+        save_focused,
+    );
+
+    let add_enabled = app.daemon_online && app.presets.len() < MAX_PRESETS;
+    let delete_enabled = app.daemon_online && app.presets.len() > 1;
+    let preset_actions = card(
+        row![
+            pill_button(
+                s.add_preset,
+                Message::Ui(UiAction::AddPreset),
+                if actions_focused && app.preset_action_selected == 0 {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Secondary
+                },
+                add_enabled,
+                Length::Fill,
+            ),
+            pill_button_sized(
+                if app.confirm_delete.is_some() {
+                    s.delete_preset_confirm
+                } else {
+                    s.delete_preset
+                },
+                Message::Ui(UiAction::DeletePreset),
+                ButtonKind::Danger,
+                delete_enabled,
+                actions_focused && app.preset_action_selected == 1,
+                Length::Fill,
+                13.0,
+                [6.0, 8.0],
+            ),
+        ]
+        .spacing(theme::CONTROL_GAP)
+        .width(Length::Fill),
+        actions_focused,
+    );
+    column![save, preset_actions]
+        .spacing(theme::CARD_GAP)
+        .into()
+}
+
+// ---------------------------------------------------------------------------
+// System tab sections
+// ---------------------------------------------------------------------------
+
+fn charge_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
+    let focused = app.current_row() == StateRow::Charge;
+    let supported = app.charge_limit != 0;
+    let enabled = app.daemon_online && supported;
+    let body: El<'_> = if !supported && app.daemon_online {
+        text(s.charge_unsupported)
+            .size(12.5)
+            .color(theme::TEXT_SECONDARY)
+            .into()
+    } else {
+        let buttons: Vec<El<'_>> = crate::state::CHARGE_OPTIONS
+            .into_iter()
+            .map(|percent| {
+                pill_button(
+                    format!("{percent}%"),
+                    Message::Ui(UiAction::SetCharge(percent)),
+                    if app.charge_limit == percent {
+                        ButtonKind::Selected
+                    } else {
+                        ButtonKind::Secondary
+                    },
+                    enabled,
+                    Length::Fill,
+                )
+                .into()
+            })
+            .collect();
+        row(buttons)
+            .spacing(theme::CONTROL_GAP)
+            .width(Length::Fill)
+            .into()
+    };
+    let trailing = if supported {
+        format!("{}%", app.charge_limit)
+    } else {
+        "—".to_owned()
+    };
+    card(
+        column![
+            card_head(
+                Icon::Battery,
+                if supported {
+                    theme::ACCENT_BRIGHT
+                } else {
+                    theme::TEXT_MUTED
+                },
+                s.charge_limit,
+                Some(value_text(trailing, 15.0, theme::TEXT_PRIMARY)),
+            ),
+            body,
+        ]
+        .spacing(10),
+        focused,
+    )
 }
 
 fn ac_preset_label(lang: Lang, name: &str) -> String {
@@ -1566,68 +2196,127 @@ fn ac_preset_label(lang: Lang, name: &str) -> String {
 fn ac_policy_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
     let enabled = app.daemon_online;
-    let policy_highlighted = app.current_row() == StateRow::AcPolicy;
     let source = match app.ac_on {
         1 => s.ac_source_ac,
         0 => s.ac_source_battery,
         _ => s.ac_source_unknown,
     };
-    let switch = toggler(app.ac_enabled)
-        .size(30)
-        .on_toggle_maybe(
-            enabled.then_some(|value: bool| Message::Ui(UiAction::SetAcEnabled(value))),
-        )
-        .style(toggler_style);
-    let policy_card = card(
-        row![
-            column![
-                text(s.ac_policy_title).size(16).color(MUTED_COLOR),
-                text(source).size(14).color(TEXT_COLOR),
-            ]
-            .spacing(4),
-            space().width(Length::Fill),
-            switch,
-        ]
-        .align_y(Alignment::Center),
-        policy_highlighted,
-    );
-    let ac_label = truncate_label(
-        &app.lang
-            .when_on_ac(&ac_preset_label(app.lang, &app.ac_preset)),
-        32,
-    );
-    let battery_label = truncate_label(
-        &app.lang
-            .when_on_battery(&ac_preset_label(app.lang, &app.battery_preset)),
-        32,
-    );
+    let policy_card = toggle_card(ToggleCard {
+        icon: Icon::Bolt,
+        icon_color: if enabled {
+            theme::ACCENT_BRIGHT
+        } else {
+            theme::TEXT_MUTED
+        },
+        title: s.ac_policy_title,
+        status: source.to_owned(),
+        status_color: theme::TEXT_SECONDARY,
+        toggled: app.ac_enabled,
+        enabled,
+        focused: app.current_row() == StateRow::AcPolicy,
+        on_press: enabled.then_some(Message::Ui(UiAction::SetAcEnabled(!app.ac_enabled))),
+        note: None,
+    });
+    let ac_value = ac_preset_label(app.lang, &app.ac_preset);
+    let ac_label = truncate_label(&app.lang.when_on_ac(&ac_value), 36);
     let ac_card = card(
-        action_button_sized(
-            ac_label,
-            Message::Ui(UiAction::CycleAcPreset(true, 1)),
-            ButtonKind::Secondary,
-            enabled,
-            Length::Fill,
-            14.0,
-            [8.0, 8.0],
-        ),
+        column![
+            row![
+                text(s.ac_source_ac)
+                    .size(14)
+                    .font(FONT_BOLD)
+                    .color(theme::TEXT_PRIMARY),
+                space().width(Length::Fill),
+                muted_value(ac_value),
+            ]
+            .align_y(Alignment::Center),
+            pill_button(
+                ac_label,
+                Message::Ui(UiAction::CycleAcPreset(true, 1)),
+                ButtonKind::Secondary,
+                enabled,
+                Length::Fill,
+            ),
+        ]
+        .spacing(8),
         app.current_row() == StateRow::AcPreset,
     );
+    let bat_value = ac_preset_label(app.lang, &app.battery_preset);
+    let bat_label = truncate_label(&app.lang.when_on_battery(&bat_value), 36);
     let battery_card = card(
-        action_button_sized(
-            battery_label,
-            Message::Ui(UiAction::CycleAcPreset(false, 1)),
-            ButtonKind::Secondary,
-            enabled,
-            Length::Fill,
-            14.0,
-            [8.0, 8.0],
-        ),
+        column![
+            row![
+                text(s.ac_source_battery)
+                    .size(14)
+                    .font(FONT_BOLD)
+                    .color(theme::TEXT_PRIMARY),
+                space().width(Length::Fill),
+                muted_value(bat_value),
+            ]
+            .align_y(Alignment::Center),
+            pill_button(
+                bat_label,
+                Message::Ui(UiAction::CycleAcPreset(false, 1)),
+                ButtonKind::Secondary,
+                enabled,
+                Length::Fill,
+            ),
+        ]
+        .spacing(8),
         app.current_row() == StateRow::BatteryPreset,
     );
     column![policy_card, ac_card, battery_card]
-        .spacing(8)
+        .spacing(theme::CARD_GAP)
         .into()
+}
+
+fn screen_section(app: &App) -> El<'_> {
+    let s = app.lang.strings();
+    let focused = app.current_row() == StateRow::Screen;
+    let options = app.screen_options();
+    let buttons: Vec<El<'_>> = options
+        .iter()
+        .map(|option| {
+            let label = match option {
+                ScreenPref::Handheld => s.screen_handheld.to_owned(),
+                ScreenPref::Active => s.screen_active.to_owned(),
+                ScreenPref::Named(name) => truncate_label(name, 16),
+            };
+            pill_button(
+                label,
+                Message::Ui(UiAction::SetScreen(option.clone())),
+                if app.screen == *option {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Secondary
+                },
+                true,
+                Length::Fill,
+            )
+            .into()
+        })
+        .collect();
+    let grid: El<'_> = if buttons.len() <= 3 {
+        row(buttons)
+            .spacing(theme::CONTROL_GAP)
+            .width(Length::Fill)
+            .into()
+    } else {
+        two_col_grid(buttons)
+    };
+    card(
+        column![
+            card_head(
+                Icon::Display,
+                theme::ACCENT_BRIGHT,
+                s.screen_title,
+                Some(muted_value(s.screen_hint)),
+            ),
+            grid,
+        ]
+        .spacing(10),
+        focused,
+    )
 }
 
 fn rgb_color_label(lang: Lang, color: u32) -> &'static str {
@@ -1643,190 +2332,222 @@ fn rgb_color_label(lang: Lang, color: u32) -> &'static str {
     }
 }
 
+fn u32_to_color(hex: u32) -> Color {
+    Color::from_rgb8(
+        ((hex >> 16) & 0xFF) as u8,
+        ((hex >> 8) & 0xFF) as u8,
+        (hex & 0xFF) as u8,
+    )
+}
+
 fn rgb_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::Rgb;
-    let content: El<'_> = if !app.rgb_available {
-        column![
-            text(s.rgb_title).size(16).color(MUTED_COLOR),
-            text(if app.daemon_online {
-                s.rgb_missing
-            } else {
-                s.wait_daemon
-            })
-            .size(14)
-            .color(MUTED_COLOR),
-        ]
-        .spacing(6)
-        .into()
-    } else {
-        let enabled = app.daemon_online;
-        let status = if app.rgb_enabled { s.on } else { s.off };
-        let switch = toggler(app.rgb_enabled)
-            .size(30)
-            .on_toggle_maybe(
-                enabled.then_some(|value: bool| Message::Ui(UiAction::SetRgbEnabled(value))),
-            )
-            .style(toggler_style);
-        row![
+    let focused = app.current_row() == StateRow::Rgb;
+    if !app.rgb_available {
+        return card(
             column![
-                text(s.rgb_title).size(16).color(MUTED_COLOR),
-                text(status)
-                    .size(14)
-                    .color(if app.rgb_enabled { OK } else { TEXT_COLOR }),
+                card_head(Icon::Rgb, theme::TEXT_MUTED, s.rgb_title, None),
+                text(if app.daemon_online {
+                    s.rgb_missing
+                } else {
+                    s.wait_daemon
+                })
+                .size(12.5)
+                .color(theme::TEXT_SECONDARY),
             ]
-            .spacing(4),
-            space().width(Length::Fill),
-            switch,
-        ]
-        .align_y(Alignment::Center)
-        .into()
+            .spacing(6),
+            focused,
+        );
+    }
+    let enabled = app.daemon_online;
+    let ring_color = if app.rgb_enabled {
+        u32_to_color(app.rgb_color)
+    } else {
+        theme::TEXT_MUTED
     };
-    card(content, highlighted)
+    toggle_card(ToggleCard {
+        icon: Icon::Rgb,
+        icon_color: ring_color,
+        title: s.rgb_title,
+        status: if app.rgb_enabled { s.on } else { s.off }.to_owned(),
+        status_color: if app.rgb_enabled {
+            theme::OK
+        } else {
+            theme::TEXT_SECONDARY
+        },
+        toggled: app.rgb_enabled,
+        enabled,
+        focused,
+        on_press: enabled.then_some(Message::Ui(UiAction::SetRgbEnabled(!app.rgb_enabled))),
+        note: None,
+    })
 }
 
 fn rgb_effect_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::RgbEffect;
+    let focused = app.current_row() == StateRow::RgbEffect;
     let enabled = app.daemon_online && app.rgb_available;
-    let mut rows: Vec<El<'_>> = Vec::new();
-    for (index, pair) in s.rgb_effects.chunks(2).enumerate() {
-        let buttons: Vec<El<'_>> = pair
-            .iter()
-            .enumerate()
-            .map(|(offset, label)| {
-                let effect = (index * 2 + offset) as u8;
-                action_button_sized(
-                    *label,
-                    Message::Ui(UiAction::SetRgbEffect(effect)),
-                    if app.rgb_effect == effect {
-                        ButtonKind::Selected
-                    } else {
-                        ButtonKind::Secondary
-                    },
-                    enabled,
-                    Length::Fill,
-                    14.0,
-                    [8.0, 4.0],
-                )
-                .into()
-            })
-            .collect();
-        rows.push(row(buttons).spacing(8).width(Length::Fill).into());
-    }
+    let buttons: Vec<El<'_>> = s
+        .rgb_effects
+        .iter()
+        .enumerate()
+        .map(|(idx, label)| {
+            let effect = idx as u8;
+            pill_button(
+                *label,
+                Message::Ui(UiAction::SetRgbEffect(effect)),
+                if app.rgb_effect == effect {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Secondary
+                },
+                enabled,
+                Length::Fill,
+            )
+            .into()
+        })
+        .collect();
     let mut content = column![
-        text(s.rgb_effect_title).size(16).color(MUTED_COLOR),
-        column(rows).spacing(8),
+        text(s.rgb_effect_title)
+            .size(14)
+            .font(FONT_BOLD)
+            .color(theme::TEXT_PRIMARY),
+        two_col_grid(buttons),
     ]
-    .spacing(8);
+    .spacing(10);
     if app.rgb_effect == 3 {
-        content = content.push(text(s.rgb_battery_hint).size(13).color(MUTED_COLOR));
+        content = content.push(
+            text(s.rgb_battery_hint)
+                .size(12)
+                .color(theme::TEXT_SECONDARY)
+                .wrapping(iced::widget::text::Wrapping::Word),
+        );
     }
-    card(El::from(content), highlighted)
+    card(content, focused)
 }
 
 fn rgb_color_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::RgbColor;
+    let focused = app.current_row() == StateRow::RgbColor;
     let enabled = app.daemon_online && app.rgb_available;
-    let mut rows: Vec<El<'_>> = Vec::new();
-    for chunk in RGB_PRESET_COLORS.chunks(3) {
-        let buttons: Vec<El<'_>> = chunk
-            .iter()
-            .map(|color| {
-                let selected = app.rgb_color == *color;
-                action_button_sized(
-                    rgb_color_label(app.lang, *color),
-                    Message::Ui(UiAction::SetRgbColor(*color)),
-                    if selected {
-                        ButtonKind::Selected
-                    } else {
-                        ButtonKind::Secondary
-                    },
-                    enabled,
-                    Length::Fill,
-                    14.0,
-                    [8.0, 4.0],
-                )
-                .into()
-            })
-            .collect();
-        rows.push(row(buttons).spacing(8).width(Length::Fill).into());
-    }
-    let content = column![
-        section_title(
-            s.rgb_color_title,
-            rgb_color_label(app.lang, app.rgb_color).to_owned(),
-        ),
-        column(rows).spacing(8),
-    ]
-    .spacing(8);
-    card(content, highlighted)
+    let buttons: Vec<El<'_>> = RGB_PRESET_COLORS
+        .iter()
+        .map(|&color| {
+            let selected = app.rgb_color == color;
+            let kind = if selected {
+                ButtonKind::Selected
+            } else {
+                ButtonKind::Secondary
+            };
+            let content = row![
+                container(space())
+                    .width(Length::Fixed(13.0))
+                    .height(Length::Fixed(13.0))
+                    .style(theme::swatch_style(u32_to_color(color))),
+                text(rgb_color_label(app.lang, color))
+                    .size(12.5)
+                    .font(FONT_BOLD)
+                    .color(theme::button_text_color(kind, enabled))
+                    .wrapping(iced::widget::text::Wrapping::None),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            pill_button_content(
+                content,
+                Message::Ui(UiAction::SetRgbColor(color)),
+                kind,
+                enabled,
+                false,
+                Length::Fill,
+                [6.0, 6.0],
+            )
+            .into()
+        })
+        .collect();
+    card(
+        column![
+            row![
+                text(s.rgb_color_title)
+                    .size(14)
+                    .font(FONT_BOLD)
+                    .color(theme::TEXT_PRIMARY),
+                space().width(Length::Fill),
+                muted_value(rgb_color_label(app.lang, app.rgb_color)),
+            ]
+            .align_y(Alignment::Center),
+            three_col_grid(buttons),
+        ]
+        .spacing(10),
+        focused,
+    )
 }
 
 fn rgb_brightness_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::RgbBrightness;
+    let focused = app.current_row() == StateRow::RgbBrightness;
     let percent = app.rgb_brightness.clamp(1, 100);
-    let head = row![
-        text(s.rgb_brightness).size(16).color(MUTED_COLOR),
-        space().width(Length::Fill),
-        text(format!("{percent}%")).size(20).color(TEXT_COLOR),
-    ]
-    .align_y(Alignment::Center);
-    let bar = slider(1..=100u8, percent, |value| {
-        Message::Ui(UiAction::SetRgbBrightness(value))
-    })
-    .step(1u8)
-    .width(Length::Fill);
-    card(column![head, bar].spacing(8), highlighted)
+    card(
+        column![
+            row![
+                text(s.rgb_brightness)
+                    .size(14)
+                    .font(FONT_BOLD)
+                    .color(theme::TEXT_PRIMARY),
+                space().width(Length::Fill),
+                value_text(format!("{percent}%"), 15.0, theme::TEXT_PRIMARY),
+            ]
+            .align_y(Alignment::Center),
+            liquid_slider_u8(1, 100, percent, 1, app.daemon_online && app.rgb_available, |value| {
+                Message::Ui(UiAction::SetRgbBrightness(value))
+            }),
+        ]
+        .spacing(10),
+        focused,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn firmware_section<'a>(
     lang: Lang,
+    kind: Icon,
     title: &'a str,
     supported: bool,
     value: bool,
     daemon_online: bool,
-    highlighted: bool,
-    action: impl Fn(bool) -> UiAction + 'a,
+    focused: bool,
+    action: impl Fn(bool) -> UiAction,
 ) -> El<'a> {
     let s = lang.strings();
     let enabled = daemon_online && supported;
-    let status = if !supported {
-        s.unsupported
+    let (status, color) = if !supported {
+        (s.unsupported, theme::TEXT_MUTED)
     } else if value {
-        s.on
+        (s.on, theme::OK)
     } else {
-        s.off
+        (s.off, theme::TEXT_SECONDARY)
     };
-    let status_color = if !supported {
-        MUTED_COLOR
-    } else if value {
-        OK
-    } else {
-        TEXT_COLOR
-    };
-    let switch = toggler(value)
-        .size(30)
-        .on_toggle_maybe(enabled.then_some(move |next: bool| Message::Ui(action(next))))
-        .style(toggler_style);
-    let content = row![
-        column![
-            text(title).size(16).color(MUTED_COLOR),
-            text(status).size(14).color(status_color),
-        ]
-        .spacing(4),
-        space().width(Length::Fill),
-        switch,
-    ]
-    .align_y(Alignment::Center);
-    card(content, highlighted)
+    toggle_card(ToggleCard {
+        icon: kind,
+        icon_color: if supported {
+            theme::ACCENT_BRIGHT
+        } else {
+            theme::TEXT_MUTED
+        },
+        title,
+        status: status.to_owned(),
+        status_color: color,
+        toggled: value,
+        enabled,
+        focused,
+        on_press: enabled.then_some(Message::Ui(action(!value))),
+        note: None,
+    })
 }
 
 fn boot_sound_section(app: &App) -> El<'_> {
     firmware_section(
         app.lang,
+        Icon::Volume,
         app.lang.strings().boot_sound,
         app.boot_sound_supported,
         app.boot_sound,
@@ -1839,6 +2560,7 @@ fn boot_sound_section(app: &App) -> El<'_> {
 fn mcu_powersave_section(app: &App) -> El<'_> {
     firmware_section(
         app.lang,
+        Icon::Battery,
         app.lang.strings().mcu_powersave,
         app.mcu_powersave_supported,
         app.mcu_powersave,
@@ -1848,136 +2570,112 @@ fn mcu_powersave_section(app: &App) -> El<'_> {
     )
 }
 
-fn charge_section(app: &App) -> El<'_> {
-    let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::Charge;
-    let supported = app.charge_limit != 0;
-    let enabled = app.daemon_online && supported;
-
-    let body: El<'_> = if !supported && app.daemon_online {
-        text(s.charge_unsupported)
-            .size(14)
-            .color(MUTED_COLOR)
-            .into()
-    } else {
-        let buttons: Vec<El<'_>> = crate::state::CHARGE_OPTIONS
-            .into_iter()
-            .map(|percent| {
-                let kind = if app.charge_limit == percent {
-                    ButtonKind::Selected
-                } else {
-                    ButtonKind::Secondary
-                };
-                action_button(
-                    format!("{percent}%"),
-                    Message::Ui(UiAction::SetCharge(percent)),
-                    kind,
-                    enabled,
-                    Length::Fill,
-                )
-                .into()
-            })
-            .collect();
-        row(buttons).spacing(8).width(Length::Fill).into()
-    };
-
-    let content = column![
-        section_title(
-            s.charge_limit,
-            if supported {
-                format!("{}%", app.charge_limit)
-            } else {
-                "—".to_owned()
-            }
-        ),
-        body,
-    ]
-    .spacing(8);
-    card(content, highlighted)
+fn power_label(lang: Lang, action: PowerAction) -> &'static str {
+    let s = lang.strings();
+    match action {
+        PowerAction::Suspend => s.power_suspend,
+        PowerAction::Reboot => s.power_reboot,
+        PowerAction::PowerOff => s.power_off,
+    }
 }
 
-fn actions_section(app: &App) -> El<'_> {
+fn power_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let save_row = app.current_row() == StateRow::SavePreset;
-    let actions_focused = app.current_row() == StateRow::PresetActions;
-    let add_row = actions_focused && app.preset_action_selected == 0;
-    let delete_row = actions_focused && app.preset_action_selected == 1;
-
-    let selected_name = app
-        .presets
-        .get(app.selected_preset)
-        .map(|preset| preset.name.clone())
-        .unwrap_or_else(|| "—".to_owned());
-    let save_enabled = app.daemon_online && !app.presets.is_empty();
-    let save = card(
-        column![
-            text(app.lang.selected_preset(&selected_name))
-                .size(13)
-                .color(MUTED_COLOR),
-            action_button(
-                s.save_to_preset,
-                Message::Ui(UiAction::SavePreset),
-                ButtonKind::Primary,
-                save_enabled,
+    let focused = app.current_row() == StateRow::Power;
+    let enabled = app.daemon_online && app.power_allowed && !app.power_busy;
+    let buttons: Vec<El<'_>> = PowerAction::ALL
+        .into_iter()
+        .map(|action| {
+            let selected = app.power_choice == action;
+            let kind = if action == PowerAction::PowerOff {
+                ButtonKind::Danger
+            } else if selected {
+                ButtonKind::Selected
+            } else {
+                ButtonKind::Secondary
+            };
+            pill_button_sized(
+                power_label(app.lang, action),
+                Message::Ui(UiAction::PowerPress(action)),
+                kind,
+                enabled,
+                selected && action == PowerAction::PowerOff,
                 Length::Fill,
-            ),
-        ]
-        .spacing(6),
-        save_row,
-    );
-
-    let add_enabled = app.daemon_online && app.presets.len() < MAX_PRESETS;
-    let add = card(
-        action_button(
-            s.add_preset,
-            Message::Ui(UiAction::AddPreset),
-            ButtonKind::Secondary,
-            add_enabled,
-            Length::Fill,
+                12.5,
+                [6.0, 6.0],
+            )
+            .into()
+        })
+        .collect();
+    let now = Instant::now();
+    let mut body: Vec<El<'_>> = vec![
+        card_head(
+            Icon::Power,
+            theme::DANGER,
+            s.power_title,
+            Some(muted_value(power_label(app.lang, app.power_choice))),
         ),
-        add_row,
-    );
-    let delete_enabled = app.daemon_online && app.presets.len() > 1;
-    let delete = card(
-        action_button_sized(
-            if app.confirm_delete.is_some() {
-                s.delete_preset_confirm
-            } else {
-                s.delete_preset
-            },
-            Message::Ui(UiAction::DeletePreset),
-            ButtonKind::Danger,
-            delete_enabled,
-            Length::Fill,
-            14.0,
-            [8.0, 12.0],
-        ),
-        delete_row,
-    );
-    column![save, row![add, delete].spacing(8)]
-        .spacing(8)
-        .into()
+        row(buttons)
+            .spacing(theme::CONTROL_GAP)
+            .width(Length::Fill)
+            .into(),
+    ];
+    if let Some(error) = &app.power_error {
+        body.push(status_banner(app.lang.power_error(error), BannerKind::Danger));
+    }
+    if let Some(action) = app.power_confirmation(now) {
+        let mut warn_lines: Vec<El<'_>> = vec![
+            text(app.lang.power_confirm(power_label(app.lang, action)))
+                .size(13)
+                .font(FONT_BOLD)
+                .color(theme::TEXT_PRIMARY)
+                .into(),
+        ];
+        for line in app.power_inhibitor_lines(now) {
+            warn_lines.push(
+                text(format!("• {line}"))
+                    .size(12)
+                    .color(theme::TEXT_SECONDARY)
+                    .into(),
+            );
+        }
+        body.push(
+            container(column(warn_lines).spacing(4))
+                .width(Length::Fill)
+                .padding([10.0, 13.0])
+                .style(theme::banner_style(BannerKind::Danger))
+                .into(),
+        );
+    }
+    if app.power_updating(now) {
+        let warning = match app.power_choice {
+            PowerAction::Suspend => s.power_updating_suspend,
+            PowerAction::Reboot => s.power_updating_reboot,
+            PowerAction::PowerOff => s.power_updating_off,
+        };
+        body.push(status_banner(warning.to_owned(), BannerKind::Danger));
+    }
+    card(column(body).spacing(10), focused)
 }
 
-fn metric_card<'a>(label: &'a str, value: String) -> El<'a> {
+fn metric_tile<'a>(label: &'a str, value: String) -> El<'a> {
     container(
         column![
-            text(label).size(13).color(MUTED_COLOR),
-            text(value).size(20).color(TEXT_COLOR),
+            text(label)
+                .size(11.5)
+                .font(FONT_SEMIBOLD)
+                .color(theme::TEXT_SECONDARY),
+            text(value)
+                .size(14.5)
+                .font(FONT_EXTRABOLD)
+                .color(theme::TEXT_PRIMARY)
+                .wrapping(iced::widget::text::Wrapping::Word),
         ]
-        .spacing(4),
+        .spacing(3),
     )
     .width(Length::Fill)
-    .padding(10)
-    .style(|_theme| container::Style {
-        background: Some(CARD.into()),
-        border: Border {
-            color: BORDER_COLOR,
-            width: 1.0,
-            radius: 10.0.into(),
-        },
-        ..container::Style::default()
-    })
+    .padding([10.0, 12.0])
+    .style(theme::metric_tile_style)
     .into()
 }
 
@@ -2029,152 +2727,7 @@ fn fmt_fan(app: &App) -> String {
     format!("{rpms} rpm")
 }
 
-fn screen_section(app: &App) -> El<'_> {
-    let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::Screen;
-    let buttons: Vec<El<'_>> = app
-        .screen_options()
-        .into_iter()
-        .map(|option| {
-            let label = match &option {
-                ScreenPref::Handheld => s.screen_handheld.to_owned(),
-                ScreenPref::Active => s.screen_active.to_owned(),
-                ScreenPref::Named(name) => truncate_label(name, 16),
-            };
-            let kind = if app.screen == option {
-                ButtonKind::Selected
-            } else {
-                ButtonKind::Secondary
-            };
-            action_button_sized(
-                label,
-                Message::Ui(UiAction::SetScreen(option)),
-                kind,
-                true,
-                Length::Fill,
-                14.0,
-                [8.0, 4.0],
-            )
-            .into()
-        })
-        .collect();
-    let content = column![
-        section_title(s.screen_title, s.screen_hint.to_owned()),
-        row(buttons).spacing(8).width(Length::Fill),
-    ]
-    .spacing(8);
-    card(content, highlighted)
-}
-
-fn power_label(lang: Lang, action: PowerAction) -> &'static str {
-    let s = lang.strings();
-    match action {
-        PowerAction::Suspend => s.power_suspend,
-        PowerAction::Reboot => s.power_reboot,
-        PowerAction::PowerOff => s.power_off,
-    }
-}
-
-fn power_section(app: &App) -> El<'_> {
-    let s = app.lang.strings();
-    let highlighted = app.current_row() == StateRow::Power;
-    let enabled = app.daemon_online && app.power_allowed && !app.power_busy;
-    let buttons: Vec<El<'_>> = PowerAction::ALL
-        .into_iter()
-        .map(|action| {
-            let kind = if app.power_choice == action {
-                ButtonKind::Selected
-            } else {
-                ButtonKind::Secondary
-            };
-            action_button_sized(
-                power_label(app.lang, action),
-                Message::Ui(UiAction::PowerPress(action)),
-                kind,
-                enabled,
-                Length::Fill,
-                14.0,
-                [8.0, 4.0],
-            )
-            .into()
-        })
-        .collect();
-    let now = Instant::now();
-    let mut body: Vec<El<'_>> = vec![
-        section_title(s.power_title, power_label(app.lang, app.power_choice).to_owned()),
-        row(buttons).spacing(8).width(Length::Fill).into(),
-    ];
-    if let Some(error) = &app.power_error {
-        body.push(status_banner(
-            app.lang.power_error(error),
-            Color::from_rgb8(66, 28, 28),
-        ));
-    }
-    if let Some(action) = app.power_confirmation(now) {
-        body.push(
-            text(app.lang.power_confirm(power_label(app.lang, action)))
-                .size(14)
-                .color(TEXT_COLOR)
-                .into(),
-        );
-        for line in app.power_inhibitor_lines(now) {
-            body.push(text(format!("• {line}")).size(13).color(MUTED_COLOR).into());
-        }
-    }
-    if app.power_updating(now) {
-        let warning = match app.power_choice {
-            PowerAction::Suspend => s.power_updating_suspend,
-            PowerAction::Reboot => s.power_updating_reboot,
-            PowerAction::PowerOff => s.power_updating_off,
-        };
-        body.push(status_banner(
-            warning.to_owned(),
-            Color::from_rgb8(66, 28, 28),
-        ));
-    }
-    card(column(body).spacing(8), highlighted)
-}
-
-fn telemetry_section(app: &App) -> El<'_> {
-    let s = app.lang.strings();
-    let trailing = if app.telemetry_seen {
-        s.telemetry_interval.to_owned()
-    } else {
-        s.telemetry_reading.to_owned()
-    };
-    let content = column![
-        section_title(s.telemetry_title, trailing),
-        row![
-            metric_card(s.metric_power, fmt_watts(app.telemetry.apu_watts)),
-            metric_card(s.metric_temp, fmt_temp(app.telemetry.temp_c)),
-        ]
-        .spacing(8),
-        row![
-            metric_card(s.metric_battery, fmt_battery(app)),
-            metric_card(s.metric_fan, fmt_fan(app)),
-        ]
-        .spacing(8),
-    ]
-    .spacing(8);
-    card(content, false)
-}
-
-fn status_banner<'a>(message: String, background: Color) -> El<'a> {
-    container(text(message).size(14).color(TEXT_COLOR))
-        .width(Length::Fill)
-        .padding(10)
-        .style(move |_theme| container::Style {
-            background: Some(background.into()),
-            border: Border {
-                color: BORDER_COLOR,
-                width: 1.0,
-                radius: 10.0.into(),
-            },
-            ..container::Style::default()
-        })
-        .into()
-}
-
+#[cfg(test)]
 fn summary_line(app: &App) -> String {
     let battery = app
         .telemetry
@@ -2202,82 +2755,112 @@ fn summary_line(app: &App) -> String {
     parts.join(" • ")
 }
 
-fn summary_bar(app: &App) -> El<'_> {
-    container(
-        text(summary_line(app))
-            .size(14)
-            .color(TEXT_COLOR)
-            .wrapping(iced::widget::text::Wrapping::None),
-    )
-    .width(Length::Fill)
-    .padding([7, 12])
-    .style(|_theme| container::Style {
-        background: Some(CARD.into()),
-        border: Border {
-            color: BORDER_COLOR,
-            width: 1.0,
-            radius: 10.0.into(),
-        },
-        ..container::Style::default()
-    })
-    .into()
-}
-
-fn tab_bar(app: &App) -> El<'_> {
-    let buttons: Vec<El<'_>> = Tab::ALL
-        .into_iter()
-        .map(|tab| {
-            let kind = if app.tab == tab {
-                ButtonKind::Selected
-            } else {
-                ButtonKind::Secondary
-            };
-            action_button_sized(
-                tab.label(app.lang),
-                Message::Ui(UiAction::SelectTab(tab)),
-                kind,
-                true,
-                Length::Fill,
-                14.0,
-                [8.0, 4.0],
-            )
-            .into()
-        })
-        .collect();
-    row(buttons).spacing(8).width(Length::Fill).into()
-}
-
-fn footer(app: &App) -> El<'_> {
+fn telemetry_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let gamepad = match &app.gamepad_status {
-        GamepadStatus::Pending => s.gamepad_pending.to_owned(),
-        GamepadStatus::Ready => s.gamepad_ready.to_owned(),
-        GamepadStatus::Unavailable(reason) => app.lang.gamepad_unavailable(reason),
+    let trailing = if app.telemetry_seen {
+        s.telemetry_interval
+    } else {
+        s.telemetry_reading
     };
-    column![
-        text(gamepad).size(13).color(MUTED_COLOR),
-        text(s.footer_controls).size(13).color(MUTED_COLOR),
+    let content = column![
+        row![
+            text(s.telemetry_title)
+                .size(14.5)
+                .font(FONT_BOLD)
+                .color(theme::TEXT_PRIMARY),
+            space().width(Length::Fill),
+            muted_value(trailing),
+        ]
+        .align_y(Alignment::Center),
+        row![
+            metric_tile(s.metric_power, fmt_watts(app.telemetry.apu_watts)),
+            metric_tile(s.metric_temp, fmt_temp(app.telemetry.temp_c)),
+        ]
+        .spacing(theme::CONTROL_GAP),
+        row![
+            metric_tile(s.metric_battery, fmt_battery(app)),
+            metric_tile(s.metric_fan, fmt_fan(app)),
+        ]
+        .spacing(theme::CONTROL_GAP),
     ]
-    .spacing(4)
-    .into()
+    .spacing(10);
+    card(content, false)
 }
+
+// ---------------------------------------------------------------------------
+// Sheet footer
+// ---------------------------------------------------------------------------
+
+fn blade_footer(app: &App) -> El<'_> {
+    let s = app.lang.strings();
+    let (gamepad_text, gamepad_color) = match &app.gamepad_status {
+        GamepadStatus::Pending => (s.gamepad_pending.to_owned(), theme::TEXT_SECONDARY),
+        GamepadStatus::Ready => (s.gamepad_ready.to_owned(), theme::OK),
+        GamepadStatus::Unavailable(reason) => {
+            (app.lang.gamepad_unavailable(reason), theme::WARN)
+        }
+    };
+    let content = column![
+        row![
+            icons::icon(Icon::Gamepad, 15.0, gamepad_color),
+            text(gamepad_text)
+                .size(11.5)
+                .font(FONT_BOLD)
+                .color(gamepad_color),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+        text(s.footer_controls)
+            .size(11)
+            .color(theme::TEXT_SECONDARY)
+            .wrapping(iced::widget::text::Wrapping::Word),
+    ]
+    .spacing(3)
+    .padding(theme::FOOTER_PAD)
+    .width(Length::Fill);
+    content.into()
+}
+
+// ---------------------------------------------------------------------------
+// Top-level view
+// ---------------------------------------------------------------------------
 
 pub fn view(ui: &Ui) -> El<'_> {
     let app = &ui.app;
     let s = app.lang.strings();
     let mut items: Vec<El<'_>> = Vec::new();
 
+    if let Some((percent, severe)) = app.weak_battery() {
+        let title = if severe {
+            s.battery_critical
+        } else {
+            s.battery_low
+        };
+        let time = app
+            .battery_time_secs()
+            .map(|secs| app.lang.weak_battery_time(secs))
+            .unwrap_or_default();
+        items.push(status_banner(
+            format!("{title}: {percent}%{time}"),
+            if severe {
+                BannerKind::Danger
+            } else {
+                BannerKind::Warn
+            },
+        ));
+    }
     if let Some(error) = &app.daemon_error {
         items.push(status_banner(
             app.lang.daemon_offline_error(error),
-            Color::from_rgb8(66, 28, 28),
+            BannerKind::Danger,
         ));
     } else if !app.daemon_online {
-        items.push(status_banner(s.daemon_connecting.to_owned(), WARN_BG));
+        items.push(status_banner(s.daemon_connecting.to_owned(), BannerKind::Warn));
     }
     if let Some(notice) = &app.notice {
-        items.push(status_banner(notice.clone(), WARN_BG));
+        items.push(status_banner(notice.clone(), BannerKind::Warn));
     }
+
     match app.tab {
         Tab::Quick => {
             items.push(brightness_section(app));
@@ -2326,51 +2909,56 @@ pub fn view(ui: &Ui) -> El<'_> {
             items.push(telemetry_section(app));
         }
     }
-    items.push(footer(app));
 
-    let mut top_items: Vec<El<'_>> = vec![header(app), summary_bar(app)];
-    if let Some((percent, severe)) = app.weak_battery() {
-        let title = if severe {
-            s.battery_critical
-        } else {
-            s.battery_low
-        };
-        let time = app
-            .battery_time_secs()
-            .map(|secs| app.lang.weak_battery_time(secs))
-            .unwrap_or_default();
-        let background = if severe {
-            Color::from_rgb8(66, 28, 28)
-        } else {
-            WARN_BG
-        };
-        top_items.push(status_banner(
-            format!("{title}: {percent}%{time}"),
-            background,
-        ));
-    }
-    top_items.push(tab_bar(app));
-    let top = column(top_items)
-        .spacing(10)
-        .padding([16, 16])
+    let scroll_content = column(items)
+        .spacing(theme::CARD_GAP)
+        .padding(theme::SCROLL_PAD)
         .width(Length::Fill);
-    let content = column(items)
-        .spacing(12)
-        .padding([0, 16])
-        .width(Length::Fill);
-    let scrolling = scrollable(content)
+
+    let scrolling = scrollable(scroll_content)
         .id(SCROLL_ID)
         .width(Length::Fill)
-        .height(Length::Fill);
-    let layout = column![top, scrolling]
+        .height(Length::Fill)
+        .style(theme::scrollable_style)
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new().width(5.0).scroller_width(5.0),
+        ));
+
+    let sheet_inner = container(
+        column![
+            blade_header(app),
+            horizontal_divider(),
+            scrolling,
+            horizontal_divider(),
+            blade_footer(app),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(theme::sheet_inner_style);
+
+    let sheet = container(sheet_inner)
+        .width(Length::Fill)
+        .max_width(theme::SHEET_WIDTH)
+        .height(Length::Fill)
+        .padding(1.0)
+        .style(theme::rim_style(theme::RADIUS_SHEET));
+
+    let dock = row![nav_rail(app), sheet]
+        .spacing(theme::BLADE_GAP)
         .width(Length::Fill)
         .height(Length::Fill);
-    container(layout)
+
+    container(dock)
         .width(Length::Fill)
         .height(Length::Fill)
+        .padding(theme::SHADOW_PAD)
+        .align_x(Alignment::End)
         .style(|_theme| container::Style {
-            background: Some(BG.into()),
-            text_color: Some(TEXT_COLOR),
+            background: None,
+            text_color: Some(theme::TEXT_PRIMARY),
             ..container::Style::default()
         })
         .into()
@@ -2389,11 +2977,13 @@ pub fn run_floating() -> Result<(), String> {
     iced::application(Ui::new, update, view)
         .title(window_title)
         .theme(app_theme)
+        .style(layer_style)
         .subscription(subscription)
         .window(iced::window::Settings {
-            size: iced::Size::new(crate::state::PANEL_WIDTH, 860.0),
-            resizable: false,
+            size: iced::Size::new(theme::LAYER_SURFACE_WIDTH as f32, 672.0),
+            resizable: true,
             decorations: true,
+            transparent: true,
             exit_on_close_request: false,
             ..iced::window::Settings::default()
         })
@@ -2416,8 +3006,8 @@ pub fn run_layer_shell(target: Option<String>) -> Result<(), String> {
                 anchor: Anchor::Right | Anchor::Top | Anchor::Bottom,
                 layer: Layer::Overlay,
                 exclusive_zone: 0,
-                size: Some((crate::state::PANEL_WIDTH as u32, 0)),
-                margin: (0, 0, 0, 0),
+                size: Some((theme::LAYER_SURFACE_WIDTH, 0)),
+                margin: (theme::LAYER_MARGIN, theme::LAYER_MARGIN, theme::LAYER_MARGIN, 0),
                 keyboard_interactivity: KeyboardInteractivity::Exclusive,
                 start_mode: target.map_or(StartMode::Active, StartMode::TargetScreen),
                 events_transparent: false,
@@ -2516,6 +3106,8 @@ mod tests {
     fn localized_labels_switch_between_en_and_vi() {
         assert_eq!(Tab::Performance.label(Lang::En), "Performance");
         assert_eq!(Tab::Performance.label(Lang::Vi), "Hiệu năng");
+        assert_eq!(Tab::Performance.rail_label(Lang::En), "Perf");
+        assert_eq!(Tab::Performance.rail_label(Lang::Vi), "Hiệu năng");
         assert_eq!(power_label(Lang::En, PowerAction::PowerOff), "Power off");
         assert_eq!(power_label(Lang::Vi, PowerAction::PowerOff), "Tắt máy");
         assert_eq!(fan_mode_label(Lang::En, FanMode::Custom), "Custom");
@@ -2551,8 +3143,9 @@ mod tests {
             "Hiệu năng t… • 25 W"
         );
         assert_eq!(preset_button_label("25W", 25, false), "25W  25 W");
-        assert!(preset_button_label("abcdefghijklmnop", 30, true)
-            .starts_with("abcdefghijk… • 30 W"));
+        assert!(
+            preset_button_label("abcdefghijklmnop", 30, true).starts_with("abcdefghijk… • 30 W")
+        );
     }
 
     #[test]

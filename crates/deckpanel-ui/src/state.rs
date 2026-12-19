@@ -25,7 +25,6 @@ use crate::{
 };
 
 pub const DEBOUNCE: Duration = Duration::from_millis(500);
-pub const PANEL_WIDTH: f32 = 420.0;
 pub const MAX_PRESETS: usize = 8;
 pub const CHARGE_OPTIONS: [u8; 2] = [80, 100];
 /// Taps within this window after the inhibitor list arrives are ignored.
@@ -89,6 +88,15 @@ impl Tab {
             Self::Quick => s.tab_quick,
             Self::Performance => s.tab_performance,
             Self::System => s.tab_system,
+        }
+    }
+
+    pub fn rail_label(self, lang: Lang) -> &'static str {
+        let s = lang.strings();
+        match self {
+            Self::Quick => s.rail_quick,
+            Self::Performance => s.rail_performance,
+            Self::System => s.rail_system,
         }
     }
 
@@ -539,46 +547,53 @@ impl App {
     /// viewport at least as tall as itself. Only the active tab's rows count.
     pub fn focus_fraction(&self) -> f32 {
         let preset_lines = self.presets.len().max(1).div_ceil(2) as f32;
-        // Approximate heights in logical pixels, mirroring `ui.rs`.
-        let height = |row: &Row| match row {
-            Row::Brightness | Row::Volume => 100.0,
-            Row::AudioOutput | Row::MicMute | Row::Tools => 88.0,
-            Row::RefreshRate | Row::Vrr => 100.0,
-            Row::Rotation => 112.0,
-            Row::RotationConfirm => 110.0,
-            Row::Wifi | Row::Bluetooth => 88.0,
-            Row::InputMode | Row::MangoHud => 112.0,
-            Row::Preset => 44.0 + 56.0 * preset_lines,
-            Row::Tdp => 170.0,
-            Row::Spl | Row::Sppt | Row::Fppt => 100.0,
-            Row::Profile | Row::Charge | Row::Screen | Row::Power => 100.0,
-            Row::CpuBoost | Row::GpuClock | Row::GpuClockValue => 100.0,
-            Row::FanMode => 112.0,
-            Row::FanCurve => 210.0,
-            Row::Rgb => 88.0,
-            Row::RgbEffect => 130.0,
-            Row::RgbColor => 112.0,
-            Row::RgbBrightness => 100.0,
-            Row::BootSound | Row::McuPowersave => 88.0,
-            Row::AcPolicy => 100.0,
-            Row::AcPreset | Row::BatteryPreset => 74.0,
-            Row::SavePreset => 100.0,
-            // Add and delete share one line.
-            Row::PresetActions => 74.0,
+        let card_gap = 10.0;
+        // Approximate card heights in logical pixels including CARD_GAP (10px),
+        // mirroring `ui.rs` ("Floating Glass Blade" layout).
+        let height = |row: &Row| {
+            let body = match row {
+                Row::Brightness | Row::Volume => 108.0,
+                Row::AudioOutput => 108.0,
+                Row::MicMute | Row::Wifi | Row::Bluetooth | Row::Rgb => 72.0,
+                Row::RefreshRate | Row::Vrr => 108.0,
+                Row::Rotation => 160.0, // 2x2 grid
+                Row::RotationConfirm => 126.0,
+                Row::InputMode => 132.0,
+                Row::MangoHud => 94.0,
+                Row::Tools => 108.0,
+                Row::Preset => 60.0 + 52.0 * preset_lines,
+                Row::Tdp => 164.0,
+                Row::Spl | Row::Sppt | Row::Fppt => 104.0,
+                Row::Profile | Row::Charge | Row::Screen => 108.0,
+                Row::Power => 112.0,
+                Row::CpuBoost | Row::BootSound | Row::McuPowersave => 72.0,
+                Row::GpuClock => 108.0,
+                Row::GpuClockValue => 104.0,
+                Row::FanMode => 160.0, // 2x2 grid
+                Row::FanCurve => 296.0, // graph (74) + 4x2 grid (98) + head + slider (44)
+                Row::RgbEffect => 160.0, // 2x2 grid
+                Row::RgbColor => 160.0, // 3x2 grid
+                Row::RgbBrightness => 108.0,
+                Row::AcPolicy => 72.0,
+                Row::AcPreset | Row::BatteryPreset => 102.0,
+                Row::SavePreset => 96.0,
+                Row::PresetActions => 72.0,
+            };
+            body + card_gap
         };
-        const TELEMETRY: f32 = 230.0;
-        const FOOTER: f32 = 50.0;
+        const TELEMETRY: f32 = 196.0;
+        const SCROLL_PAD_V: f32 = 30.0;
         let rows = self.row_list();
         let selected = self.selected_row.min(rows.len() - 1);
         if selected == 0 {
             return 0.0;
         }
         let top: f32 = rows[..selected].iter().map(height).sum::<f32>();
-        let mut content: f32 = rows.iter().map(height).sum::<f32>() + FOOTER;
+        let mut content: f32 = rows.iter().map(height).sum::<f32>() + SCROLL_PAD_V;
         if self.tab == Tab::System {
             content += TELEMETRY;
         }
-        let row = height(&rows[selected]).max(74.0);
+        let row = height(&rows[selected]).max(72.0);
         (top / (content - row).max(1.0)).clamp(0.0, 1.0)
     }
 
