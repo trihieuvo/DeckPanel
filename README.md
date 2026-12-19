@@ -8,7 +8,7 @@
 [![Arch Linux](https://img.shields.io/badge/Arch%20Linux-PKGBUILD%20included-1793d1.svg)](packaging/arch/PKGBUILD)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-DeckPanel is a fast, floating overlay panel designed for handheld gaming on Linux desktops (KDE Plasma / SteamOS Desktop Mode and other Wayland compositors). Press the ROG Ally **Armoury Crate** button at any time to adjust power limits, fan curves, controller mode, display settings, RGB rings, and firmware toggles—by **gamepad, touch, or keyboard**—without leaving your game.
+DeckPanel is a fast, floating overlay panel designed for handheld gaming on Linux desktops (KDE Plasma / SteamOS Desktop Mode and other Wayland compositors). **Short-press** the ROG Ally **Armoury Crate** button at any time to adjust power limits, fan curves, controller mode, display settings, RGB rings, and firmware toggles—by **gamepad, touch, or keyboard**—without leaving your game. **Long-press** Armoury Crate to toggle the companion **[GlassKey](https://github.com/trihieuvo/GlassKey)** virtual keyboard overlay open or closed.
 
 <p align="center">
   <img src="docs/screenshots/deckpanel-quick.png" alt="DeckPanel Optical Liquid Glass UI on ROG Ally" width="520" />
@@ -53,6 +53,11 @@ On KDE Desktop with Steam running in the background, Steam normally claims Input
 - Built-in presets (`Silent 10W`, `Performance 15W`, `Turbo 25W`) are locked both in the UI and in `deckpaneld` so they cannot be overwritten or deleted accidentally.
 - Selecting **`Custom`** (or adding up to 8 presets) unlocks TDP (`SPL / SPPT / FPPT`) and Power Profile editing—changes **auto-save** automatically once the debounce settles or when closing the panel.
 - **Restore default presets** (2-tap confirmation, or `deckpanelctl preset reset`) restores the 4 default presets while preserving any extra custom presets you created.
+
+### Armoury Crate Long-Press Virtual Keyboard (`GlassKey`)
+`deckpaneld` derives a non-destructive InputPlumber profile (`/var/lib/deckpanel/inputplumber-gamepad.yaml`) that preserves your active gamepad target (`xb360` or `deck-uhid`) while remapping the ROG Ally firmware's hardware long-press (`QuickAccess2`) to `dbus: ui_osk`.
+- **Short-press Armoury Crate (`QuickAccess`):** opens/closes **DeckPanel** immediately with zero hold delay.
+- **Long-press Armoury Crate (`QuickAccess2`):** handled by `deckpanel-agent` to toggle **[GlassKey](https://github.com/trihieuvo/GlassKey)** (`io.github.glasskey.UI1` / `glasskey-ui --toggle`), falling back automatically to KDE's `org.kde.kwin.VirtualKeyboard` if GlassKey is not installed. The **Quick → Keyboard** button uses the same priority chain.
 
 ### Steam FPS Overlay Toggle (`F10`)
 Instead of modifying game configs or requiring MangoHud, `deckpaneld` exposes a persistent virtual keyboard (`/dev/uinput`) restricted strictly to allowed keys (`f10`, Polkit-gated). Pressing **FPS (F10)** closes DeckPanel, waits 150 ms for the compositor to restore focus to your game, and taps `F10` to toggle Steam's built-in performance overlay.
@@ -105,6 +110,7 @@ Measured directly on an ASUS ROG Ally (1280×720, KDE Plasma 6 Wayland, AMD RADV
   - `wireplumber` + `libpulse` — Volume, mute, mic, and audio output switching.
   - `kscreen` (`kscreen-doctor`) — Display refresh rate, VRR, and eDP rotation on KDE Plasma.
   - `upower` — Battery remaining-time estimates and low-battery alerts.
+  - [`glasskey`](https://github.com/trihieuvo/GlassKey) — Companion Optical Liquid Glass virtual keyboard toggled by long-pressing Armoury Crate or tapping Quick → Keyboard.
   - `spectacle` — Screenshot quick action.
 
 ---
@@ -221,7 +227,7 @@ deckpanelctl ac on Turbo Custom      # auto-switch preset on AC / Battery
 ## Development & Testing
 
 ```bash
-# Run full workspace unit test suite (321 tests)
+# Run full workspace unit test suite (330 tests)
 cargo test --workspace
 
 # Strict Clippy lint check across all targets
