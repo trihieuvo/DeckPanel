@@ -1,0 +1,2199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>DeckPanel Draft A — Floating Glass Blade</title>
+<style>
+  :root {
+    --seed-h: 214;
+    --seed-s: 92%;
+    --seed-l: 64%;
+    --accent: hsl(var(--seed-h), var(--seed-s), var(--seed-l));
+    --accent-bright: hsl(var(--seed-h), 96%, 76%);
+    --accent-soft: hsla(var(--seed-h), var(--seed-s), var(--seed-l), 0.22);
+    --accent-container: hsla(var(--seed-h), 82%, 56%, 0.30);
+    --accent-border: hsla(var(--seed-h), 96%, 78%, 0.72);
+    --accent-glow: hsla(var(--seed-h), 95%, 66%, 0.42);
+    --on-accent: #071321;
+
+    --glass-shell: linear-gradient(155deg, rgba(28, 34, 48, 0.72) 0%, rgba(16, 20, 30, 0.78) 52%, rgba(22, 27, 40, 0.72) 100%);
+    --glass-rail: linear-gradient(175deg, rgba(30, 36, 52, 0.74) 0%, rgba(15, 19, 29, 0.80) 100%);
+    --glass-card: linear-gradient(160deg, rgba(255, 255, 255, 0.095) 0%, rgba(255, 255, 255, 0.04) 100%);
+    --glass-card-hover: linear-gradient(160deg, rgba(255, 255, 255, 0.145) 0%, rgba(255, 255, 255, 0.065) 100%);
+    --glass-card-focus: linear-gradient(160deg, hsla(var(--seed-h), 80%, 72%, 0.20) 0%, rgba(255, 255, 255, 0.07) 100%);
+    --glass-pill: rgba(255, 255, 255, 0.085);
+    --glass-pill-hover: rgba(255, 255, 255, 0.145);
+    --glass-track: rgba(255, 255, 255, 0.11);
+
+    --rim-outer: rgba(255, 255, 255, 0.24);
+    --rim-specular: rgba(255, 255, 255, 0.42);
+    --rim-card: rgba(255, 255, 255, 0.12);
+    --shadow-panel: 0 28px 70px rgba(0, 0, 0, 0.56), 0 8px 24px rgba(0, 0, 0, 0.36);
+
+    --text-primary: rgba(246, 249, 255, 0.96);
+    --text-secondary: rgba(203, 214, 232, 0.76);
+    --text-muted: rgba(173, 186, 208, 0.58);
+
+    --ok: #5be397;
+    --ok-soft: rgba(91, 227, 151, 0.18);
+    --warn: #ffbe5c;
+    --warn-soft: rgba(255, 190, 92, 0.20);
+    --danger: #ff6b7a;
+    --danger-soft: rgba(255, 107, 122, 0.22);
+
+    --spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+    --smooth: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .theme-light {
+    --accent-bright: hsl(var(--seed-h), 85%, 44%);
+    --accent-soft: hsla(var(--seed-h), 88%, 50%, 0.16);
+    --accent-container: hsla(var(--seed-h), 86%, 52%, 0.22);
+    --accent-border: hsla(var(--seed-h), 88%, 45%, 0.85);
+    --accent-glow: hsla(var(--seed-h), 88%, 52%, 0.30);
+    --on-accent: #ffffff;
+
+    --glass-shell: linear-gradient(155deg, rgba(247, 250, 255, 0.76) 0%, rgba(232, 238, 249, 0.72) 55%, rgba(244, 247, 255, 0.78) 100%);
+    --glass-rail: linear-gradient(175deg, rgba(248, 251, 255, 0.78) 0%, rgba(228, 236, 248, 0.74) 100%);
+    --glass-card: linear-gradient(160deg, rgba(255, 255, 255, 0.62) 0%, rgba(255, 255, 255, 0.36) 100%);
+    --glass-card-hover: linear-gradient(160deg, rgba(255, 255, 255, 0.78) 0%, rgba(255, 255, 255, 0.50) 100%);
+    --glass-card-focus: linear-gradient(160deg, hsla(var(--seed-h), 92%, 62%, 0.18) 0%, rgba(255, 255, 255, 0.68) 100%);
+    --glass-pill: rgba(20, 32, 56, 0.075);
+    --glass-pill-hover: rgba(20, 32, 56, 0.13);
+    --glass-track: rgba(20, 32, 56, 0.12);
+
+    --rim-outer: rgba(255, 255, 255, 0.78);
+    --rim-specular: rgba(255, 255, 255, 0.96);
+    --rim-card: rgba(255, 255, 255, 0.65);
+    --shadow-panel: 0 24px 64px rgba(15, 25, 45, 0.28), 0 6px 20px rgba(15, 25, 45, 0.16);
+
+    --text-primary: rgba(16, 23, 38, 0.94);
+    --text-secondary: rgba(48, 60, 84, 0.78);
+    --text-muted: rgba(74, 88, 114, 0.64);
+
+    --ok: #139a52;
+    --ok-soft: rgba(19, 154, 82, 0.15);
+    --warn: #b86c00;
+    --warn-soft: rgba(230, 148, 22, 0.18);
+    --danger: #d43248;
+    --danger-soft: rgba(212, 50, 72, 0.16);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+
+  body {
+    min-height: 100vh;
+    background: #090b10;
+    color: #e6ecf5;
+    font-family: "Inter", "SF Pro Display", "Segoe UI", system-ui, -apple-system, sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 14px 16px 20px;
+    gap: 12px;
+    overflow-x: hidden;
+  }
+
+  /* Preview Host Toolbar (outside the 1280x720 ROG Ally screen) */
+  .preview-bar {
+    width: min(1280px, 100%);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 16px;
+    padding: 10px 16px;
+    border-radius: 16px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    font-size: 13px;
+  }
+  .preview-title { display: flex; align-items: center; gap: 10px; font-weight: 600; color: #f1f5fc; }
+  .preview-tag {
+    font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
+    padding: 4px 9px; border-radius: 999px;
+    background: rgba(96, 165, 250, 0.18); color: #93c5fd; border: 1px solid rgba(147, 197, 253, 0.3);
+  }
+  .preview-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .preview-btn {
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.07);
+    color: #e2e8f0;
+    padding: 6px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.18s ease;
+  }
+  .preview-btn:hover { background: rgba(255, 255, 255, 0.14); }
+  .preview-btn.active { background: #3b82f6; border-color: #93c5fd; color: #fff; }
+  .seed-dots { display: flex; align-items: center; gap: 6px; padding: 0 4px; }
+  .seed-dot {
+    width: 20px; height: 20px; border-radius: 50%; border: 2px solid transparent; cursor: pointer;
+    transition: transform 0.2s var(--spring), border-color 0.2s ease;
+  }
+  .seed-dot:hover { transform: scale(1.15); }
+  .seed-dot.active { border-color: #fff; transform: scale(1.18); }
+  .preview-keys { color: #94a3b8; font-size: 12px; }
+  .preview-keys kbd {
+    background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.18);
+    border-radius: 5px; padding: 1px 5px; font-family: inherit; font-size: 11px; color: #e2e8f0;
+  }
+
+  /* Responsive 1280x720 ROG Ally Frame */
+  .stage-outer {
+    width: min(1280px, 100%);
+    position: relative;
+    border-radius: 22px;
+    box-shadow: 0 30px 90px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.12);
+    overflow: hidden;
+    background: #07090f;
+  }
+  .stage {
+    width: 1280px;
+    height: 720px;
+    position: relative;
+    transform-origin: top left;
+    overflow: hidden;
+    user-select: none;
+  }
+
+  /* =========================================================
+     COLORFUL PURE-CSS GAME SCENE (shows off Liquid Glass blur)
+     ========================================================= */
+  .game-scene {
+    position: absolute;
+    inset: 0;
+    background:
+      radial-gradient(ellipse 68% 58% at 72% 22%, rgba(255, 118, 182, 0.72) 0%, transparent 62%),
+      radial-gradient(ellipse 56% 52% at 88% 72%, rgba(45, 226, 230, 0.65) 0%, transparent 60%),
+      radial-gradient(ellipse 60% 55% at 24% 30%, rgba(255, 182, 72, 0.56) 0%, transparent 58%),
+      radial-gradient(ellipse 54% 62% at 48% 82%, rgba(124, 58, 237, 0.72) 0%, transparent 66%),
+      linear-gradient(170deg, #100c2a 0%, #24154b 36%, #3f1d59 64%, #0f1b38 100%);
+    overflow: hidden;
+  }
+  .scene-sun {
+    position: absolute;
+    width: 320px; height: 320px;
+    border-radius: 50%;
+    left: 290px; top: 88px;
+    background: radial-gradient(circle, #fff3c4 0%, #ffb347 36%, #ff5e8a 68%, transparent 74%);
+    filter: blur(2px);
+    opacity: 0.92;
+  }
+  .scene-aurora {
+    position: absolute;
+    inset: -80px -100px auto -100px;
+    height: 400px;
+    background:
+      conic-gradient(from 190deg at 68% 40%, transparent 0deg, rgba(56, 239, 185, 0.48) 55deg, rgba(99, 102, 241, 0.55) 120deg, rgba(244, 114, 182, 0.52) 185deg, transparent 250deg);
+    filter: blur(36px);
+    transform: rotate(-7deg);
+  }
+  .scene-mountain-far {
+    position: absolute;
+    left: -60px; right: -60px; bottom: 180px; height: 320px;
+    background: linear-gradient(180deg, rgba(84, 41, 138, 0.85) 0%, rgba(30, 21, 68, 0.96) 100%);
+    clip-path: polygon(0% 100%, 8% 42%, 19% 68%, 31% 24%, 44% 58%, 58% 18%, 73% 54%, 84% 26%, 95% 48%, 100% 34%, 100% 100%);
+  }
+  .scene-mountain-near {
+    position: absolute;
+    left: -40px; right: -40px; bottom: 110px; height: 240px;
+    background: linear-gradient(180deg, rgba(24, 34, 72, 0.92) 0%, rgba(12, 16, 36, 0.98) 100%);
+    clip-path: polygon(0% 100%, 0% 56%, 14% 28%, 26% 64%, 42% 38%, 55% 74%, 69% 34%, 82% 58%, 93% 22%, 100% 48%, 100% 100%);
+  }
+  .scene-crystal {
+    position: absolute;
+    right: 170px; top: 135px;
+    width: 140px; height: 280px;
+    background: linear-gradient(145deg, rgba(110, 245, 255, 0.92) 0%, rgba(192, 132, 252, 0.85) 52%, rgba(244, 114, 182, 0.88) 100%);
+    clip-path: polygon(50% 0%, 92% 34%, 74% 100%, 22% 96%, 6% 38%);
+    box-shadow: 0 0 80px rgba(56, 228, 255, 0.7);
+    opacity: 0.88;
+  }
+  .scene-lake {
+    position: absolute;
+    left: 0; right: 0; bottom: 0; height: 185px;
+    background:
+      repeating-linear-gradient(180deg, rgba(255,255,255,0.06) 0px, rgba(255,255,255,0.06) 2px, transparent 2px, transparent 10px),
+      radial-gradient(ellipse 34% 72% at 35% 18%, rgba(255, 190, 92, 0.56) 0%, transparent 70%),
+      radial-gradient(ellipse 36% 78% at 78% 26%, rgba(56, 239, 220, 0.52) 0%, transparent 72%),
+      linear-gradient(180deg, #16183d 0%, #0b1128 100%);
+  }
+  .scene-orb {
+    position: absolute;
+    border-radius: 50%;
+    filter: blur(18px);
+    opacity: 0.75;
+  }
+  .scene-orb.o1 { width: 170px; height: 170px; right: 64px; top: 48px; background: #ff5ca8; }
+  .scene-orb.o2 { width: 210px; height: 210px; right: 270px; bottom: 110px; background: #22d3ee; }
+  .scene-orb.o3 { width: 150px; height: 150px; right: 88px; bottom: 60px; background: #a855f7; }
+  .scene-orb.o4 { width: 130px; height: 130px; left: 110px; bottom: 200px; background: #34d399; }
+
+  /* Subtle fake game HUD on far left so it feels like an in-game overlay */
+  .game-hud {
+    position: absolute;
+    left: 34px;
+    bottom: 30px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    opacity: 0.82;
+    pointer-events: none;
+  }
+  .hud-bar-wrap { display: flex; align-items: center; gap: 10px; }
+  .hud-label { font-size: 11px; font-weight: 800; letter-spacing: 0.08em; color: rgba(255,255,255,0.75); width: 28px; }
+  .hud-bar { width: 176px; height: 8px; border-radius: 999px; background: rgba(0,0,0,0.45); border: 1px solid rgba(255,255,255,0.2); overflow: hidden; }
+  .hud-fill-hp { width: 82%; height: 100%; background: linear-gradient(90deg, #ef4444, #fb7185); border-radius: 999px; }
+  .hud-fill-mp { width: 64%; height: 100%; background: linear-gradient(90deg, #38bdf8, #818cf8); border-radius: 999px; }
+  .game-fps-pill {
+    position: absolute; left: 32px; top: 26px;
+    padding: 6px 12px; border-radius: 10px;
+    background: rgba(8, 12, 22, 0.54);
+    border: 1px solid rgba(255,255,255,0.14);
+    font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums;
+    color: #86efac; letter-spacing: 0.03em;
+    pointer-events: none;
+  }
+
+  /* =========================================================
+     DIRECTION A: FLOATING GLASS BLADE (Twin Detached Capsules)
+     ========================================================= */
+  .blade-dock {
+    position: absolute;
+    top: 24px;
+    right: 24px;
+    bottom: 24px;
+    display: flex;
+    align-items: stretch;
+    gap: 12px;
+    transition: transform 0.38s var(--spring), opacity 0.25s ease;
+  }
+  .blade-dock.closed {
+    transform: translateX(620px) scale(0.96);
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* Reopen Pill when panel is closed */
+  .reopen-fab {
+    position: absolute;
+    right: 28px;
+    top: 28px;
+    padding: 14px 20px;
+    border-radius: 999px;
+    background: rgba(18, 24, 38, 0.78);
+    backdrop-filter: blur(22px) saturate(180%);
+    border: 1px solid rgba(255, 255, 255, 0.26);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+    color: #f8fafc;
+    font-weight: 700;
+    font-size: 14px;
+    cursor: pointer;
+    display: none;
+    align-items: center;
+    gap: 10px;
+    transition: transform 0.2s var(--spring);
+  }
+  .reopen-fab.show { display: flex; }
+  .reopen-fab:hover { transform: scale(1.04); }
+
+  /* 1. Detached Floating Vertical Rail */
+  .nav-rail {
+    width: 78px;
+    border-radius: 30px;
+    background: var(--glass-rail);
+    backdrop-filter: blur(30px) saturate(190%);
+    -webkit-backdrop-filter: blur(30px) saturate(190%);
+    border: 1px solid var(--rim-outer);
+    box-shadow: var(--shadow-panel), inset 0 1px 0 var(--rim-specular), inset 1px 0 0 rgba(255,255,255,0.14);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 14px 9px;
+    gap: 8px;
+    position: relative;
+  }
+  .bumper-hint {
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+    background: var(--glass-pill);
+    border: 1px solid var(--rim-card);
+    border-radius: 999px;
+    padding: 3px 10px;
+    min-height: 22px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .rail-tabs {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: 100%;
+    position: relative;
+    margin: 4px 0;
+  }
+  .rail-indicator {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 68px;
+    border-radius: 20px;
+    background: var(--accent-container);
+    border: 1.5px solid var(--accent-border);
+    box-shadow: 0 6px 20px var(--accent-glow), inset 0 1px 0 rgba(255,255,255,0.38);
+    transition: transform 0.36s var(--spring);
+    pointer-events: none;
+  }
+  .rail-tab {
+    position: relative;
+    z-index: 1;
+    width: 100%;
+    height: 68px;
+    border: none;
+    background: transparent;
+    border-radius: 20px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: color 0.2s ease, transform 0.16s var(--spring);
+    padding: 4px;
+  }
+  .rail-tab:hover { color: var(--text-primary); }
+  .rail-tab:active { transform: scale(0.94); }
+  .rail-tab.active { color: var(--text-primary); }
+  .rail-tab svg { width: 22px; height: 22px; stroke-width: 2; }
+  .rail-tab span {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    line-height: 1.1;
+    text-align: center;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .rail-spacer { flex: 1; }
+
+  .rail-battery-pill {
+    width: 100%;
+    padding: 8px 4px;
+    border-radius: 18px;
+    background: var(--glass-card);
+    border: 1px solid var(--rim-card);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    font-variant-numeric: tabular-nums;
+  }
+  .rail-battery-pct { font-size: 14px; font-weight: 800; color: var(--ok); }
+  .rail-battery-w { font-size: 10px; font-weight: 700; color: var(--text-secondary); }
+
+  .rail-icon-btn {
+    width: 48px;
+    height: 48px;
+    border-radius: 18px;
+    border: 1px solid var(--rim-card);
+    background: var(--glass-pill);
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: all 0.2s var(--spring);
+  }
+  .rail-icon-btn:hover { background: var(--glass-pill-hover); transform: scale(1.05); }
+  .rail-icon-btn:active { transform: scale(0.93); }
+  .rail-icon-btn.danger { background: var(--danger-soft); border-color: rgba(255, 107, 122, 0.35); color: var(--danger); }
+  .rail-icon-btn.spin svg { animation: spin360 0.55s var(--smooth); }
+  @keyframes spin360 { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+
+  /* 2. Main Floating Glass Sheet */
+  .blade-sheet {
+    width: 486px;
+    border-radius: 32px;
+    background: var(--glass-shell);
+    backdrop-filter: blur(32px) saturate(195%);
+    -webkit-backdrop-filter: blur(32px) saturate(195%);
+    border: 1px solid var(--rim-outer);
+    box-shadow: var(--shadow-panel), inset 0 1px 0 var(--rim-specular), inset 1px 0 0 rgba(255,255,255,0.14);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    position: relative;
+  }
+
+  /* Specular liquid highlight sheen on top-left edge */
+  .blade-sheet::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 32px;
+    background: radial-gradient(ellipse 90% 35% at 25% 0%, rgba(255, 255, 255, 0.14) 0%, transparent 60%);
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .blade-header {
+    position: relative;
+    z-index: 2;
+    padding: 18px 20px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .theme-light .blade-header { border-bottom-color: rgba(15, 23, 42, 0.08); }
+
+  .header-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .brand-group { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+  .brand-title { font-size: 22px; font-weight: 800; letter-spacing: -0.02em; color: var(--text-primary); }
+  .tab-heading { font-size: 14px; font-weight: 700; color: var(--accent-bright); }
+
+  .daemon-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    background: var(--ok-soft);
+    border: 1px solid rgba(91, 227, 151, 0.34);
+    color: var(--ok);
+    font-size: 12px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .daemon-dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--ok);
+    box-shadow: 0 0 8px var(--ok);
+  }
+
+  .telemetry-strip {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .tele-chip {
+    padding: 6px 8px;
+    border-radius: 14px;
+    background: var(--glass-card);
+    border: 1px solid var(--rim-card);
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+  .tele-k { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tele-v { font-size: 13px; font-weight: 800; color: var(--text-primary); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Scroll Viewport with soft edge fade & subtle scrollbar */
+  .scroll-wrap {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    z-index: 1;
+  }
+  .scroll-body {
+    height: 100%;
+    overflow-y: auto;
+    scroll-behavior: smooth;
+    padding: 14px 18px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overscroll-behavior: contain;
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0px, black 14px, black calc(100% - 18px), transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0px, black 14px, black calc(100% - 18px), transparent 100%);
+  }
+  .scroll-body::-webkit-scrollbar { width: 5px; }
+  .scroll-body::-webkit-scrollbar-track { background: transparent; margin: 14px 0; }
+  .scroll-body::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.22);
+    border-radius: 999px;
+  }
+  .theme-light .scroll-body::-webkit-scrollbar-thumb { background: rgba(15, 23, 42, 0.20); }
+
+  .tab-enter {
+    animation: tabSlideIn 0.28s var(--smooth);
+  }
+  @keyframes tabSlideIn {
+    from { opacity: 0; transform: translateY(10px) scale(0.99); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+
+  /* =========================================================
+     EXPRESSIVE LIQUID CARDS & CONTROLS
+     ========================================================= */
+  .card {
+    position: relative;
+    border-radius: 22px;
+    padding: 13px 15px;
+    background: var(--glass-card);
+    border: 1.5px solid var(--rim-card);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    transition: background 0.2s ease, border-color 0.22s ease, transform 0.26s var(--spring), box-shadow 0.24s ease;
+    cursor: pointer;
+  }
+  .card:hover { background: var(--glass-card-hover); }
+  .card.focused {
+    background: var(--glass-card-focus);
+    border-color: var(--accent-border);
+    box-shadow: 0 0 0 2px var(--accent-soft), 0 10px 26px -6px var(--accent-glow), inset 0 1px 0 rgba(255, 255, 255, 0.34);
+    transform: translateY(-1px);
+  }
+  .card.focused::after {
+    content: "";
+    position: absolute;
+    left: -1px;
+    top: 14px;
+    bottom: 14px;
+    width: 4px;
+    border-radius: 999px;
+    background: var(--accent-bright);
+    box-shadow: 0 0 12px var(--accent);
+  }
+
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .card-label-group { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
+  .card-icon {
+    width: 30px; height: 30px; border-radius: 10px;
+    background: var(--glass-pill);
+    display: flex; align-items: center; justify-content: center;
+    color: var(--accent-bright);
+    flex-shrink: 0;
+  }
+  .card-icon svg { width: 17px; height: 17px; }
+  .card-title { font-size: 14.5px; font-weight: 700; color: var(--text-primary); line-height: 1.25; }
+  .card-sub { font-size: 12px; font-weight: 500; color: var(--text-secondary); line-height: 1.3; }
+  .card-value {
+    font-size: 15px; font-weight: 800; color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .card-value.hero { font-size: 22px; color: var(--accent-bright); }
+  .card-value.ok { color: var(--ok); }
+  .card-value.muted { font-size: 12.5px; font-weight: 700; color: var(--text-secondary); }
+
+  /* Inline toggle row */
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 44px;
+  }
+  .m3-switch {
+    position: relative;
+    width: 58px;
+    height: 34px;
+    border-radius: 999px;
+    background: var(--glass-track);
+    border: 1.5px solid var(--rim-card);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.24s var(--smooth), border-color 0.24s ease;
+    padding: 0;
+  }
+  .m3-switch::before {
+    content: "";
+    position: absolute;
+    top: 4px;
+    left: 4px;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background: var(--text-secondary);
+    box-shadow: 0 2px 6px rgba(0,0,0,0.28);
+    transition: transform 0.34s var(--spring), background 0.22s ease, width 0.2s ease;
+  }
+  .m3-switch.on {
+    background: var(--accent);
+    border-color: var(--accent-bright);
+    box-shadow: 0 0 16px var(--accent-glow);
+  }
+  .m3-switch.on::before {
+    transform: translateX(24px);
+    background: var(--on-accent);
+  }
+  .m3-switch:active::before { width: 28px; }
+
+  /* Chunky Liquid Fill Slider (>= 44px touch target!) */
+  .slider-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .liquid-slider {
+    min-height: 44px;
+    position: relative;
+    flex: 1;
+    height: 44px;
+    border-radius: 16px;
+    background: var(--glass-track);
+    border: 1px solid var(--rim-card);
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    cursor: ew-resize;
+    touch-action: none;
+  }
+  .liquid-fill {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    background: linear-gradient(90deg, var(--accent-container), var(--accent));
+    border-radius: 15px;
+    transition: width 0.08s linear;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.4);
+  }
+  .liquid-thumb {
+    position: absolute;
+    top: 50%;
+    width: 6px;
+    height: 22px;
+    border-radius: 999px;
+    background: #fff;
+    box-shadow: 0 0 10px rgba(0,0,0,0.35);
+    transform: translate(-10px, -50%);
+    pointer-events: none;
+  }
+  .liquid-slider input[type="range"] {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    cursor: ew-resize;
+    margin: 0;
+  }
+
+  /* Pill Buttons (>= 44px height) */
+  .pill-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .pill-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .pill-grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .pill-btn {
+    min-height: 44px;
+    padding: 8px 12px;
+    border-radius: 15px;
+    border: 1.5px solid var(--rim-card);
+    background: var(--glass-pill);
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 700;
+    line-height: 1.2;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    text-align: center;
+    flex: 1 1 auto;
+    transition: all 0.2s var(--spring);
+  }
+  .pill-btn:hover { background: var(--glass-pill-hover); }
+  .pill-btn:active { transform: scale(0.96); }
+  .pill-btn.selected {
+    background: var(--accent-container);
+    border-color: var(--accent-border);
+    color: var(--text-primary);
+    box-shadow: 0 4px 14px var(--accent-glow), inset 0 1px 0 rgba(255,255,255,0.34);
+  }
+  .pill-btn.primary {
+    background: var(--accent);
+    border-color: var(--accent-bright);
+    color: var(--on-accent);
+    box-shadow: 0 6px 18px var(--accent-glow);
+  }
+  .pill-btn.danger {
+    background: var(--danger-soft);
+    border-color: rgba(255, 107, 122, 0.45);
+    color: var(--danger);
+  }
+  .pill-btn.active-ring {
+    box-shadow: 0 0 0 2px var(--ok), inset 0 1px 0 rgba(255,255,255,0.3);
+  }
+  .pill-btn.step-btn {
+    flex: 0 0 48px;
+    min-width: 48px;
+    padding: 0;
+    font-size: 16px;
+    font-weight: 800;
+  }
+  .pill-btn.step-wide {
+    flex: 0 0 60px;
+    min-width: 60px;
+    padding: 0 6px;
+    font-size: 12.5px;
+  }
+  .pill-btn.disabled { opacity: 0.42; pointer-events: none; }
+
+  .swatch-dot {
+    width: 14px; height: 14px; border-radius: 50%;
+    border: 1.5px solid rgba(255,255,255,0.65);
+    flex-shrink: 0;
+  }
+
+  /* Sub-limit cards inside expanded TDP */
+  .sub-card {
+    border-radius: 16px;
+    padding: 10px 12px;
+    background: rgba(0, 0, 0, 0.14);
+    border: 1.5px solid transparent;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    transition: all 0.2s ease;
+  }
+  .theme-light .sub-card { background: rgba(15, 23, 42, 0.05); }
+  .sub-card.focused {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+
+  /* Fan curve 8-point grid + mini SVG curve */
+  .fan-svg {
+    width: 100%;
+    height: 74px;
+    border-radius: 14px;
+    background: rgba(0,0,0,0.16);
+    border: 1px solid var(--rim-card);
+    display: block;
+  }
+  .theme-light .fan-svg { background: rgba(15, 23, 42, 0.05); }
+  .fan-points-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .fan-chip {
+    min-height: 46px;
+    border-radius: 13px;
+    border: 1.5px solid var(--rim-card);
+    background: var(--glass-pill);
+    color: var(--text-primary);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 1px;
+    cursor: pointer;
+    transition: all 0.18s var(--spring);
+    font-variant-numeric: tabular-nums;
+  }
+  .fan-chip small { font-size: 10.5px; color: var(--text-secondary); font-weight: 600; }
+  .fan-chip strong { font-size: 13px; font-weight: 800; }
+  .fan-chip.selected {
+    background: var(--accent-container);
+    border-color: var(--accent-border);
+    box-shadow: 0 4px 12px var(--accent-glow);
+  }
+
+  /* Banners & Confirmations */
+  .banner {
+    padding: 10px 13px;
+    border-radius: 15px;
+    font-size: 12.5px;
+    font-weight: 600;
+    line-height: 1.35;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .banner.warn { background: var(--warn-soft); border: 1px solid rgba(255, 190, 92, 0.45); color: var(--text-primary); }
+  .banner.danger { background: var(--danger-soft); border: 1px solid rgba(255, 107, 122, 0.45); color: var(--text-primary); }
+
+  /* Telemetry 2x2 Grid (System Tab) */
+  .metric-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .metric-tile {
+    padding: 11px 12px;
+    border-radius: 16px;
+    background: var(--glass-pill);
+    border: 1px solid var(--rim-card);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .metric-tile .mk { font-size: 11.5px; font-weight: 600; color: var(--text-secondary); }
+  .metric-tile .mv { font-size: 15px; font-weight: 800; color: var(--text-primary); font-variant-numeric: tabular-nums; line-height: 1.25; }
+
+  /* Footer */
+  .blade-footer {
+    position: relative;
+    z-index: 2;
+    padding: 10px 18px 13px;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+  .theme-light .blade-footer { border-top-color: rgba(15, 23, 42, 0.08); }
+  .gamepad-badge {
+    display: inline-flex; align-items: center; gap: 6px; font-weight: 700; color: var(--ok);
+  }
+  .toast {
+    position: absolute;
+    left: 24px;
+    top: 24px;
+    padding: 10px 16px;
+    border-radius: 999px;
+    background: rgba(15, 22, 36, 0.84);
+    backdrop-filter: blur(20px);
+    border: 1px solid var(--accent-border);
+    color: #f8fafc;
+    font-size: 13px;
+    font-weight: 700;
+    box-shadow: 0 12px 30px rgba(0,0,0,0.45);
+    opacity: 0;
+    transform: translateY(-10px);
+    transition: all 0.25s var(--spring);
+    pointer-events: none;
+    z-index: 20;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+
+<div class="preview-bar">
+  <div class="preview-title">
+    <span class="preview-tag">Draft A</span>
+    <span>Floating Glass Blade — Twin Right Capsule + Vertical Icon Rail</span>
+  </div>
+  <div class="preview-controls">
+    <div class="seed-dots" id="seedDots" title="Material You Accent Seed">
+      <button class="seed-dot active" style="background:#4b9bff" data-h="214" data-s="92%" data-l="64%" aria-label="Cobalt"></button>
+      <button class="seed-dot" style="background:#38d996" data-h="154" data-s="74%" data-l="54%" aria-label="Mint"></button>
+      <button class="seed-dot" style="background:#b07aff" data-h="266" data-s="92%" data-l="72%" aria-label="Amethyst"></button>
+      <button class="seed-dot" style="background:#ff7a90" data-h="350" data-s="94%" data-l="69%" aria-label="Coral"></button>
+      <button class="seed-dot" style="background:#ffb547" data-h="36" data-s="96%" data-l="62%" aria-label="Amber"></button>
+    </div>
+    <button class="preview-btn" id="themeToggle">Light Glass</button>
+    <button class="preview-btn" id="i18nToggle">+40% Text Test</button>
+    <span class="preview-keys"><kbd>↑</kbd><kbd>↓</kbd> Select · <kbd>←</kbd><kbd>→</kbd> Adjust · <kbd>Enter</kbd> A · <kbd>Q</kbd>/<kbd>E</kbd> LB/RB · <kbd>Esc</kbd> B</span>
+  </div>
+</div>
+
+<div class="stage-outer" id="stageOuter">
+  <div class="stage" id="stage">
+    <!-- Colorful CSS Game Scene -->
+    <div class="game-scene">
+      <div class="scene-aurora"></div>
+      <div class="scene-sun"></div>
+      <div class="scene-orb o1"></div>
+      <div class="scene-orb o2"></div>
+      <div class="scene-orb o3"></div>
+      <div class="scene-orb o4"></div>
+      <div class="scene-mountain-far"></div>
+      <div class="scene-crystal"></div>
+      <div class="scene-mountain-near"></div>
+      <div class="scene-lake"></div>
+      <div class="game-fps-pill" id="hudFps">FPS 92 · 18.4W · 64°C</div>
+      <div class="game-hud">
+        <div class="hud-bar-wrap"><span class="hud-label">HP</span><div class="hud-bar"><div class="hud-fill-hp"></div></div></div>
+        <div class="hud-bar-wrap"><span class="hud-label">MP</span><div class="hud-bar"><div class="hud-fill-mp"></div></div></div>
+      </div>
+    </div>
+
+    <div class="toast" id="toast"></div>
+
+    <button class="reopen-fab" id="reopenBtn">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="3" y="3" width="18" height="18" rx="5"/><path d="M9 12h6M12 9v6"/></svg>
+      <span>Open DeckPanel (Armoury Crate)</span>
+    </button>
+
+    <!-- DIRECTION A: FLOATING TWIN CAPSULES -->
+    <div class="blade-dock" id="panelRoot">
+      <!-- Floating Vertical Nav Rail -->
+      <nav class="nav-rail" aria-label="DeckPanel Tabs">
+        <div class="bumper-hint">LB</div>
+        <div class="rail-tabs">
+          <div class="rail-indicator" id="railIndicator"></div>
+          <button class="rail-tab active" data-tab="quick" id="tabBtnQuick">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M13 2 3 14h8l-1 8 10-12h-8l1-8z" stroke-linejoin="round"/></svg>
+            <span data-i18n="tabQuick">Quick</span>
+          </button>
+          <button class="rail-tab" data-tab="performance" id="tabBtnPerf">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 3a9 9 0 1 0 9 9" stroke-linecap="round"/><path d="M12 12 19 5"/><circle cx="12" cy="12" r="2"/></svg>
+            <span data-i18n="tabPerf">Perf</span>
+          </button>
+          <button class="rail-tab" data-tab="system" id="tabBtnSys">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+            <span data-i18n="tabSys">System</span>
+          </button>
+        </div>
+        <div class="bumper-hint">RB</div>
+
+        <div class="rail-spacer"></div>
+
+        <div class="rail-battery-pill" title="Battery & APU Power">
+          <span class="rail-battery-pct" id="railBat">74%</span>
+          <span class="rail-battery-w" id="railWatts">18.4W</span>
+        </div>
+
+        <button class="rail-icon-btn" id="refreshBtn" title="Refresh state" aria-label="Refresh">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+        </button>
+        <button class="rail-icon-btn danger" id="closeBtn" title="Close panel" aria-label="Close">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </nav>
+
+      <!-- Main Floating Glass Content Capsule -->
+      <section class="blade-sheet" aria-label="DeckPanel Controls">
+        <header class="blade-header">
+          <div class="header-top">
+            <div class="brand-group">
+              <h1 class="brand-title">DeckPanel</h1>
+              <span class="tab-heading" id="tabHeading">Quick</span>
+            </div>
+            <div class="daemon-pill">
+              <span class="daemon-dot"></span>
+              <span id="daemonLabel">Daemon running</span>
+            </div>
+          </div>
+          <div class="telemetry-strip">
+            <div class="tele-chip"><span class="tele-k" data-i18n="bat">Battery</span><span class="tele-v" id="sumBat">74% · 2h 15m</span></div>
+            <div class="tele-chip"><span class="tele-k" data-i18n="pwr">Power</span><span class="tele-v" id="sumWatts">18.4 W</span></div>
+            <div class="tele-chip"><span class="tele-k" data-i18n="temp">Temp</span><span class="tele-v" id="sumTemp">64 °C</span></div>
+            <div class="tele-chip"><span class="tele-k" data-i18n="fans">Fans</span><span class="tele-v" id="sumFan">3200/3150</span></div>
+          </div>
+        </header>
+
+        <div class="scroll-wrap">
+          <div class="scroll-body" id="scrollBody"></div>
+        </div>
+
+        <footer class="blade-footer">
+          <span class="gamepad-badge">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="2" y="6" width="20" height="12" rx="6"/><path d="M6 12h4M8 10v4M15 11h.01M18 13h.01"/></svg>
+            <span id="gamepadText">Gamepad: Ready</span>
+          </span>
+          <span id="footerHint">LB/RB Tabs · ↑↓ Select · ←→ Adjust · A Confirm · B Close</span>
+        </footer>
+      </section>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  // Responsive 1280x720 scaling
+  const stageOuter = document.getElementById('stageOuter');
+  const stage = document.getElementById('stage');
+  function fitStage() {
+    const w = stageOuter.clientWidth;
+    const scale = w / 1280;
+    stage.style.transform = `scale(${scale})`;
+    stageOuter.style.height = `${720 * scale}px`;
+  }
+  new ResizeObserver(fitStage).observe(stageOuter);
+  fitStage();
+
+  // Localization +40% test dictionary
+  const STRINGS = {
+    en: {
+      tabQuick: 'Quick', tabPerf: 'Performance', tabSys: 'System',
+      railQuick: 'Quick', railPerf: 'Perf', railSys: 'System',
+      daemonOn: 'Daemon running',
+      bat: 'Battery', pwr: 'Power', temp: 'Temp', fans: 'Fans',
+      brightness: 'Brightness', volume: 'Volume', mute: 'Mute', unmute: 'Unmute', muted: 'Muted',
+      audioOut: 'Audio Output', mic: 'Microphone', micOn: 'Active', micMuted: 'Muted',
+      refreshRate: 'Refresh Rate', vrr: 'VRR', vrrOff: 'Off', vrrAuto: 'Auto', vrrAlways: 'Always',
+      rotation: 'Screen Rotation', rotNormal: 'Landscape', rotLeft: 'Left', rotInv: 'Inverted', rotRight: 'Right',
+      rotConfirmTitle: 'Keep new orientation?', rotConfirmSub: 'Reverts automatically in 10s unless confirmed', confirm: 'Confirm',
+      wifi: 'Wi-Fi', bluetooth: 'Bluetooth', on: 'On', off: 'Off',
+      inputMode: 'Controller Mode', gamepad: 'Gamepad', mouseKeys: 'Mouse & Keys',
+      inputNote: 'Armoury Crate button still opens panel',
+      mangohud: 'MangoHud', visible: 'Visible', hidden: 'Hidden',
+      mangoNote: 'Applies only to games launched with MangoHud',
+      tools: 'Tools', vkbd: 'Virtual Keyboard', screenshot: 'Screenshot',
+      presets: 'Presets', tdp: 'TDP', expandTdp: 'Show SPL / SPPT / FPPT', collapseTdp: 'Hide SPL / SPPT / FPPT',
+      profile: 'Power Profile', profLow: 'Low Power', profBal: 'Balanced', profPerf: 'Performance',
+      cpuBoost: 'CPU Boost', gpuClock: 'GPU Clock Lock', auto: 'Auto', lock: 'Lock',
+      fanMode: 'Fan Curve', fanQuiet: 'Quiet', fanCool: 'Cool', fanCustom: 'Custom',
+      fanCurveTitle: 'Custom 8-Point Curve', fanHintIdle: 'Press A to edit point', fanHintEdit: 'Editing point · B to exit',
+      savePresetSub: 'Selected preset:', savePresetBtn: 'Save to this preset',
+      addPreset: 'Add Preset', delPreset: 'Delete Preset', delConfirm: 'Tap again to delete',
+      chargeLimit: 'Charge Limit',
+      acPolicy: 'Auto-switch preset by power source', onAc: 'On AC Power', onBat: 'On Battery',
+      acPreset: 'On AC Power', batPreset: 'On Battery', noChange: 'No change',
+      screenPref: 'Panel Display', nextOpen: 'applies next open', scrHandheld: 'Handheld', scrActive: 'Active',
+      rgb: 'RGB Lighting', rgbEffect: 'Lighting Effect', rgbColor: 'RGB Color', rgbBright: 'RGB Brightness',
+      effStatic: 'Static', effBreath: 'Breathing', effRainbow: 'Rainbow', effBattery: 'Battery %',
+      rgbBatNote: 'Green > 50% · Yellow 21–50% · Red ≤ 20%',
+      cWhite: 'White', cRed: 'Red', cGreen: 'Green', cBlue: 'Blue', cPurple: 'Purple', cYellow: 'Yellow',
+      bootSound: 'Boot Sound', mcuSave: 'MCU Power Save',
+      power: 'Power', sleep: 'Sleep', restart: 'Restart', shutdown: 'Shut Down',
+      powerAgain: 'Press again to confirm:',
+      telemetry: 'Telemetry', updates1s: 'Updates 1s', apuPower: 'APU Power', temperature: 'Temperature',
+      gamepadReady: 'Gamepad: Ready',
+      footerHint: 'LB/RB Tabs · ↑↓ Select · ←→ Adjust · A Confirm · B Close'
+    },
+    long: {
+      tabQuick: 'Quick Settings & Audio', tabPerf: 'Performance Tuning', tabSys: 'System & Hardware',
+      railQuick: 'Quick', railPerf: 'Tuning', railSys: 'System',
+      daemonOn: 'Background service active',
+      bat: 'Battery', pwr: 'APU Draw', temp: 'Thermal', fans: 'Cooling',
+      brightness: 'Display Backlight Brightness', volume: 'Master Speaker Volume', mute: 'Mute Audio', unmute: 'Unmute Audio', muted: 'Audio Muted',
+      audioOut: 'Active Audio Output Device', mic: 'Built-in Microphone Input', micOn: 'Capturing audio', micMuted: 'Microphone muted',
+      refreshRate: 'Display Refresh Rate', vrr: 'Variable Refresh Rate (VRR)', vrrOff: 'Disabled', vrrAuto: 'Automatic', vrrAlways: 'Always On',
+      rotation: 'Display Screen Orientation', rotNormal: 'Landscape 0°', rotLeft: 'Portrait Left', rotInv: 'Inverted 180°', rotRight: 'Portrait Right',
+      rotConfirmTitle: 'Confirm new display orientation?', rotConfirmSub: 'Automatically restores previous rotation in 10 seconds', confirm: 'Keep Orientation',
+      wifi: 'Wireless Network (Wi-Fi)', bluetooth: 'Bluetooth Peripherals', on: 'Enabled', off: 'Disabled',
+      inputMode: 'Handheld Controller Mode', gamepad: 'Gamepad Mode', mouseKeys: 'Desktop Mouse & Keys',
+      inputNote: 'Armoury Crate hardware button still opens DeckPanel',
+      mangohud: 'MangoHud Performance Overlay', visible: 'Overlay Visible', hidden: 'Overlay Hidden',
+      mangoNote: 'Applies only to games started with MangoHud enabled',
+      tools: 'Quick System Utilities', vkbd: 'On-Screen Keyboard', screenshot: 'Capture Screenshot',
+      presets: 'Saved Power Presets', tdp: 'Thermal Design Power (TDP)', expandTdp: 'Expand SPL / SPPT / FPPT Limits', collapseTdp: 'Collapse SPL / SPPT / FPPT Limits',
+      profile: 'Platform Power Profile', profLow: 'Power Saver', profBal: 'Balanced Mode', profPerf: 'Max Performance',
+      cpuBoost: 'Processor Turbo CPU Boost', gpuClock: 'Graphics Clock Frequency Lock', auto: 'Automatic', lock: 'Manual Lock',
+      fanMode: 'Thermal Cooling Fan Curve', fanQuiet: 'Whisper Quiet', fanCool: 'Maximum Cool', fanCustom: 'Custom Curve',
+      fanCurveTitle: 'Custom 8-Point Thermal Curve', fanHintIdle: 'Press A to adjust speed', fanHintEdit: 'Adjusting speed · Press B to finish',
+      savePresetSub: 'Currently selected preset:', savePresetBtn: 'Overwrite Selected Preset',
+      addPreset: 'Create New Preset', delPreset: 'Remove Preset', delConfirm: 'Confirm Removal Now',
+      chargeLimit: 'Battery Care Charge Limit',
+      acPolicy: 'Automatically switch preset by power source', onAc: 'Connected to AC Adapter', onBat: 'Running on Battery',
+      acPreset: 'Preset when plugged in', batPreset: 'Preset on battery power', noChange: 'Do not change',
+      screenPref: 'Target Overlay Display', nextOpen: 'takes effect next open', scrHandheld: 'Built-in Screen', scrActive: 'Active Display',
+      rgb: 'Thumbstick Ring RGB Lighting', rgbEffect: 'RGB Lighting Animation', rgbColor: 'Thumbstick Ring Color', rgbBright: 'RGB LED Brightness',
+      effStatic: 'Static Color', effBreath: 'Breathing Pulse', effRainbow: 'Rainbow Cycle', effBattery: 'Battery Level',
+      rgbBatNote: 'Green above 50% · Yellow 21–50% · Red at or below 20%',
+      cWhite: 'Pure White', cRed: 'Crimson Red', cGreen: 'Emerald Green', cBlue: 'Cobalt Blue', cPurple: 'Violet Purple', cYellow: 'Amber Yellow',
+      bootSound: 'Firmware Startup Boot Sound', mcuSave: 'Controller MCU Power Saving',
+      power: 'Device Power Controls', sleep: 'Suspend Sleep', restart: 'Restart Device', shutdown: 'Power Off Now',
+      powerAgain: 'Press action again to execute:',
+      telemetry: 'Live Hardware Telemetry', updates1s: 'Refreshes 1/sec', apuPower: 'APU Package Power', temperature: 'Package Temperature',
+      gamepadReady: 'Controller Input: Ready',
+      footerHint: 'LB/RB Switch Tabs · ↑↓ Move · ←→ Adjust · A Confirm · B Close'
+    }
+  };
+
+  let longMode = false;
+  const t = (k) => STRINGS[longMode ? 'long' : 'en'][k] || k;
+
+  // Real DeckPanel state
+  const state = {
+    tab: 'quick',
+    selectedRow: 0,
+    closed: false,
+    brightness: 78,
+    volume: 64,
+    volumeMuted: false,
+    audioOutputs: ['ROG Ally Built-in Speakers', 'WH-1000XM5 (Bluetooth)', 'External Monitor HDMI-A-1'],
+    audioIndex: 0,
+    micMuted: false,
+    refreshRate: 120,
+    vrr: 'auto', // off | auto | always
+    rotation: 'normal', // normal | left | inverted | right
+    rotationPending: false,
+    rotationTimer: null,
+    wifi: true,
+    bluetooth: true,
+    inputMouseMode: false,
+    mangohudVisible: true,
+    toolSelected: 0,
+
+    presets: [
+      { name: 'Silent', spl: 10, sppt: 15, fppt: 15, profile: 'low-power' },
+      { name: 'Balanced', spl: 15, sppt: 20, fppt: 25, profile: 'balanced' },
+      { name: 'Turbo', spl: 25, sppt: 30, fppt: 35, profile: 'performance' },
+      { name: 'Docked', spl: 30, sppt: 35, fppt: 43, profile: 'performance' }
+    ],
+    activePreset: 'Balanced',
+    selectedPreset: 1,
+    tdpExpanded: false,
+    watts: { spl: 15, sppt: 20, fppt: 25 },
+    profile: 'balanced',
+    cpuBoost: true,
+    gpuManual: false,
+    gpuClockMhz: 1800,
+    fanMode: 'auto', // auto | quiet | cool | custom
+    fanCustom: [[35,10],[45,18],[55,28],[65,42],[75,58],[80,72],[85,85],[90,100]],
+    fanSelectedPoint: 3,
+    fanEditing: false,
+    confirmDelete: false,
+    presetActionSelected: 0,
+
+    chargeLimit: 80,
+    acEnabled: true,
+    acOn: 0, // 0 battery, 1 AC
+    acPreset: 'Turbo',
+    batteryPreset: 'Balanced',
+    screen: 'handheld', // handheld | active | DP-1
+    rgbEnabled: true,
+    rgbEffect: 0, // 0 static, 1 breathing, 2 rainbow, 3 battery
+    rgbColor: '#4b9bff',
+    rgbBrightness: 65,
+    bootSound: false,
+    mcuPowersave: true,
+    powerChoice: 'sleep', // sleep | restart | shutdown
+    powerConfirm: null,
+    powerTimer: null,
+
+    telemetry: { bat: 74, time: '2h 15m', watts: 18.4, temp: 64, fan1: 3200, fan2: 3150 }
+  };
+
+  const RGB_COLORS = [
+    { hex: '#ffffff', key: 'cWhite' },
+    { hex: '#ff3b30', key: 'cRed' },
+    { hex: '#22c55e', key: 'cGreen' },
+    { hex: '#3b82f6', key: 'cBlue' },
+    { hex: '#a855f7', key: 'cPurple' },
+    { hex: '#ff9500', key: 'cYellow' }
+  ];
+
+  function fanFloor(temp) {
+    if (temp >= 95) return 100;
+    if (temp >= 90) return 80;
+    if (temp >= 80) return 55;
+    if (temp >= 70) return 30;
+    return 10;
+  }
+
+  function setFanPoint(idx, pct) {
+    const pts = state.fanCustom.map(p => [...p]);
+    pts[idx][1] = Math.max(fanFloor(pts[idx][0]), Math.min(100, Math.round(pct / 5) * 5));
+    // Keep non-decreasing & final point 100%
+    for (let i = idx + 1; i < 8; i++) pts[i][1] = Math.max(pts[i][1], pts[i - 1][1]);
+    for (let i = idx - 1; i >= 0; i--) pts[i][1] = Math.min(pts[i][1], pts[i + 1][1]);
+    for (let i = 0; i < 8; i++) pts[i][1] = Math.max(pts[i][1], fanFloor(pts[i][0]));
+    pts[7][1] = 100;
+    state.fanCustom = pts;
+  }
+
+  function rowList() {
+    if (state.tab === 'quick') {
+      const r = ['Brightness','Volume','AudioOutput','MicMute','RefreshRate','Vrr','Rotation'];
+      if (state.rotationPending) r.push('RotationConfirm');
+      r.push('Wifi','Bluetooth','InputMode','MangoHud','Tools');
+      return r;
+    }
+    if (state.tab === 'performance') {
+      const r = ['Preset','Tdp'];
+      if (state.tdpExpanded) r.push('Spl','Sppt','Fppt');
+      r.push('Profile','CpuBoost','GpuClock');
+      if (state.gpuManual) r.push('GpuClockValue');
+      r.push('FanMode');
+      if (state.fanMode === 'custom') r.push('FanCurve');
+      r.push('SavePreset','PresetActions');
+      return r;
+    }
+    const r = ['Charge','AcPolicy','AcPreset','BatteryPreset','Screen','Rgb','RgbEffect'];
+    if (state.rgbEffect === 0 || state.rgbEffect === 1) r.push('RgbColor');
+    r.push('RgbBrightness','BootSound','McuPowersave','Power');
+    return r;
+  }
+
+  function currentRow() {
+    const rows = rowList();
+    state.selectedRow = Math.max(0, Math.min(state.selectedRow, rows.length - 1));
+    return rows[state.selectedRow];
+  }
+
+  function focusRow(name) {
+    const idx = rowList().indexOf(name);
+    if (idx !== -1) state.selectedRow = idx;
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+  }
+
+  function selectTab(tab) {
+    if (state.tab === tab) return;
+    state.tab = tab;
+    state.selectedRow = 0;
+    state.fanEditing = false;
+    state.confirmDelete = false;
+    render(true);
+    document.getElementById('scrollBody').scrollTop = 0;
+  }
+
+  function setRotation(rot) {
+    if (state.rotation === rot) return;
+    state.rotation = rot;
+    state.rotationPending = true;
+    clearTimeout(state.rotationTimer);
+    state.rotationTimer = setTimeout(() => {
+      if (state.rotationPending) {
+        state.rotation = 'normal';
+        state.rotationPending = false;
+        showToast('Rotation reverted after 10s');
+        render();
+      }
+    }, 10000);
+    focusRow('RotationConfirm');
+    render();
+  }
+
+  function applyPreset(idx) {
+    const p = state.presets[idx];
+    if (!p) return;
+    state.selectedPreset = idx;
+    state.activePreset = p.name;
+    state.watts = { spl: p.spl, sppt: p.sppt, fppt: p.fppt };
+    state.profile = p.profile;
+    state.confirmDelete = false;
+    showToast(`Applied preset: ${p.name} (${p.spl} W)`);
+    render();
+  }
+
+  function triggerPower(choice) {
+    state.powerChoice = choice;
+    if (state.powerConfirm === choice) {
+      clearTimeout(state.powerTimer);
+      state.powerConfirm = null;
+      showToast(`Executing power action: ${t(choice)}`);
+      render();
+      return;
+    }
+    state.powerConfirm = choice;
+    clearTimeout(state.powerTimer);
+    state.powerTimer = setTimeout(() => {
+      state.powerConfirm = null;
+      render();
+    }, 5000);
+    render();
+  }
+
+  // Icons
+  const IC = {
+    sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>',
+    vol: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>',
+    spkr: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="2" width="16" height="20" rx="3"/><circle cx="12" cy="14" r="4"/><circle cx="12" cy="6" r="1"/></svg>',
+    mic: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 19v3"/></svg>',
+    hz: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg>',
+    rot: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>',
+    wifi: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.55a11 11 0 0 1 14.08 0M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01"/></svg>',
+    bt: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m7 7 10 10-5 5V2l5 5L7 17"/></svg>',
+    pad: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="6" width="20" height="12" rx="6"/><path d="M6 12h4M8 10v4M15 11h.01M18 13h.01"/></svg>',
+    hud: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="m7 14 4-4 4 3 5-6"/></svg>',
+    tool: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 9h.01M11 9h.01M15 9h.01M7 13h10"/></svg>',
+    bolt: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 3 14h8l-1 8 10-12h-8l1-8z"/></svg>',
+    cpu: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 1v5M15 1v5M9 18v5M15 18v5M1 9h5M1 15h5M18 9h5M18 15h5"/></svg>',
+    fan: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="2"/><path d="M12 10c0-4 3-7 6-5s-2 7-4 7M14 12c4 0 7 3 5 6s-7-2-7-4M12 14c0 4-3 7-6 5s2-7 4-7M10 12c-4 0-7-3-5-6s7 2 7 4"/></svg>',
+    bat: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="7" width="18" height="10" rx="2"/><path d="M22 11v2M6 10v4M10 10v4"/></svg>',
+    rgb: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/></svg>',
+    pwr: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v10M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>'
+  };
+
+  function liquidSliderHtml(id, min, max, val, step = 1) {
+    const pct = ((val - min) / (max - min)) * 100;
+    return `
+      <div class="liquid-slider">
+        <div class="liquid-fill" style="width:${pct}%"></div>
+        <div class="liquid-thumb" style="left:${Math.max(4, pct)}%"></div>
+        <input type="range" data-slider="${id}" min="${min}" max="${max}" step="${step}" value="${val}">
+      </div>
+    `;
+  }
+
+  function renderFanSvg() {
+    const pts = state.fanCustom;
+    const coords = pts.map(([temp, pct], i) => {
+      const x = 18 + (i / 7) * 412;
+      const y = 64 - (pct / 100) * 52;
+      return { x, y, temp, pct, i };
+    });
+    const poly = coords.map(c => `${c.x},${c.y}`).join(' ');
+    const area = `18,64 ${poly} 430,64`;
+    const dots = coords.map(c => `
+      <circle cx="${c.x}" cy="${c.y}" r="${c.i === state.fanSelectedPoint ? 6 : 3.5}"
+        fill="${c.i === state.fanSelectedPoint ? 'var(--accent-bright)' : '#fff'}"
+        stroke="rgba(0,0,0,0.4)" stroke-width="1.5" />
+    `).join('');
+    return `
+      <svg class="fan-svg" viewBox="0 0 448 74" preserveAspectRatio="none">
+        <defs>
+          <linearGradient id="fanFillA" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.45"/>
+            <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02"/>
+          </linearGradient>
+        </defs>
+        <polygon points="${area}" fill="url(#fanFillA)"/>
+        <polyline points="${poly}" fill="none" stroke="var(--accent-bright)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+        ${dots}
+      </svg>
+    `;
+  }
+
+  function render(animateTab = false) {
+    // Sync header & rail labels
+    document.querySelector('[data-i18n="tabQuick"]').textContent = t('railQuick');
+    document.querySelector('[data-i18n="tabPerf"]').textContent = t('railPerf');
+    document.querySelector('[data-i18n="tabSys"]').textContent = t('railSys');
+    document.getElementById('tabHeading').textContent = state.tab === 'quick' ? t('tabQuick') : state.tab === 'performance' ? t('tabPerf') : t('tabSys');
+    document.getElementById('daemonLabel').textContent = t('daemonOn');
+    document.getElementById('gamepadText').textContent = t('gamepadReady');
+    document.getElementById('footerHint').textContent = t('footerHint');
+    document.querySelector('[data-i18n="bat"]').textContent = t('bat');
+    document.querySelector('[data-i18n="pwr"]').textContent = t('pwr');
+    document.querySelector('[data-i18n="temp"]').textContent = t('temp');
+    document.querySelector('[data-i18n="fans"]').textContent = t('fans');
+
+    // Sync rail active pill position
+    const tabIdx = ['quick','performance','system'].indexOf(state.tab);
+    document.getElementById('railIndicator').style.transform = `translateY(${tabIdx * 76}px)`;
+    document.querySelectorAll('.rail-tab').forEach(btn => btn.classList.toggle('active', btn.dataset.tab === state.tab));
+
+    // Telemetry updates
+    const tel = state.telemetry;
+    document.getElementById('railBat').textContent = `${tel.bat}%`;
+    document.getElementById('railWatts').textContent = `${tel.watts.toFixed(1)}W`;
+    document.getElementById('sumBat').textContent = `${tel.bat}% · ${tel.time}`;
+    document.getElementById('sumWatts').textContent = `${tel.watts.toFixed(1)} W`;
+    document.getElementById('sumTemp').textContent = `${tel.temp} °C`;
+    document.getElementById('sumFan').textContent = `${tel.fan1}/${tel.fan2}`;
+    document.getElementById('hudFps').style.display = state.mangohudVisible ? 'block' : 'none';
+    document.getElementById('hudFps').textContent = `FPS ${state.refreshRate === 120 ? 92 : 60} · ${tel.watts.toFixed(1)}W · ${tel.temp}°C`;
+
+    const focus = currentRow();
+    const body = document.getElementById('scrollBody');
+    let html = '';
+
+    if (state.tab === 'quick') {
+      html += `
+        <div class="card ${focus==='Brightness'?'focused':''}" data-row="Brightness">
+          <div class="card-head">
+            <div class="card-label-group"><div class="card-icon">${IC.sun}</div><span class="card-title">${t('brightness')}</span></div>
+            <span class="card-value">${state.brightness}%</span>
+          </div>
+          ${liquidSliderHtml('brightness', 1, 100, state.brightness)}
+        </div>
+
+        <div class="card ${focus==='Volume'?'focused':''}" data-row="Volume">
+          <div class="card-head">
+            <div class="card-label-group"><div class="card-icon">${IC.vol}</div><span class="card-title">${t('volume')}</span></div>
+            <span class="card-value">${state.volumeMuted ? `${t('muted')} · ${state.volume}%` : `${state.volume}%`}</span>
+          </div>
+          <div class="slider-row">
+            ${liquidSliderHtml('volume', 0, 100, state.volume)}
+            <button class="pill-btn ${state.volumeMuted?'selected':''}" style="flex:0 0 auto;min-width:96px;" data-action="toggleMute">${state.volumeMuted ? t('unmute') : t('mute')}</button>
+          </div>
+        </div>
+
+        <div class="card ${focus==='AudioOutput'?'focused':''}" data-row="AudioOutput">
+          <div class="card-head">
+            <div class="card-label-group"><div class="card-icon">${IC.spkr}</div><span class="card-title">${t('audioOut')}</span></div>
+          </div>
+          <div class="pill-row">
+            <button class="pill-btn step-btn" data-action="audioPrev">‹</button>
+            <button class="pill-btn" data-action="audioNext">${state.audioOutputs[state.audioIndex]}</button>
+            <button class="pill-btn step-btn" data-action="audioNext">›</button>
+          </div>
+        </div>
+
+        <div class="card ${focus==='MicMute'?'focused':''}" data-row="MicMute" data-action="toggleMic">
+          <div class="toggle-row">
+            <div class="card-label-group">
+              <div class="card-icon">${IC.mic}</div>
+              <div><div class="card-title">${t('mic')}</div><div class="card-sub" style="color:${state.micMuted?'var(--text-secondary)':'var(--ok)'}">${state.micMuted ? t('micMuted') : t('micOn')}</div></div>
+            </div>
+            <button class="m3-switch ${!state.micMuted?'on':''}" aria-label="Toggle microphone"></button>
+          </div>
+        </div>
+
+        <div class="card ${focus==='RefreshRate'?'focused':''}" data-row="RefreshRate">
+          <div class="card-head">
+            <div class="card-label-group"><div class="card-icon">${IC.hz}</div><span class="card-title">${t('refreshRate')}</span></div>
+            <span class="card-value muted">eDP-1</span>
+          </div>
+          <div class="pill-grid-2">
+            <button class="pill-btn ${state.refreshRate===60?'selected':''}" data-action="setHz" data-val="60">60 Hz</button>
+            <button class="pill-btn ${state.refreshRate===120?'selected':''}" data-action="setHz" data-val="120">120 Hz</button>
+          </div>
+        </div>
+
+        <div class="card ${focus==='Vrr'?'focused':''}" data-row="Vrr">
+          <div class="card-head">
+            <div class="card-label-group"><div class="card-icon">${IC.hz}</div><span class="card-title">${t('vrr')}</span></div>
+          </div>
+          <div class="pill-grid-3">
+            ${[['off','vrrOff'],['auto','vrrAuto'],['always','vrrAlways']].map(([v,k]) =>
+              `<button class="pill-btn ${state.vrr===v?'selected':''}" data-action="setVrr" data-val="${v}">${t(k)}</button>`
+            ).join('')}
+          </div>
+        </div>
+
+        <div class="card ${focus==='Rotation'?'focused':''}" data-row="Rotation">
+          <div class="card-head">
+            <div class="card-label-group"><div class="card-icon">${IC.rot}</div><span class="card-title">${t('rotation')}</span></div>
+          </div>
+          <div class="pill-grid-2">
+            ${[['normal','rotNormal'],['left','rotLeft'],['inverted','rotInv'],['right','rotRight']].map(([v,k]) =>
+              `<button class="pill-btn ${state.rotation===v?'selected':''}" data-action="setRot" data-val="${v}">${t(k)}</button>`
+            ).join('')}
+          </div>
+        </div>
+      `;
+
+      if (state.rotationPending) {
+        html += `
+          <div class="card ${focus==='RotationConfirm'?'focused':''}" data-row="RotationConfirm">
+            <div class="banner warn">
+              <div><strong>${t('rotConfirmTitle')}</strong></div>
+              <div class="card-sub">${t('rotConfirmSub')}</div>
+              <button class="pill-btn primary" data-action="confirmRot">${t('confirm')}</button>
+            </div>
+          </div>
+        `;
+      }
+
+      html += `
+        <div class="card ${focus==='Wifi'?'focused':''}" data-row="Wifi" data-action="toggleWifi">
+          <div class="toggle-row">
+            <div class="card-label-group">
+              <div class="card-icon">${IC.wifi}</div>
+              <div><div class="card-title">${t('wifi')}</div><div class="card-sub" style="color:${state.wifi?'var(--ok)':'var(--text-secondary)'}">${state.wifi ? t('on') : t('off')}</div></div>
+            </div>
+            <button class="m3-switch ${state.wifi?'on':''}" aria-label="Toggle Wi-Fi"></button>
+          </div>
+        </div>
+
+        <div class="card ${focus==='Bluetooth'?'focused':''}" data-row="Bluetooth" data-action="toggleBt">
+          <div class="toggle-row">
+            <div class="card-label-group">
+              <div class="card-icon">${IC.bt}</div>
+              <div><div class="card-title">${t('bluetooth')}</div><div class="card-sub" style="color:${state.bluetooth?'var(--ok)':'var(--text-secondary)'}">${state.bluetooth ? t('on') : t('off')}</div></div>
+            </div>
+            <button class="m3-switch ${state.bluetooth?'on':''}" aria-label="Toggle Bluetooth"></button>
+          </div>
+        </div>
+
+        <div class="card ${focus==='InputMode'?'focused':''}" data-row="InputMode">
+          <div class="card-head">
+            <div class="card-label-group"><div class="card-icon">${IC.pad}</div><span class="card-title">${t('inputMode')}</span></div>
+            <span class="card-value muted">${state.inputMouseMode ? t('mouseKeys') : t('gamepad')}</span>
+          </div>
+          <div class="pill-grid-2">
+            <button class="pill-btn ${!state.inputMouseMode?'selected':''}" data-action="setInput" data-val="gamepad">${t('gamepad')}</button>
+            <button class="pill-btn ${state.inputMouseMode?'selected':''}" data-action="setInput" data-val="mouse">${t('mouseKeys')}</button>
+          </div>
+          <div class="card-sub">${t('inputNote')}</div>
+        </div>
+
+        <div class="card ${focus==='MangoHud'?'focused':''}" data-row="MangoHud" data-action="toggleMango">
+          <div class="toggle-row">
+            <div class="card-label-group">
+              <div class="card-icon">${IC.hud}</div>
+              <div><div class="card-title">${t('mangohud')}</div><div class="card-sub" style="color:${state.mangohudVisible?'var(--ok)':'var(--text-secondary)'}">${state.mangohudVisible ? t('visible') : t('hidden')}</div></div>
+            </div>
+            <button class="m3-switch ${state.mangohudVisible?'on':''}" aria-label="Toggle MangoHud"></button>
+          </div>
+          <div class="card-sub">${t('mangoNote')}</div>
+        </div>
+
+        <div class="card ${focus==='Tools'?'focused':''}" data-row="Tools">
+          <div class="card-head">
+            <div class="card-label-group"><div class="card-icon">${IC.tool}</div><span class="card-title">${t('tools')}</span></div>
+          </div>
+          <div class="pill-grid-2">
+            <button class="pill-btn ${focus==='Tools' && state.toolSelected===0?'selected':''}" data-action="openVkbd">${t('vkbd')}</button>
+            <button class="pill-btn ${focus==='Tools' && state.toolSelected===1?'selected':''}" data-action="takeShot">${t('screenshot')}</button>
+          </div>
+        </div>
+      `;
+    } else if (state.tab === 'performance') {
+      html += `
+        <div class="card ${focus==='Preset'?'focused':''}" data-row="Preset">
+          <div class="card-head">
+            <div class="card-label-group"><div class="card-icon">${IC.bolt}</div><span class="card-title">${t('presets')}</span></div>
+            <span class="card-value muted">${state.selectedPreset + 1}/${state.presets.length}</span>
+          </div>
+          <div class="pill-grid-2">
+            ${state.presets.map((p, idx) => {
+              const sel = idx === state.selectedPreset;
+              const act = p.name === state.activePreset;
+              return `<button class="pill-btn ${sel?'selected':''} ${act?'active-ring':''}" data-action="applyPreset" data-val="${idx}">${p.name} ${act?'•':''} ${p.spl} W</button>`;
+            }).join('')}
+          </div>
+        </div>
+
+        <div class="card ${['Tdp','Spl','Sppt','Fppt'].includes(focus)?'focused':''}" data-row="Tdp">
+          <div class="card-head">
+            <div class="card-label-group"><div class="card-icon">${IC.bolt}</div><span class="card-title">${t('tdp')}</span></div>
+            <span class="card-value hero">${state.watts.spl} W</span>
+          </div>
+          <div class="slider-row">
+            <button class="pill-btn step-btn" data-action="nudgeFlat" data-val="-1">−</button>
+            ${liquidSliderHtml('tdp', 5, 30, state.watts.spl)}
+            <button class="pill-btn step-btn" data-action="nudgeFlat" data-val="1">+</button>
+          </div>
+          <button class="pill-btn" data-action="toggleTdpExpand">${state.tdpExpanded ? t('collapseTdp') : t('expandTdp')}</button>
+          ${state.tdpExpanded ? `
+            ${[
+              { row: 'Spl', key: 'spl', label: 'SPL', min: 5, max: 30 },
+              { row: 'Sppt', key: 'sppt', label: 'SPPT', min: 15, max: 35 },
+              { row: 'Fppt', key: 'fppt', label: 'FPPT', min: 15, max: 43 }
+            ].map(l => `
+              <div class="sub-card ${focus===l.row?'focused':''}" data-row="${l.row}">
+                <div class="card-head">
+                  <span class="card-title">${l.label} · ${state.watts[l.key]} W</span>
+                  <span class="card-value muted">${l.min}–${l.max} W</span>
+                </div>
+                <div class="slider-row">
+                  <button class="pill-btn step-btn" data-action="nudgeLimit" data-key="${l.key}" data-val="-1">−</button>
+                  ${liquidSliderHtml('limit_' + l.key, l.min, l.max, state.watts[l.key])}
+                  <button class="pill-btn step-btn" data-action="nudgeLimit" data-key="${l.key}" data-val="1">+</button>
+                </div>
+              </div>
+            `).join('')}
+          ` : ''}
+        </div>
+
+        <div class="card ${focus==='Profile'?'focused':''}" data-row="Profile">
+          <div class="card-head">
+            <div class="card-label-group"><div class="card-icon">${IC.cpu}</div><span class="card-title">${t('profile')}</span></div>
+            <span class="card-value muted">${state.profile}</span>
+          </div>
+          <div class="pill-grid-3">
+            ${[['low-power','profLow'],['balanced','profBal'],['performance','profPerf']].map(([v,k]) =>
+              `<button class="pill-btn ${state.profile===v?'selected':''}" data-action="setProfile" data-val="${v}">${t(k)}</button>`
+            ).join('')}
+          </div>
+        </div>
+
+        <div class="card ${focus==='CpuBoost'?'focused':''}" data-row="CpuBoost" data-action="toggleBoost">
+          <div class="toggle-row">
+            <div class="card-label-group">
+              <div class="card-icon">${IC.cpu}</div>
+              <div><div class="card-title">${t('cpuBoost')}</div><div class="card-sub" style="color:${state.cpuBoost?'var(--ok)':'var(--text-secondary)'}">${state.cpuBoost ? t('on') : t('off')}</div></div>
+            </div>
+            <button class="m3-switch ${state.cpuBoost?'on':''}" aria-label="Toggle CPU Boost"></button>
+          </div>
+        </div>
+
+        <div class="card ${focus==='GpuClock'||focus==='GpuClockValue'?'focused':''}" data-row="GpuClock">
+          <div class="card-head">
+            <div class="card-label-group"><div class="card-icon">${IC.cpu}</div><span class="card-title">${t('gpuClock')}</span></div>
+            <span class="card-value muted">${state.gpuManual ? `${state.gpuClockMhz} MHz` : t('auto')}</span>
+          </div>
+          <div class="pill-grid-2">
+            <button class="pill-btn ${!state.gpuManual?'selected':''}" data-action="setGpuMode" data-val="auto">${t('auto')}</button>
+            <button class="pill-btn ${state.gpuManual?'selected':''}" data-action="setGpuMode" data-val="lock">${t('lock')}</button>
+          </div>
+          ${state.gpuManual ? `
+            <div class="sub-card ${focus==='GpuClockValue'?'focused':''}" data-row="GpuClockValue">
+              <div class="card-head">
+                <span class="card-title">${state.gpuClockMhz} MHz</span>
+                <span class="card-value muted">800–2700 MHz</span>
+              </div>
+              <div class="slider-row">
+                <button class="pill-btn step-wide" data-action="nudgeGpu" data-val="-100">−100</button>
+                ${liquidSliderHtml('gpu', 800, 2700, state.gpuClockMhz, 50)}
+                <button class="pill-btn step-wide" data-action="nudgeGpu" data-val="100">+100</button>
+              </div>
+            </div>
+          ` : ''}
+        </div>
+
+        <div class="card ${focus==='FanMode'?'focused':''}" data-row="FanMode">
+          <div class="card-head">
+            <div class="card-label-group"><div class="card-icon">${IC.fan}</div><span class="card-title">${t('fanMode')}</span></div>
+            <span class="card-value muted">${state.fanMode === 'auto' ? t('auto') : state.fanMode === 'quiet' ? t('fanQuiet') : state.fanMode === 'cool' ? t('fanCool') : t('fanCustom')}</span>
+          </div>
+          <div class="pill-grid-2">
+            ${[['auto','auto'],['quiet','fanQuiet'],['cool','fanCool'],['custom','fanCustom']].map(([v,k]) =>
+              `<button class="pill-btn ${state.fanMode===v?'selected':''}" data-action="setFanMode" data-val="${v}">${t(k)}</button>`
+            ).join('')}
+          </div>
+        </div>
+      `;
+
+      if (state.fanMode === 'custom') {
+        const [ptTemp, ptPct] = state.fanCustom[state.fanSelectedPoint];
+        html += `
+          <div class="card ${focus==='FanCurve'?'focused':''}" data-row="FanCurve">
+            <div class="card-head">
+              <span class="card-title">${t('fanCurveTitle')}</span>
+              <span class="card-value muted" style="color:${state.fanEditing?'var(--accent-bright)':'var(--text-secondary)'}">${state.fanEditing ? t('fanHintEdit') : t('fanHintIdle')}</span>
+            </div>
+            ${renderFanSvg()}
+            <div class="fan-points-grid">
+              ${state.fanCustom.map(([tp, pc], idx) => `
+                <button class="fan-chip ${idx===state.fanSelectedPoint?'selected':''}" data-action="selFanPt" data-val="${idx}">
+                  <small>${tp}°C</small>
+                  <strong>${pc}%</strong>
+                </button>
+              `).join('')}
+            </div>
+            <div class="card-head">
+              <span class="card-title">Point ${state.fanSelectedPoint + 1}/8 · ${ptTemp}°C</span>
+              <span class="card-value">${ptPct}%</span>
+            </div>
+            ${liquidSliderHtml('fanPt', 10, 100, ptPct, 5)}
+          </div>
+        `;
+      }
+
+      const selName = state.presets[state.selectedPreset]?.name || '—';
+      html += `
+        <div class="card ${focus==='SavePreset'?'focused':''}" data-row="SavePreset">
+          <div class="card-sub">${t('savePresetSub')} <strong style="color:var(--text-primary)">${selName}</strong></div>
+          <button class="pill-btn primary" data-action="savePreset">${t('savePresetBtn')}</button>
+        </div>
+
+        <div class="card ${focus==='PresetActions'?'focused':''}" data-row="PresetActions">
+          <div class="pill-grid-2">
+            <button class="pill-btn ${focus==='PresetActions'&&state.presetActionSelected===0?'selected':''} ${state.presets.length>=8?'disabled':''}" data-action="addPreset">${t('addPreset')}</button>
+            <button class="pill-btn danger ${focus==='PresetActions'&&state.presetActionSelected===1?'selected':''} ${state.presets.length<=1?'disabled':''}" data-action="delPreset">${state.confirmDelete ? t('delConfirm') : t('delPreset')}</button>
+          </div>
+        </div>
+      `;
+    } else {
+      // System Tab
+      html += `
+        <div class="card ${focus==='Charge'?'focused':''}" data-row="Charge">
+          <div class="card-head">
+            <div class="card-label-group"><div class="card-icon">${IC.bat}</div><span class="card-title">${t('chargeLimit')}</span></div>
+            <span class="card-value">${state.chargeLimit}%</span>
+          </div>
+          <div class="pill-grid-2">
+            <button class="pill-btn ${state.chargeLimit===80?'selected':''}" data-action="setCharge" data-val="80">80%</button>
+            <button class="pill-btn ${state.chargeLimit===100?'selected':''}" data-action="setCharge" data-val="100">100%</button>
+          </div>
+        </div>
+
+        <div class="card ${focus==='AcPolicy'?'focused':''}" data-row="AcPolicy" data-action="toggleAcPolicy">
+          <div class="toggle-row">
+            <div class="card-label-group">
+              <div class="card-icon">${IC.bolt}</div>
+              <div><div class="card-title">${t('acPolicy')}</div><div class="card-sub">${state.acOn ? t('onAc') : t('onBat')}</div></div>
+            </div>
+            <button class="m3-switch ${state.acEnabled?'on':''}" aria-label="Toggle AC policy"></button>
+          </div>
+        </div>
+
+        <div class="card ${focus==='AcPreset'?'focused':''}" data-row="AcPreset">
+          <div class="card-head">
+            <span class="card-title">${t('acPreset')}</span>
+            <span class="card-value muted">${state.acPreset || t('noChange')}</span>
+          </div>
+          <button class="pill-btn" data-action="cycleAcPreset">${t('acPreset')}: ${state.acPreset || t('noChange')}</button>
+        </div>
+
+        <div class="card ${focus==='BatteryPreset'?'focused':''}" data-row="BatteryPreset">
+          <div class="card-head">
+            <span class="card-title">${t('batPreset')}</span>
+            <span class="card-value muted">${state.batteryPreset || t('noChange')}</span>
+          </div>
+          <button class="pill-btn" data-action="cycleBatPreset">${t('batPreset')}: ${state.batteryPreset || t('noChange')}</button>
+        </div>
+
+        <div class="card ${focus==='Screen'?'focused':''}" data-row="Screen">
+          <div class="card-head">
+            <div class="card-label-group"><div class="card-icon">${IC.hz}</div><span class="card-title">${t('screenPref')}</span></div>
+            <span class="card-value muted">${t('nextOpen')}</span>
+          </div>
+          <div class="pill-grid-3">
+            ${[['handheld','scrHandheld'],['active','scrActive'],['DP-1',null]].map(([v,k]) =>
+              `<button class="pill-btn ${state.screen===v?'selected':''}" data-action="setScreen" data-val="${v}">${k ? t(k) : v}</button>`
+            ).join('')}
+          </div>
+        </div>
+
+        <div class="card ${focus==='Rgb'?'focused':''}" data-row="Rgb" data-action="toggleRgb">
+          <div class="toggle-row">
+            <div class="card-label-group">
+              <div class="card-icon" style="color:${state.rgbEnabled?state.rgbColor:'var(--text-muted)'}">${IC.rgb}</div>
+              <div><div class="card-title">${t('rgb')}</div><div class="card-sub" style="color:${state.rgbEnabled?'var(--ok)':'var(--text-secondary)'}">${state.rgbEnabled ? t('on') : t('off')}</div></div>
+            </div>
+            <button class="m3-switch ${state.rgbEnabled?'on':''}" aria-label="Toggle RGB"></button>
+          </div>
+        </div>
+
+        <div class="card ${focus==='RgbEffect'?'focused':''}" data-row="RgbEffect">
+          <div class="card-head"><span class="card-title">${t('rgbEffect')}</span></div>
+          <div class="pill-grid-2">
+            ${['effStatic','effBreath','effRainbow','effBattery'].map((k, idx) =>
+              `<button class="pill-btn ${state.rgbEffect===idx?'selected':''}" data-action="setRgbEff" data-val="${idx}">${t(k)}</button>`
+            ).join('')}
+          </div>
+          ${state.rgbEffect===3 ? `<div class="card-sub">${t('rgbBatNote')}</div>` : ''}
+        </div>
+      `;
+
+      if (state.rgbEffect === 0 || state.rgbEffect === 1) {
+        const curColorObj = RGB_COLORS.find(c => c.hex === state.rgbColor) || RGB_COLORS[3];
+        html += `
+          <div class="card ${focus==='RgbColor'?'focused':''}" data-row="RgbColor">
+            <div class="card-head">
+              <span class="card-title">${t('rgbColor')}</span>
+              <span class="card-value muted">${t(curColorObj.key)}</span>
+            </div>
+            <div class="pill-grid-3">
+              ${RGB_COLORS.map(c =>
+                `<button class="pill-btn ${state.rgbColor===c.hex?'selected':''}" data-action="setRgbCol" data-val="${c.hex}">
+                  <span class="swatch-dot" style="background:${c.hex}"></span>
+                  <span>${t(c.key)}</span>
+                </button>`
+              ).join('')}
+            </div>
+          </div>
+        `;
+      }
+
+      html += `
+        <div class="card ${focus==='RgbBrightness'?'focused':''}" data-row="RgbBrightness">
+          <div class="card-head">
+            <span class="card-title">${t('rgbBright')}</span>
+            <span class="card-value">${state.rgbBrightness}%</span>
+          </div>
+          ${liquidSliderHtml('rgbBright', 1, 100, state.rgbBrightness)}
+        </div>
+
+        <div class="card ${focus==='BootSound'?'focused':''}" data-row="BootSound" data-action="toggleBootSound">
+          <div class="toggle-row">
+            <div class="card-label-group">
+              <div class="card-icon">${IC.vol}</div>
+              <div><div class="card-title">${t('bootSound')}</div><div class="card-sub" style="color:${state.bootSound?'var(--ok)':'var(--text-secondary)'}">${state.bootSound ? t('on') : t('off')}</div></div>
+            </div>
+            <button class="m3-switch ${state.bootSound?'on':''}" aria-label="Toggle Boot Sound"></button>
+          </div>
+        </div>
+
+        <div class="card ${focus==='McuPowersave'?'focused':''}" data-row="McuPowersave" data-action="toggleMcu">
+          <div class="toggle-row">
+            <div class="card-label-group">
+              <div class="card-icon">${IC.bat}</div>
+              <div><div class="card-title">${t('mcuSave')}</div><div class="card-sub" style="color:${state.mcuPowersave?'var(--ok)':'var(--text-secondary)'}">${state.mcuPowersave ? t('on') : t('off')}</div></div>
+            </div>
+            <button class="m3-switch ${state.mcuPowersave?'on':''}" aria-label="Toggle MCU Power Save"></button>
+          </div>
+        </div>
+
+        <div class="card ${focus==='Power'?'focused':''}" data-row="Power">
+          <div class="card-head">
+            <div class="card-label-group"><div class="card-icon" style="color:var(--danger)">${IC.pwr}</div><span class="card-title">${t('power')}</span></div>
+            <span class="card-value muted">${t(state.powerChoice)}</span>
+          </div>
+          <div class="pill-grid-3">
+            ${['sleep','restart','shutdown'].map(p =>
+              `<button class="pill-btn ${p==='shutdown'?'danger':''} ${state.powerChoice===p?'selected':''}" data-action="power" data-val="${p}">${t(p)}</button>`
+            ).join('')}
+          </div>
+          ${state.powerConfirm ? `
+            <div class="banner danger">
+              <div><strong>${t('powerAgain')} ${t(state.powerConfirm)}</strong></div>
+              <div class="card-sub">• Steam — Game session active (block idle)</div>
+            </div>
+          ` : ''}
+        </div>
+
+        <div class="card" style="cursor:default">
+          <div class="card-head">
+            <span class="card-title">${t('telemetry')}</span>
+            <span class="card-value muted">${t('updates1s')}</span>
+          </div>
+          <div class="metric-grid">
+            <div class="metric-tile"><span class="mk">${t('apuPower')}</span><span class="mv">${tel.watts.toFixed(1)} W</span></div>
+            <div class="metric-tile"><span class="mk">${t('temperature')}</span><span class="mv">${tel.temp} °C</span></div>
+            <div class="metric-tile"><span class="mk">${t('bat')}</span><span class="mv">${tel.bat}% · ${tel.time}</span></div>
+            <div class="metric-tile"><span class="mk">${t('fans')}</span><span class="mv">${tel.fan1}/${tel.fan2} rpm</span></div>
+          </div>
+        </div>
+      `;
+    }
+
+    const scrollTop = body.scrollTop;
+    body.innerHTML = `<div class="${animateTab ? 'tab-enter' : ''}" style="display:flex;flex-direction:column;gap:10px;">${html}</div>`;
+    if (!animateTab) body.scrollTop = scrollTop;
+    bindEvents();
+  }
+
+  function scrollFocusedIntoView() {
+    const focus = currentRow();
+    const el = document.querySelector(`[data-row="${focus}"]`);
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  function bindEvents() {
+    const body = document.getElementById('scrollBody');
+    body.querySelectorAll('[data-slider]').forEach(inp => {
+      inp.addEventListener('input', (e) => {
+        const id = e.target.dataset.slider;
+        const v = Number(e.target.value);
+        if (id === 'brightness') { state.brightness = v; focusRow('Brightness'); }
+        else if (id === 'volume') { state.volume = v; state.volumeMuted = false; focusRow('Volume'); }
+        else if (id === 'tdp') {
+          state.watts = { spl: v, sppt: Math.max(15, v), fppt: Math.max(15, v) };
+          focusRow('Tdp');
+        }
+        else if (id.startsWith('limit_')) {
+          const k = id.slice(6);
+          state.watts[k] = v;
+          focusRow(k === 'spl' ? 'Spl' : k === 'sppt' ? 'Sppt' : 'Fppt');
+        }
+        else if (id === 'gpu') { state.gpuClockMhz = v; focusRow('GpuClockValue'); }
+        else if (id === 'fanPt') { setFanPoint(state.fanSelectedPoint, v); focusRow('FanCurve'); }
+        else if (id === 'rgbBright') { state.rgbBrightness = v; focusRow('RgbBrightness'); }
+        // Fast DOM update while dragging without losing pointer capture
+        const sliderWrap = e.target.closest('.liquid-slider');
+        const pct = ((v - Number(e.target.min)) / (Number(e.target.max) - Number(e.target.min))) * 100;
+        sliderWrap.querySelector('.liquid-fill').style.width = `${pct}%`;
+        sliderWrap.querySelector('.liquid-thumb').style.left = `${Math.max(4, pct)}%`;
+        const card = e.target.closest('.sub-card') || e.target.closest('.card');
+        const valEl = card.querySelector('.card-value');
+        if (valEl) {
+          if (id === 'brightness' || id === 'volume' || id === 'rgbBright' || id === 'fanPt') valEl.textContent = `${v}%`;
+          else if (id === 'tdp') valEl.textContent = `${v} W`;
+          else if (id === 'gpu') card.querySelector('.card-title').textContent = `${v} MHz`;
+        }
+      });
+      inp.addEventListener('change', () => render());
+    });
+
+    body.querySelectorAll('[data-action]').forEach(el => {
+      el.addEventListener('click', (e) => {
+        if (e.target.tagName === 'INPUT') return;
+        e.stopPropagation();
+        const act = el.dataset.action;
+        const val = el.dataset.val;
+        const rowEl = el.closest('[data-row]');
+        if (rowEl) focusRow(rowEl.dataset.row);
+
+        switch (act) {
+          case 'toggleMute': state.volumeMuted = !state.volumeMuted; break;
+          case 'audioPrev': state.audioIndex = (state.audioIndex + state.audioOutputs.length - 1) % state.audioOutputs.length; break;
+          case 'audioNext': state.audioIndex = (state.audioIndex + 1) % state.audioOutputs.length; break;
+          case 'toggleMic': state.micMuted = !state.micMuted; break;
+          case 'setHz': state.refreshRate = Number(val); break;
+          case 'setVrr': state.vrr = val; break;
+          case 'setRot': setRotation(val); return;
+          case 'confirmRot': state.rotationPending = false; clearTimeout(state.rotationTimer); showToast('Orientation confirmed'); break;
+          case 'toggleWifi': state.wifi = !state.wifi; break;
+          case 'toggleBt': state.bluetooth = !state.bluetooth; break;
+          case 'setInput': state.inputMouseMode = val === 'mouse'; break;
+          case 'toggleMango': state.mangohudVisible = !state.mangohudVisible; break;
+          case 'openVkbd': state.toolSelected = 0; showToast('Opening Virtual Keyboard…'); break;
+          case 'takeShot': state.toolSelected = 1; showToast('Screenshot saved to Pictures/'); break;
+          case 'applyPreset': applyPreset(Number(val)); return;
+          case 'nudgeFlat': {
+            const nv = Math.max(5, Math.min(30, state.watts.spl + Number(val)));
+            state.watts = { spl: nv, sppt: Math.max(15, nv), fppt: Math.max(15, nv) };
+            break;
+          }
+          case 'toggleTdpExpand': state.tdpExpanded = !state.tdpExpanded; break;
+          case 'nudgeLimit': {
+            const k = el.dataset.key;
+            const bounds = { spl: [5,30], sppt: [15,35], fppt: [15,43] }[k];
+            state.watts[k] = Math.max(bounds[0], Math.min(bounds[1], state.watts[k] + Number(val)));
+            break;
+          }
+          case 'setProfile': state.profile = val; break;
+          case 'toggleBoost': state.cpuBoost = !state.cpuBoost; break;
+          case 'setGpuMode': state.gpuManual = val === 'lock'; break;
+          case 'nudgeGpu': state.gpuClockMhz = Math.max(800, Math.min(2700, state.gpuClockMhz + Number(val))); break;
+          case 'setFanMode': state.fanMode = val; state.fanEditing = false; break;
+          case 'selFanPt': state.fanSelectedPoint = Number(val); break;
+          case 'savePreset': {
+            const p = state.presets[state.selectedPreset];
+            if (p) {
+              p.spl = state.watts.spl; p.sppt = state.watts.sppt; p.fppt = state.watts.fppt; p.profile = state.profile;
+              showToast(`Saved ${p.spl} W to "${p.name}"`);
+            }
+            break;
+          }
+          case 'addPreset':
+            state.presetActionSelected = 0;
+            if (state.presets.length < 8) {
+              const name = `Custom ${state.presets.length + 1}`;
+              state.presets.push({ name, spl: state.watts.spl, sppt: state.watts.sppt, fppt: state.watts.fppt, profile: state.profile });
+              state.selectedPreset = state.presets.length - 1;
+              state.activePreset = name;
+              showToast(`Created preset "${name}"`);
+            }
+            break;
+          case 'delPreset':
+            state.presetActionSelected = 1;
+            if (state.presets.length > 1) {
+              if (state.confirmDelete) {
+                const removed = state.presets.splice(state.selectedPreset, 1)[0];
+                state.selectedPreset = Math.max(0, state.selectedPreset - 1);
+                state.confirmDelete = false;
+                showToast(`Deleted "${removed.name}"`);
+              } else {
+                state.confirmDelete = true;
+              }
+            }
+            break;
+          case 'setCharge': state.chargeLimit = Number(val); break;
+          case 'toggleAcPolicy': state.acEnabled = !state.acEnabled; break;
+          case 'cycleAcPreset': {
+            const opts = ['', ...state.presets.map(p => p.name)];
+            state.acPreset = opts[(opts.indexOf(state.acPreset) + 1) % opts.length];
+            break;
+          }
+          case 'cycleBatPreset': {
+            const opts = ['', ...state.presets.map(p => p.name)];
+            state.batteryPreset = opts[(opts.indexOf(state.batteryPreset) + 1) % opts.length];
+            break;
+          }
+          case 'setScreen': state.screen = val; break;
+          case 'toggleRgb': state.rgbEnabled = !state.rgbEnabled; break;
+          case 'setRgbEff': state.rgbEffect = Number(val); break;
+          case 'setRgbCol': state.rgbColor = val; break;
+          case 'toggleBootSound': state.bootSound = !state.bootSound; break;
+          case 'toggleMcu': state.mcuPowersave = !state.mcuPowersave; break;
+          case 'power': triggerPower(val); return;
+        }
+        render();
+      });
+    });
+  }
+
+  // Rail & Global Buttons
+  document.querySelectorAll('.rail-tab').forEach(btn => {
+    btn.addEventListener('click', () => selectTab(btn.dataset.tab));
+  });
+  document.getElementById('refreshBtn').addEventListener('click', (e) => {
+    const btn = e.currentTarget;
+    btn.classList.remove('spin');
+    void btn.offsetWidth;
+    btn.classList.add('spin');
+    state.telemetry.watts = +(16.5 + Math.random() * 5.2).toFixed(1);
+    state.telemetry.temp = Math.round(61 + Math.random() * 7);
+    showToast('State refreshed from daemon');
+    render();
+  });
+  function setClosed(closed) {
+    state.closed = closed;
+    document.getElementById('panelRoot').classList.toggle('closed', closed);
+    document.getElementById('reopenBtn').classList.toggle('show', closed);
+  }
+  document.getElementById('closeBtn').addEventListener('click', () => setClosed(true));
+  document.getElementById('reopenBtn').addEventListener('click', () => setClosed(false));
+
+  // Preview Toolbar Controls
+  document.getElementById('themeToggle').addEventListener('click', (e) => {
+    const isLight = stage.classList.toggle('theme-light');
+    e.currentTarget.textContent = isLight ? 'Dark Glass' : 'Light Glass';
+    e.currentTarget.classList.toggle('active', isLight);
+  });
+  document.getElementById('i18nToggle').addEventListener('click', (e) => {
+    longMode = !longMode;
+    e.currentTarget.classList.toggle('active', longMode);
+    render();
+  });
+  document.querySelectorAll('.seed-dot').forEach(dot => {
+    dot.addEventListener('click', () => {
+      document.querySelectorAll('.seed-dot').forEach(d => d.classList.remove('active'));
+      dot.classList.add('active');
+      stage.style.setProperty('--seed-h', dot.dataset.h);
+      stage.style.setProperty('--seed-s', dot.dataset.s);
+      stage.style.setProperty('--seed-l', dot.dataset.l);
+    });
+  });
+
+  // Keyboard = Gamepad Emulation (Arrows = D-pad, Enter = A, Q/E = LB/RB, Esc = B)
+  window.addEventListener('keydown', (e) => {
+    if (state.closed) {
+      if (e.key === 'Escape' || e.key === 'Enter') { setClosed(false); e.preventDefault(); }
+      return;
+    }
+    const key = e.key;
+    const tabs = ['quick','performance','system'];
+    if (key === 'q' || key === 'Q') {
+      e.preventDefault();
+      selectTab(tabs[(tabs.indexOf(state.tab) + 2) % 3]);
+      return;
+    }
+    if (key === 'e' || key === 'E') {
+      e.preventDefault();
+      selectTab(tabs[(tabs.indexOf(state.tab) + 1) % 3]);
+      return;
+    }
+    if (key === 'Escape') {
+      e.preventDefault();
+      if (state.fanEditing) { state.fanEditing = false; render(); return; }
+      if (state.powerConfirm) { state.powerConfirm = null; render(); return; }
+      setClosed(true);
+      return;
+    }
+
+    const rows = rowList();
+    const row = currentRow();
+    if (key === 'ArrowDown') {
+      e.preventDefault();
+      state.fanEditing = false;
+      state.selectedRow = (state.selectedRow + 1) % rows.length;
+      render(); scrollFocusedIntoView();
+    } else if (key === 'ArrowUp') {
+      e.preventDefault();
+      state.fanEditing = false;
+      state.selectedRow = (state.selectedRow + rows.length - 1) % rows.length;
+      render(); scrollFocusedIntoView();
+    } else if (key === 'ArrowLeft' || key === 'ArrowRight') {
+      e.preventDefault();
+      const dir = key === 'ArrowRight' ? 1 : -1;
+      adjustRow(row, dir);
+      render();
+    } else if (key === 'Enter') {
+      e.preventDefault();
+      activateRow(row);
+      render(); scrollFocusedIntoView();
+    }
+  });
+
+  function adjustRow(row, dir) {
+    switch (row) {
+      case 'Brightness': state.brightness = Math.max(1, Math.min(100, state.brightness + dir * 5)); break;
+      case 'Volume': state.volume = Math.max(0, Math.min(100, state.volume + dir * 5)); state.volumeMuted = false; break;
+      case 'AudioOutput': state.audioIndex = (state.audioIndex + dir + state.audioOutputs.length) % state.audioOutputs.length; break;
+      case 'MicMute': state.micMuted = dir < 0; break;
+      case 'RefreshRate': state.refreshRate = dir > 0 ? 120 : 60; break;
+      case 'Vrr': { const o = ['off','auto','always']; state.vrr = o[(o.indexOf(state.vrr)+dir+3)%3]; break; }
+      case 'Rotation': { const o = ['normal','left','inverted','right']; setRotation(o[(o.indexOf(state.rotation)+dir+4)%4]); break; }
+      case 'Wifi': state.wifi = dir > 0; break;
+      case 'Bluetooth': state.bluetooth = dir > 0; break;
+      case 'InputMode': state.inputMouseMode = dir > 0; break;
+      case 'MangoHud': state.mangohudVisible = dir > 0; break;
+      case 'Tools': state.toolSelected = dir > 0 ? 1 : 0; break;
+      case 'Preset': state.selectedPreset = (state.selectedPreset + dir + state.presets.length) % state.presets.length; break;
+      case 'Tdp': {
+        const nv = Math.max(5, Math.min(30, state.watts.spl + dir));
+        state.watts = { spl: nv, sppt: Math.max(15, nv), fppt: Math.max(15, nv) };
+        break;
+      }
+      case 'Spl': state.watts.spl = Math.max(5, Math.min(30, state.watts.spl + dir)); break;
+      case 'Sppt': state.watts.sppt = Math.max(15, Math.min(35, state.watts.sppt + dir)); break;
+      case 'Fppt': state.watts.fppt = Math.max(15, Math.min(43, state.watts.fppt + dir)); break;
+      case 'Profile': { const o = ['low-power','balanced','performance']; state.profile = o[(o.indexOf(state.profile)+dir+3)%3]; break; }
+      case 'CpuBoost': state.cpuBoost = dir > 0; break;
+      case 'GpuClock': state.gpuManual = dir > 0; break;
+      case 'GpuClockValue': state.gpuClockMhz = Math.max(800, Math.min(2700, state.gpuClockMhz + dir * 100)); break;
+      case 'FanMode': { const o = ['auto','quiet','cool','custom']; state.fanMode = o[(o.indexOf(state.fanMode)+dir+4)%4]; break; }
+      case 'FanCurve':
+        if (state.fanEditing) setFanPoint(state.fanSelectedPoint, state.fanCustom[state.fanSelectedPoint][1] + dir * 5);
+        else state.fanSelectedPoint = (state.fanSelectedPoint + dir + 8) % 8;
+        break;
+      case 'PresetActions': state.presetActionSelected = dir > 0 ? 1 : 0; break;
+      case 'Charge': state.chargeLimit = dir > 0 ? 100 : 80; break;
+      case 'AcPolicy': state.acEnabled = dir > 0; break;
+      case 'AcPreset': {
+        const opts = ['', ...state.presets.map(p => p.name)];
+        state.acPreset = opts[(opts.indexOf(state.acPreset) + dir + opts.length) % opts.length];
+        break;
+      }
+      case 'BatteryPreset': {
+        const opts = ['', ...state.presets.map(p => p.name)];
+        state.batteryPreset = opts[(opts.indexOf(state.batteryPreset) + dir + opts.length) % opts.length];
+        break;
+      }
+      case 'Screen': { const o = ['handheld','active','DP-1']; state.screen = o[(o.indexOf(state.screen)+dir+3)%3]; break; }
+      case 'Rgb': state.rgbEnabled = dir > 0; break;
+      case 'RgbEffect': state.rgbEffect = (state.rgbEffect + dir + 4) % 4; break;
+      case 'RgbColor': {
+        const i = RGB_COLORS.findIndex(c => c.hex === state.rgbColor);
+        state.rgbColor = RGB_COLORS[(i + dir + RGB_COLORS.length) % RGB_COLORS.length].hex;
+        break;
+      }
+      case 'RgbBrightness': state.rgbBrightness = Math.max(1, Math.min(100, state.rgbBrightness + dir * 5)); break;
+      case 'BootSound': state.bootSound = dir > 0; break;
+      case 'McuPowersave': state.mcuPowersave = dir > 0; break;
+      case 'Power': { const o = ['sleep','restart','shutdown']; state.powerChoice = o[(o.indexOf(state.powerChoice)+dir+3)%3]; state.powerConfirm = null; break; }
+    }
+  }
+
+  function activateRow(row) {
+    switch (row) {
+      case 'Volume': state.volumeMuted = !state.volumeMuted; break;
+      case 'AudioOutput': state.audioIndex = (state.audioIndex + 1) % state.audioOutputs.length; break;
+      case 'MicMute': state.micMuted = !state.micMuted; break;
+      case 'RotationConfirm': state.rotationPending = false; clearTimeout(state.rotationTimer); showToast('Orientation confirmed'); break;
+      case 'Wifi': state.wifi = !state.wifi; break;
+      case 'Bluetooth': state.bluetooth = !state.bluetooth; break;
+      case 'InputMode': state.inputMouseMode = !state.inputMouseMode; break;
+      case 'MangoHud': state.mangohudVisible = !state.mangohudVisible; break;
+      case 'Tools': showToast(state.toolSelected === 0 ? 'Opening Virtual Keyboard…' : 'Screenshot saved to Pictures/'); break;
+      case 'Preset': applyPreset(state.selectedPreset); break;
+      case 'Tdp': state.tdpExpanded = !state.tdpExpanded; break;
+      case 'CpuBoost': state.cpuBoost = !state.cpuBoost; break;
+      case 'GpuClock': state.gpuManual = !state.gpuManual; break;
+      case 'FanCurve': state.fanEditing = !state.fanEditing; break;
+      case 'SavePreset': {
+        const p = state.presets[state.selectedPreset];
+        if (p) { p.spl = state.watts.spl; p.sppt = state.watts.sppt; p.fppt = state.watts.fppt; p.profile = state.profile; showToast(`Saved ${p.spl} W to "${p.name}"`); }
+        break;
+      }
+      case 'PresetActions':
+        if (state.presetActionSelected === 0 && state.presets.length < 8) {
+          const name = `Custom ${state.presets.length + 1}`;
+          state.presets.push({ name, spl: state.watts.spl, sppt: state.watts.sppt, fppt: state.watts.fppt, profile: state.profile });
+          state.selectedPreset = state.presets.length - 1;
+          showToast(`Created "${name}"`);
+        } else if (state.presetActionSelected === 1 && state.presets.length > 1) {
+          if (state.confirmDelete) {
+            const rm = state.presets.splice(state.selectedPreset, 1)[0];
+            state.selectedPreset = Math.max(0, state.selectedPreset - 1);
+            state.confirmDelete = false;
+            showToast(`Deleted "${rm.name}"`);
+          } else { state.confirmDelete = true; }
+        }
+        break;
+      case 'AcPolicy': state.acEnabled = !state.acEnabled; break;
+      case 'Rgb': state.rgbEnabled = !state.rgbEnabled; break;
+      case 'BootSound': state.bootSound = !state.bootSound; break;
+      case 'McuPowersave': state.mcuPowersave = !state.mcuPowersave; break;
+      case 'Power': triggerPower(state.powerChoice); break;
+    }
+  }
+
+  render();
+})();
+</script>
+</body>
+</html>
