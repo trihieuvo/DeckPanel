@@ -1,9 +1,12 @@
 use std::{collections::HashSet, io, path::PathBuf, time::Duration};
 
-use deckpanel_core::{CHARGE_LIMIT_RANGE, Config, Preset, Profile, Sysfs, Watts};
+use deckpanel_core::{
+    AcPolicyConfig, CHARGE_LIMIT_RANGE, Config, FanConfig, FanMode, Preset, Profile, Sysfs, Watts,
+    enforce_fan_safety,
+};
 use deckpanel_ipc::{
-    InhibitorDto, LimitDto, POLKIT_POWER_ACTION, PowerAction, PresetDto, State,
-    is_update_inhibitor,
+    AcPolicyDto, FanStateDto, InhibitorDto, LimitDto, POLKIT_POWER_ACTION, PowerAction, PresetDto,
+    State, is_update_inhibitor,
 };
 use futures_util::lock::Mutex;
 
@@ -63,6 +66,8 @@ struct Owners {
 
 struct Inner {
     config: Config,
+    /// Last power source handled by the AC policy.
+    last_on_ac: Option<bool>,
 }
 
 pub struct Service {
@@ -99,7 +104,10 @@ impl Service {
             update_lock: PathBuf::from("/var/lib/pacman/db.lck"),
             profile_settle: PROFILE_SETTLE,
             owners: Mutex::new(Owners::default()),
-            inner: Mutex::new(Inner { config }),
+            inner: Mutex::new(Inner {
+                config,
+                last_on_ac: None,
+            }),
         })
     }
 
@@ -159,6 +167,202 @@ impl Service {
         })
     }
 
+    pub async fn get_fan_state(&self) -> Result<FanStateDto, ServiceError> {
+        let inner = self.inner.lock().await;
+        let available = self.sysfs.has_fan_curve();
+        let mode = inner.config.fan.mode;
+        let custom = enforce_fan_safety(inner.config.fan.custom);
+        let active_points = if available {
+            match mode.points(custom) {
+                Some(points) => points.to_vec(),
+                None => self
+                    .sysfs
+                    .fan_points()
+                    .map(|points| points.to_vec())
+                    .unwrap_or_default(),
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(FanStateDto {
+            available,
+            mode: mode.as_str().to_owned(),
+            active_points,
+            custom_points: custom.to_vec(),
+        })
+    }
+
+    pub async fn set_fan_mode(&self, sender: &str, mode: &str) -> Result<(), ServiceError> {
+        self.authorize(sender).await?;
+        let mode: FanMode = mode.parse().map_err(io_error)?;
+        let mut inner = self.inner.lock().await;
+        if !self.sysfs.has_fan_curve() {
+            return Err(ServiceError::InvalidInput(
+                "Không hỗ trợ đường cong quạt".into(),
+            ));
+        }
+        let mut config = inner.config.clone();
+        match mode.points(config.fan.custom) {
+            Some(points) => {
+                let applied = self.sysfs.set_fan_curve(points).map_err(io_error)?;
+                if mode == FanMode::Custom {
+                    config.fan.custom = applied;
+                }
+            }
+            None => self.sysfs.disable_fan_curve().map_err(io_error)?,
+        }
+        config.fan.mode = mode;
+        config.fan.sanitize();
+        if let Err(err) = config.save(&self.config_path) {
+            if mode != FanMode::Auto {
+                let _ = self.sysfs.disable_fan_curve();
+            }
+            return Err(io_error(err));
+        }
+        inner.config = config;
+        Ok(())
+    }
+
+    pub async fn set_custom_fan_curve(
+        &self,
+        sender: &str,
+        points: Vec<(u8, u8)>,
+    ) -> Result<Vec<(u8, u8)>, ServiceError> {
+        self.authorize(sender).await?;
+        let points: [(u8, u8); 8] = points
+            .try_into()
+            .map_err(|_| ServiceError::InvalidInput("cần đúng 8 điểm đường cong quạt".into()))?;
+        let safe = enforce_fan_safety(points);
+        let mut inner = self.inner.lock().await;
+        if !self.sysfs.has_fan_curve() {
+            return Err(ServiceError::InvalidInput(
+                "Không hỗ trợ đường cong quạt".into(),
+            ));
+        }
+        self.sysfs.set_fan_curve(safe).map_err(io_error)?;
+        let mut config = inner.config.clone();
+        config.fan.mode = FanMode::Custom;
+        config.fan.custom = safe;
+        if let Err(err) = config.save(&self.config_path) {
+            let _ = self.sysfs.disable_fan_curve();
+            return Err(io_error(err));
+        }
+        inner.config = config;
+        Ok(safe.to_vec())
+    }
+
+    fn apply_fan_config(&self, fan: &FanConfig) -> io::Result<()> {
+        match fan.points() {
+            Some(points) => self.sysfs.set_fan_curve(points).map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    /// Re-applies a non-Auto curve after firmware or power-profiles-daemon
+    /// reset it when the platform profile changed.
+    pub async fn on_external_profile_changed(&self) {
+        let mode = {
+            let inner = self.inner.lock().await;
+            inner.config.fan.mode
+        };
+        if mode == FanMode::Auto {
+            return;
+        }
+        sleep(self.profile_settle).await;
+        let fan = {
+            let inner = self.inner.lock().await;
+            inner.config.fan.clone()
+        };
+        if let Err(err) = self.apply_fan_config(&fan) {
+            eprintln!("deckpaneld: reapplying fan curve after profile change failed: {err}");
+        }
+    }
+
+    pub async fn get_ac_policy(&self) -> Result<AcPolicyDto, ServiceError> {
+        let inner = self.inner.lock().await;
+        let on_ac = match self.sysfs.on_ac() {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => -1,
+        };
+        Ok(AcPolicyDto {
+            enabled: inner.config.ac_policy.enabled,
+            ac_preset: inner.config.ac_policy.ac_preset.clone().unwrap_or_default(),
+            battery_preset: inner
+                .config
+                .ac_policy
+                .battery_preset
+                .clone()
+                .unwrap_or_default(),
+            on_ac,
+        })
+    }
+
+    pub async fn set_ac_policy(
+        &self,
+        sender: &str,
+        enabled: bool,
+        ac_preset: &str,
+        battery_preset: &str,
+    ) -> Result<(), ServiceError> {
+        self.authorize(sender).await?;
+        let mut inner = self.inner.lock().await;
+        let mut config = inner.config.clone();
+        let parse = |name: &str| -> Result<Option<String>, ServiceError> {
+            let name = name.trim();
+            if name.is_empty() {
+                Ok(None)
+            } else if config.preset(name).is_some() {
+                Ok(Some(name.to_owned()))
+            } else {
+                Err(ServiceError::InvalidInput(format!(
+                    "unknown preset: {name}"
+                )))
+            }
+        };
+        let ac = parse(ac_preset)?;
+        let battery = parse(battery_preset)?;
+        config.ac_policy = AcPolicyConfig {
+            enabled,
+            ac_preset: ac,
+            battery_preset: battery,
+        };
+        config.save(&self.config_path).map_err(io_error)?;
+        inner.config = config;
+        Ok(())
+    }
+
+    pub fn on_ac(&self) -> Option<bool> {
+        self.sysfs.on_ac()
+    }
+
+    /// Applies the AC or battery preset when the confirmed power source flips.
+    pub async fn on_power_source_changed(&self, on_ac: bool) -> Result<(), ServiceError> {
+        let mut inner = self.inner.lock().await;
+        if !inner.config.ac_policy.enabled || inner.last_on_ac == Some(on_ac) {
+            return Ok(());
+        }
+        inner.last_on_ac = Some(on_ac);
+        let name = if on_ac {
+            inner.config.ac_policy.ac_preset.clone()
+        } else {
+            inner.config.ac_policy.battery_preset.clone()
+        };
+        let Some(name) = name else {
+            return Ok(());
+        };
+        let Some(preset) = inner.config.preset(&name).cloned() else {
+            return Ok(());
+        };
+        let fan = inner.config.fan.clone();
+        let applied = self.apply_preset_locked(&preset, &fan).await?;
+        inner.config.active = Some(preset.name);
+        inner.config.last_watts = Some(applied);
+        inner.config.last_profile = Some(preset.profile);
+        inner.config.save(&self.config_path).map_err(io_error)?;
+        Ok(())
+    }
+
     pub async fn set_tdp(&self, sender: &str, watts: u32) -> Result<(u32, u32, u32), ServiceError> {
         self.set_limits(sender, Watts::flat(watts)).await
     }
@@ -197,11 +401,20 @@ impl Service {
             sppt: limits[1].current,
             fppt: limits[2].current,
         });
+        let fan = inner.config.fan.clone();
         self.profile.set_profile(profile).await.map_err(io_error)?;
         sleep(self.profile_settle).await;
-        if let Some(limits) = limits {
-            self.sysfs.set_power_limits(limits).map_err(io_error)?;
+        let mut result = Ok(());
+        if let Some(limits) = limits
+            && let Err(err) = self.sysfs.set_power_limits(limits)
+        {
+            result = Err(io_error(err));
         }
+        // Changing profile disables the custom curve in the EC; put it back.
+        if let Err(err) = self.apply_fan_config(&fan) {
+            eprintln!("deckpaneld: reapplying fan curve after profile change failed: {err}");
+        }
+        result?;
         inner.config.active = None;
         inner.config.last_profile = Some(profile);
         inner.config.save(&self.config_path).map_err(io_error)?;
@@ -232,7 +445,8 @@ impl Service {
             .preset(name)
             .cloned()
             .ok_or_else(|| ServiceError::InvalidInput(format!("unknown preset: {name}")))?;
-        let applied = self.apply_preset_locked(&preset).await?;
+        let fan = inner.config.fan.clone();
+        let applied = self.apply_preset_locked(&preset, &fan).await?;
         inner.config.active = Some(preset.name);
         inner.config.last_watts = Some(applied);
         inner.config.last_profile = Some(preset.profile);
@@ -240,16 +454,27 @@ impl Service {
         Ok(())
     }
 
-    async fn apply_preset_locked(&self, preset: &Preset) -> Result<Watts, ServiceError> {
-        // Profile first: the firmware may reset limits when the profile changes.
+    async fn apply_preset_locked(
+        &self,
+        preset: &Preset,
+        fan: &FanConfig,
+    ) -> Result<Watts, ServiceError> {
+        // Profile first: the firmware may reset limits and the fan curve.
         self.profile
             .set_profile(preset.profile)
             .await
             .map_err(io_error)?;
         sleep(self.profile_settle).await;
-        self.sysfs
-            .set_power_limits(preset.watts)
-            .map_err(io_error)
+        let mut result = Ok(());
+        let mut applied = Watts::flat(0);
+        match self.sysfs.set_power_limits(preset.watts) {
+            Ok(watts) => applied = watts,
+            Err(err) => result = Err(io_error(err)),
+        }
+        if let Err(err) = self.apply_fan_config(fan) {
+            eprintln!("deckpaneld: reapplying fan curve after preset failed: {err}");
+        }
+        result.map(|()| applied)
     }
 
     pub async fn save_preset(&self, sender: &str, preset: PresetDto) -> Result<(), ServiceError> {
@@ -373,15 +598,10 @@ impl Service {
     }
 
     /// Sleeps, reboots or powers off through logind with `SD_LOGIND_SKIP_INHIBITORS`.
-    pub async fn power_action(
-        &self,
-        sender: &str,
-        action: &str,
-    ) -> Result<(), ServiceError> {
+    pub async fn power_action(&self, sender: &str, action: &str) -> Result<(), ServiceError> {
         self.authorize_power(sender).await?;
-        let action = PowerAction::parse(action).ok_or_else(|| {
-            ServiceError::InvalidInput(format!("unknown power action: {action}"))
-        })?;
+        let action = PowerAction::parse(action)
+            .ok_or_else(|| ServiceError::InvalidInput(format!("unknown power action: {action}")))?;
 
         if action != PowerAction::Suspend {
             let update_inhibitor = self
@@ -411,56 +631,116 @@ impl Service {
     /// resume, without asking polkit. Each step is best-effort so one failure
     /// does not skip the later ones.
     pub async fn restore_all(&self) -> Result<(), ServiceError> {
-        let (preset, last_profile, last_watts, charge_limit) = {
+        let (ac_preset, preset, last_profile, last_watts, charge_limit, fan, on_ac, ac_enabled) = {
             let inner = self.inner.lock().await;
+            let on_ac = self.sysfs.on_ac();
+            let ac_enabled = inner.config.ac_policy.enabled;
+            let ac_preset = if ac_enabled && on_ac.is_some() {
+                let name = match on_ac {
+                    Some(true) => inner.config.ac_policy.ac_preset.as_deref(),
+                    Some(false) => inner.config.ac_policy.battery_preset.as_deref(),
+                    None => None,
+                };
+                name.and_then(|name| inner.config.preset(name).cloned())
+            } else {
+                None
+            };
             let preset = inner
                 .config
                 .active
                 .as_deref()
                 .and_then(|name| inner.config.preset(name).cloned());
             (
+                ac_preset,
                 preset,
                 inner.config.last_profile,
                 inner.config.last_watts,
                 inner.config.charge_limit,
+                inner.config.fan.clone(),
+                on_ac,
+                ac_enabled,
             )
         };
 
-        let target_profile = preset
-            .as_ref()
-            .map(|preset| preset.profile)
-            .or(last_profile);
-        let target_watts = preset.as_ref().map(|preset| preset.watts).or(last_watts);
+        // 1. The AC policy may pick a different preset for the current source.
+        let target_preset = ac_preset.as_ref().or(preset.as_ref());
 
+        // 2. Platform profile.
+        let target_profile = target_preset.map(|preset| preset.profile).or(last_profile);
+        let mut profile_settled = false;
         if let Some(profile) = target_profile {
             match self.profile.set_profile(profile).await {
-                Ok(()) => sleep(self.profile_settle).await,
+                Ok(()) => profile_settled = true,
                 Err(err) => {
                     eprintln!("deckpaneld: restoring profile after startup/resume failed: {err}");
                 }
             }
         }
-        if let Some(watts) = target_watts
-            && let Err(err) = self.sysfs.set_power_limits(watts)
-        {
-            eprintln!("deckpaneld: restoring power limits after startup/resume failed: {err}");
+        // 3. Give firmware and EC time to settle after the profile change.
+        if profile_settled {
+            sleep(self.profile_settle).await;
         }
+        // 4. Power limits.
+        let target_watts = target_preset.map(|preset| preset.watts).or(last_watts);
+        let mut applied_watts = None;
+        if let Some(watts) = target_watts {
+            match self.sysfs.set_power_limits(watts) {
+                Ok(applied) => applied_watts = Some(applied),
+                Err(err) => {
+                    eprintln!(
+                        "deckpaneld: restoring power limits after startup/resume failed: {err}"
+                    );
+                }
+            }
+        }
+        // 5. Fan curve (after the profile settle).
+        if let Err(err) = self.apply_fan_config(&fan) {
+            eprintln!("deckpaneld: restoring fan curve after startup/resume failed: {err}");
+        }
+        // 6. Charge limit.
         if let Some(percent) = charge_limit
             && let Err(err) = self.sysfs.set_charge_limit(percent)
         {
             eprintln!("deckpaneld: restoring charge limit after startup/resume failed: {err}");
         }
+
+        if ac_enabled && let Some(on_ac) = on_ac {
+            let mut inner = self.inner.lock().await;
+            inner.last_on_ac = Some(on_ac);
+            if let Some(preset) = &ac_preset {
+                inner.config.active = Some(preset.name.clone());
+                inner.config.last_watts = Some(applied_watts.unwrap_or(preset.watts));
+                inner.config.last_profile = Some(preset.profile);
+                if let Err(err) = inner.config.save(&self.config_path) {
+                    eprintln!("deckpaneld: saving AC policy preset failed: {err}");
+                }
+            }
+        }
         Ok(())
     }
 
-    /// Releases InputPlumber intercept mode on daemon shutdown.
+    /// Releases InputPlumber intercept mode and returns the fan to firmware
+    /// automatic on daemon shutdown.
     pub async fn shutdown(&self) -> io::Result<()> {
-        let mut owners = self.owners.lock().await;
-        if owners.panel.is_empty() && owners.hotkey.is_empty() {
-            return Ok(());
-        }
-        *owners = Owners::default();
-        self.intercept.set_intercept(false).await
+        let intercept_result = {
+            let mut owners = self.owners.lock().await;
+            if owners.panel.is_empty() && owners.hotkey.is_empty() {
+                Ok(())
+            } else {
+                *owners = Owners::default();
+                self.intercept.set_intercept(false).await
+            }
+        };
+        let fan_mode = {
+            let inner = self.inner.lock().await;
+            inner.config.fan.mode
+        };
+        let fan_result = if fan_mode != FanMode::Auto {
+            self.sysfs.disable_fan_curve()
+        } else {
+            Ok(())
+        };
+        intercept_result.and(fan_result)
     }
 }
 
@@ -530,6 +810,31 @@ mod tests {
             "class/power_supply/BAT0/charge_control_end_threshold",
             "80\n",
         );
+        write_file(root, "class/power_supply/AC0/online", "0\n");
+        let fan = "class/hwmon/hwmon7";
+        write_file(root, &format!("{fan}/name"), "asus_custom_fan_curve\n");
+        for ch in ["pwm1", "pwm2"] {
+            write_file(root, &format!("{fan}/{ch}_enable"), "2\n");
+            for n in 1..=8 {
+                write_file(root, &format!("{fan}/{ch}_auto_point{n}_temp"), "40\n");
+                write_file(root, &format!("{fan}/{ch}_auto_point{n}_pwm"), "0\n");
+            }
+        }
+    }
+
+    fn fan_enable(root: &Path, ch: &str) -> String {
+        fs::read_to_string(root.join(format!("class/hwmon/hwmon7/{ch}_enable")))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    fn fan_pwm(root: &Path, ch: &str, n: usize) -> u8 {
+        fs::read_to_string(root.join(format!("class/hwmon/hwmon7/{ch}_auto_point{n}_pwm")))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
     }
 
     struct MockAuth {
@@ -549,11 +854,7 @@ mod tests {
             })
         }
 
-        fn authorize_action<'a>(
-            &'a self,
-            sender: &'a str,
-            action: &'a str,
-        ) -> BoxFuture<'a, bool> {
+        fn authorize_action<'a>(&'a self, sender: &'a str, action: &'a str) -> BoxFuture<'a, bool> {
             let entry = format!("{action}:{sender}");
             let calls = self.power_calls.clone();
             let allow = self.allow;
@@ -1058,7 +1359,10 @@ mod tests {
         let service = env.service();
         for bad in ["", "hibernate", "SUSPEND", " suspend", "suspend ", " rebot"] {
             let err = zbus::block_on(service.power_action(":1.7", bad)).unwrap_err();
-            assert!(matches!(err, ServiceError::InvalidInput(_)), "{bad:?}: {err:?}");
+            assert!(
+                matches!(err, ServiceError::InvalidInput(_)),
+                "{bad:?}: {err:?}"
+            );
         }
         assert!(env.power_calls.lock().unwrap().is_empty());
         zbus::block_on(service.power_action(":1.7", "power-off")).unwrap();
@@ -1130,5 +1434,284 @@ mod tests {
         zbus::block_on(service.restore_all()).unwrap();
         assert!(env.profile_calls.lock().unwrap().is_empty());
         assert_eq!(current_limits(&env.sysfs)[0].current, 12);
+    }
+
+    #[test]
+    fn fan_modes_write_both_channels_with_safety_and_auto_returns_firmware() {
+        let env = Env::new();
+        let service = env.service();
+        zbus::block_on(service.set_fan_mode(":1.1", "quiet")).unwrap();
+        let state = zbus::block_on(service.get_fan_state()).unwrap();
+        assert!(state.available);
+        assert_eq!(state.mode, "quiet");
+        assert_eq!(state.active_points.len(), 8);
+        assert_eq!(fan_enable(env._dir.path(), "pwm1"), "1");
+        assert_eq!(fan_enable(env._dir.path(), "pwm2"), "1");
+        assert_eq!(
+            fan_pwm(env._dir.path(), "pwm2", 8),
+            deckpanel_core::fan_pct_to_pwm(95)
+        );
+
+        let requested = vec![
+            (20, 0),
+            (70, 0),
+            (75, 0),
+            (80, 0),
+            (85, 0),
+            (90, 0),
+            (96, 0),
+            (99, 0),
+        ];
+        let applied = zbus::block_on(service.set_custom_fan_curve(":1.1", requested)).unwrap();
+        let expected = deckpanel_core::enforce_fan_safety([
+            (20, 0),
+            (70, 0),
+            (75, 0),
+            (80, 0),
+            (85, 0),
+            (90, 0),
+            (96, 0),
+            (99, 0),
+        ]);
+        assert_eq!(applied, expected.to_vec());
+        assert_eq!(
+            fan_pwm(env._dir.path(), "pwm1", 8),
+            deckpanel_core::fan_pct_to_pwm(100)
+        );
+        let config = Config::load(&env.config_path).unwrap();
+        assert_eq!(config.fan.mode, FanMode::Custom);
+        assert_eq!(config.fan.custom, expected);
+
+        zbus::block_on(service.set_fan_mode(":1.1", "auto")).unwrap();
+        assert_eq!(fan_enable(env._dir.path(), "pwm1"), "3");
+        assert_eq!(fan_enable(env._dir.path(), "pwm2"), "3");
+        assert_eq!(
+            Config::load(&env.config_path).unwrap().fan.mode,
+            FanMode::Auto
+        );
+    }
+
+    #[test]
+    fn fan_write_failure_falls_back_auto_and_reports_error() {
+        let env = Env::new();
+        let bad = env
+            ._dir
+            .path()
+            .join("class/hwmon/hwmon7/pwm2_auto_point8_pwm");
+        fs::remove_file(&bad).unwrap();
+        fs::create_dir(&bad).unwrap();
+        let service = env.service();
+        let err = zbus::block_on(service.set_fan_mode(":1.1", "cool")).unwrap_err();
+        assert!(matches!(err, ServiceError::Failed(_)));
+        assert_eq!(fan_enable(env._dir.path(), "pwm1"), "3");
+        assert_eq!(fan_enable(env._dir.path(), "pwm2"), "3");
+        assert_eq!(
+            Config::load(&env.config_path).unwrap().fan.mode,
+            FanMode::Auto
+        );
+    }
+
+    #[test]
+    fn fan_unavailable_returns_clear_error() {
+        let env = Env::new();
+        fs::remove_dir_all(env._dir.path().join("class/hwmon/hwmon7")).unwrap();
+        let service = env.service();
+        let state = zbus::block_on(service.get_fan_state()).unwrap();
+        assert!(!state.available);
+        let err = zbus::block_on(service.set_fan_mode(":1.1", "quiet")).unwrap_err();
+        assert!(matches!(err, ServiceError::InvalidInput(_)));
+        let err =
+            zbus::block_on(service.set_custom_fan_curve(":1.1", vec![(40, 50); 8])).unwrap_err();
+        assert!(matches!(err, ServiceError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn profile_and_preset_changes_reapply_custom_fan_curve() {
+        let env = Env::new();
+        let service = env.service();
+        zbus::block_on(service.save_preset(":1.1", test_preset())).unwrap();
+        zbus::block_on(service.set_fan_mode(":1.1", "quiet")).unwrap();
+        assert_eq!(fan_enable(env._dir.path(), "pwm1"), "1");
+
+        // Simulate firmware disabling the custom curve on a profile change.
+        write_file(env._dir.path(), "class/hwmon/hwmon7/pwm1_enable", "2\n");
+        write_file(env._dir.path(), "class/hwmon/hwmon7/pwm2_enable", "2\n");
+        zbus::block_on(service.set_profile(":1.1", "performance")).unwrap();
+        assert_eq!(fan_enable(env._dir.path(), "pwm1"), "1");
+
+        write_file(env._dir.path(), "class/hwmon/hwmon7/pwm1_enable", "2\n");
+        zbus::block_on(service.apply_preset(":1.1", "Test")).unwrap();
+        assert_eq!(fan_enable(env._dir.path(), "pwm1"), "1");
+
+        // PPD ActiveProfile signal path re-applies after its settle delay.
+        write_file(env._dir.path(), "class/hwmon/hwmon7/pwm1_enable", "2\n");
+        zbus::block_on(service.on_external_profile_changed());
+        assert_eq!(fan_enable(env._dir.path(), "pwm1"), "1");
+    }
+
+    #[test]
+    fn shutdown_returns_fan_to_auto_even_without_intercept_owners() {
+        let env = Env::new();
+        let service = env.service();
+        zbus::block_on(service.set_fan_mode(":1.1", "cool")).unwrap();
+        assert_eq!(fan_enable(env._dir.path(), "pwm1"), "1");
+        zbus::block_on(service.shutdown()).unwrap();
+        assert_eq!(fan_enable(env._dir.path(), "pwm1"), "3");
+        assert_eq!(fan_enable(env._dir.path(), "pwm2"), "3");
+
+        // With intercept owners both are released.
+        zbus::block_on(service.set_fan_mode(":1.1", "quiet")).unwrap();
+        zbus::block_on(service.set_input_intercept(":1.5", true)).unwrap();
+        zbus::block_on(service.shutdown()).unwrap();
+        assert_eq!(fan_enable(env._dir.path(), "pwm1"), "3");
+        assert_eq!(
+            env.intercept_calls.lock().unwrap().as_slice(),
+            [true, false]
+        );
+    }
+
+    #[test]
+    fn restore_all_applies_fan_after_profile_and_restores_ac_preset() {
+        let env = Env::new();
+        {
+            let service = env.service();
+            zbus::block_on(service.save_preset(":1.1", test_preset())).unwrap();
+            zbus::block_on(service.save_preset(
+                ":1.1",
+                PresetDto {
+                    name: "OnBattery".into(),
+                    spl: 8,
+                    sppt: 8,
+                    fppt: 8,
+                    profile: "low-power".into(),
+                },
+            ))
+            .unwrap();
+            zbus::block_on(service.set_fan_mode(":1.1", "quiet")).unwrap();
+            zbus::block_on(service.set_ac_policy(":1.1", true, "Test", "OnBattery")).unwrap();
+        }
+        write_file(env._dir.path(), "class/power_supply/AC0/online", "1\n");
+        write_file(env._dir.path(), "class/hwmon/hwmon7/pwm1_enable", "2\n");
+        write_file(env._dir.path(), "class/hwmon/hwmon7/pwm2_enable", "2\n");
+        env.profile_calls.lock().unwrap().clear();
+
+        let restored = env.service();
+        zbus::block_on(restored.restore_all()).unwrap();
+        assert_eq!(
+            env.profile_calls.lock().unwrap().as_slice(),
+            [Profile::Balanced]
+        );
+        let limits = current_limits(&env.sysfs);
+        assert_eq!(
+            (limits[0].current, limits[1].current, limits[2].current),
+            (11, 12, 13)
+        );
+        assert_eq!(fan_enable(env._dir.path(), "pwm1"), "1");
+        assert_eq!(fan_enable(env._dir.path(), "pwm2"), "1");
+        let state = zbus::block_on(restored.get_state()).unwrap();
+        assert_eq!(state.active_preset, "Test");
+
+        // Resume on battery picks the battery preset.
+        write_file(env._dir.path(), "class/power_supply/AC0/online", "0\n");
+        env.profile_calls.lock().unwrap().clear();
+        zbus::block_on(restored.restore_all()).unwrap();
+        assert_eq!(
+            env.profile_calls.lock().unwrap().as_slice(),
+            [Profile::LowPower]
+        );
+        let state = zbus::block_on(restored.get_state()).unwrap();
+        assert_eq!(state.active_preset, "OnBattery");
+        assert_eq!((current_limits(&env.sysfs)[0].current,), (8,));
+    }
+
+    #[test]
+    fn power_source_change_applies_presets_fan_and_saves_active() {
+        let env = Env::new();
+        let service = env.service();
+        zbus::block_on(service.save_preset(":1.1", test_preset())).unwrap();
+        zbus::block_on(service.save_preset(
+            ":1.1",
+            PresetDto {
+                name: "OnBattery".into(),
+                spl: 8,
+                sppt: 8,
+                fppt: 8,
+                profile: "low-power".into(),
+            },
+        ))
+        .unwrap();
+        zbus::block_on(service.set_fan_mode(":1.1", "cool")).unwrap();
+        zbus::block_on(service.set_ac_policy(":1.1", true, "Test", "OnBattery")).unwrap();
+
+        write_file(env._dir.path(), "class/power_supply/AC0/online", "1\n");
+        write_file(env._dir.path(), "class/hwmon/hwmon7/pwm1_enable", "2\n");
+        env.profile_calls.lock().unwrap().clear();
+        zbus::block_on(service.on_power_source_changed(true)).unwrap();
+        assert_eq!(
+            env.profile_calls.lock().unwrap().as_slice(),
+            [Profile::Balanced]
+        );
+        assert_eq!(fan_enable(env._dir.path(), "pwm1"), "1");
+        assert_eq!(
+            zbus::block_on(service.get_state()).unwrap().active_preset,
+            "Test"
+        );
+        assert_eq!(
+            Config::load(&env.config_path).unwrap().active.as_deref(),
+            Some("Test")
+        );
+
+        // Same source again is ignored (no extra profile write).
+        zbus::block_on(service.on_power_source_changed(true)).unwrap();
+        assert_eq!(env.profile_calls.lock().unwrap().len(), 1);
+
+        write_file(env._dir.path(), "class/power_supply/AC0/online", "0\n");
+        env.profile_calls.lock().unwrap().clear();
+        zbus::block_on(service.on_power_source_changed(false)).unwrap();
+        assert_eq!(
+            env.profile_calls.lock().unwrap().as_slice(),
+            [Profile::LowPower]
+        );
+        assert_eq!(
+            zbus::block_on(service.get_state()).unwrap().active_preset,
+            "OnBattery"
+        );
+
+        // Deleting a referenced preset clears it and a later event does nothing.
+        zbus::block_on(service.delete_preset(":1.1", "OnBattery")).unwrap();
+        assert_eq!(
+            Config::load(&env.config_path)
+                .unwrap()
+                .ac_policy
+                .battery_preset,
+            None
+        );
+        env.profile_calls.lock().unwrap().clear();
+        zbus::block_on(service.on_power_source_changed(true)).unwrap();
+        assert_eq!(
+            env.profile_calls.lock().unwrap().as_slice(),
+            [Profile::Balanced]
+        );
+    }
+
+    #[test]
+    fn ac_policy_validates_presets_and_reports_live_source() {
+        let env = Env::new();
+        let service = env.service();
+        write_file(env._dir.path(), "class/power_supply/AC0/online", "1\n");
+        let err = zbus::block_on(service.set_ac_policy(":1.1", true, "Missing", "")).unwrap_err();
+        assert!(matches!(err, ServiceError::InvalidInput(_)));
+        let initial = zbus::block_on(service.get_ac_policy()).unwrap();
+        assert!(!initial.enabled);
+        assert_eq!(initial.on_ac, 1);
+        assert_eq!(initial.ac_preset, "");
+
+        zbus::block_on(service.set_ac_policy(":1.1", true, "Silent", "")).unwrap();
+        let policy = zbus::block_on(service.get_ac_policy()).unwrap();
+        assert!(policy.enabled);
+        assert_eq!(policy.ac_preset, "Silent");
+        assert_eq!(policy.battery_preset, "");
+        write_file(env._dir.path(), "class/power_supply/AC0/online", "0\n");
+        assert_eq!(zbus::block_on(service.get_ac_policy()).unwrap().on_ac, 0);
     }
 }

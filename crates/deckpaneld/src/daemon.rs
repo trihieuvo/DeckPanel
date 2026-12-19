@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use deckpanel_ipc::{InhibitorDto, PresetDto, State};
+use deckpanel_ipc::{AcPolicyDto, FanStateDto, InhibitorDto, PresetDto, State};
 use zbus::message::Header;
 
 use crate::service::Service;
@@ -120,5 +120,45 @@ impl DaemonInterface {
     ) -> zbus::fdo::Result<()> {
         let sender = sender_of(&header)?;
         Ok(self.service.power_action(&sender, action).await?)
+    }
+
+    async fn get_fan_state(&self) -> zbus::fdo::Result<FanStateDto> {
+        Ok(self.service.get_fan_state().await?)
+    }
+
+    async fn set_fan_mode(
+        &self,
+        mode: &str,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let sender = sender_of(&header)?;
+        Ok(self.service.set_fan_mode(&sender, mode).await?)
+    }
+
+    async fn set_custom_fan_curve(
+        &self,
+        points: Vec<(u8, u8)>,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<Vec<(u8, u8)>> {
+        let sender = sender_of(&header)?;
+        Ok(self.service.set_custom_fan_curve(&sender, points).await?)
+    }
+
+    async fn get_ac_policy(&self) -> zbus::fdo::Result<AcPolicyDto> {
+        Ok(self.service.get_ac_policy().await?)
+    }
+
+    async fn set_ac_policy(
+        &self,
+        enabled: bool,
+        ac_preset: &str,
+        battery_preset: &str,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let sender = sender_of(&header)?;
+        Ok(self
+            .service
+            .set_ac_policy(&sender, enabled, ac_preset, battery_preset)
+            .await?)
     }
 }

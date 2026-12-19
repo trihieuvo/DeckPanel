@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use deckpanel_core::{CHARGE_LIMIT_RANGE, Profile, Sysfs};
-use deckpanel_ipc::{DaemonProxy, PresetDto, State};
+use deckpanel_core::{CHARGE_LIMIT_RANGE, FAN_TEMPS, FanMode, Profile, Sysfs};
+use deckpanel_ipc::{AcPolicyDto, DaemonProxy, FanStateDto, PresetDto, State};
 use zbus::Connection;
 
 const HELP: &str = "\
@@ -17,6 +17,11 @@ Lệnh:
   limits <spl> <sppt> <fppt>                      Đặt từng giới hạn công suất (W)
   profile <low-power|balanced|performance>        Đổi chế độ điện
   charge <40-100>                                 Đặt giới hạn sạc pin (%)
+  fan                                             Xem đường cong quạt
+  fan <auto|quiet|cool|custom>                    Đổi chế độ quạt
+  fan curve <p1> ... <p8>                         Đặt 8 điểm % (hoặc temp:pct)
+  ac                                              Xem tự đổi preset theo nguồn
+  ac <on|off> [preset cắm] [preset pin]           Bật/tắt (dùng - để bỏ gán)
   preset list                                    Liệt kê preset
   preset apply <name>                             Áp dụng preset
   preset save <name> <spl> <sppt> <fppt> <profile>
@@ -44,7 +49,26 @@ enum Command {
     Limits { spl: u32, sppt: u32, fppt: u32 },
     Profile(Profile),
     Charge(u8),
+    Fan(FanCommand),
+    Ac(AcCommand),
     Preset(PresetCommand),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FanCommand {
+    Show,
+    Mode(FanMode),
+    Curve([(u8, u8); 8]),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AcCommand {
+    Show,
+    Set {
+        enabled: bool,
+        ac_preset: Option<String>,
+        battery_preset: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +110,34 @@ fn parse_charge(s: &str) -> Result<u8, String> {
     Ok(value)
 }
 
+fn parse_fan_pct(s: &str) -> Result<u8, String> {
+    let value = s
+        .parse::<u8>()
+        .map_err(|_| format!("phần trăm quạt phải là số nguyên 0..=100: {s}"))?;
+    if value > 100 {
+        return Err(format!("phần trăm quạt phải nằm trong 0..=100: {s}"));
+    }
+    Ok(value)
+}
+
+fn parse_fan_curve(args: &[String]) -> Result<[(u8, u8); 8], String> {
+    if args.len() != 8 {
+        return Err("cách dùng: fan curve <p1> ... <p8> (hoặc temp:pct)".to_owned());
+    }
+    let mut points = [(0u8, 0u8); 8];
+    for (index, raw) in args.iter().enumerate() {
+        points[index] = if let Some((temp, pct)) = raw.split_once(':') {
+            let temp = temp
+                .parse::<u8>()
+                .map_err(|_| format!("nhiệt độ quạt phải là số nguyên 0..=255: {temp}"))?;
+            (temp, parse_fan_pct(pct)?)
+        } else {
+            (FAN_TEMPS[index], parse_fan_pct(raw)?)
+        };
+    }
+    Ok(points)
+}
+
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
     let args: Vec<String> = args.into_iter().collect();
 
@@ -113,6 +165,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                     .ok_or_else(|| "thiếu giá trị cho --sysfs-root".to_owned())?;
                 sysfs_root = Some(PathBuf::from(value));
                 i += 2;
+            }
+            "-" => {
+                rest.push(args[i].clone());
+                i += 1;
             }
             arg if arg.starts_with('-') => {
                 return Err(format!("tùy chọn không hợp lệ: {arg}"));
@@ -162,6 +218,49 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 return Err("cách dùng: charge <40-100>".to_owned());
             }
             Command::Charge(parse_charge(&rest[1])?)
+        }
+        "fan" => {
+            let command = match rest.get(1).map(String::as_str) {
+                None => FanCommand::Show,
+                Some(mode @ ("auto" | "quiet" | "cool" | "custom")) if rest.len() == 2 => {
+                    FanCommand::Mode(mode.parse::<FanMode>().map_err(|e| e.to_string())?)
+                }
+                Some("curve") => FanCommand::Curve(parse_fan_curve(&rest[2..])?),
+                Some(_) => {
+                    return Err(
+                        "cách dùng: fan [auto|quiet|cool|custom|curve <p1> ... <p8>]".to_owned(),
+                    );
+                }
+            };
+            Command::Fan(command)
+        }
+        "ac" => {
+            let command = if rest.len() == 1 {
+                AcCommand::Show
+            } else if (2..=4).contains(&rest.len()) {
+                let enabled = match rest[1].as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        return Err("cách dùng: ac [on|off [preset cắm] [preset pin]]".to_owned());
+                    }
+                };
+                let preset = |value: &str| {
+                    if value == "-" {
+                        String::new()
+                    } else {
+                        value.to_owned()
+                    }
+                };
+                AcCommand::Set {
+                    enabled,
+                    ac_preset: rest.get(2).map(|value| preset(value)),
+                    battery_preset: rest.get(3).map(|value| preset(value)),
+                }
+            } else {
+                return Err("cách dùng: ac [on|off [preset cắm] [preset pin]]".to_owned());
+            };
+            Command::Ac(command)
         }
         "preset" => {
             if rest.len() < 2 {
@@ -270,6 +369,47 @@ fn print_presets(presets: &[PresetDto], indent: &str) {
     }
 }
 
+fn format_fan_points(points: &[(u8, u8)]) -> String {
+    points
+        .iter()
+        .map(|(temp, pct)| format!("{temp}°C:{pct}%"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn print_fan_state(state: &FanStateDto) {
+    if !state.available {
+        println!("Fan: không hỗ trợ đường cong quạt");
+        return;
+    }
+    println!("Fan mode: {}", state.mode);
+    println!("Active points: {}", format_fan_points(&state.active_points));
+    println!("Custom points: {}", format_fan_points(&state.custom_points));
+}
+
+fn preset_or_default(name: &str) -> &str {
+    if name.is_empty() {
+        "không đổi"
+    } else {
+        name
+    }
+}
+
+fn print_ac_policy(policy: &AcPolicyDto) {
+    println!("AC policy: {}", if policy.enabled { "bật" } else { "tắt" });
+    println!("Khi cắm sạc: {}", preset_or_default(&policy.ac_preset));
+    println!(
+        "Khi dùng pin: {}",
+        preset_or_default(&policy.battery_preset)
+    );
+    let source = match policy.on_ac {
+        1 => "đang cắm sạc",
+        0 => "đang dùng pin",
+        _ => "không rõ",
+    };
+    println!("Nguồn hiện tại: {source}");
+}
+
 fn run_status_direct(cli: &Cli) -> Result<(), String> {
     let sysfs = Sysfs::new(
         cli.sysfs_root
@@ -362,6 +502,60 @@ async fn run(cli: &Cli) -> Result<(), String> {
                 .map_err(|e| format!("không đặt được giới hạn sạc: {}", one_line(e)))?;
             println!("Charge limit: {percent}%");
         }
+        Command::Fan(cmd) => match cmd {
+            FanCommand::Show => {
+                let state = proxy
+                    .get_fan_state()
+                    .await
+                    .map_err(|e| format!("không đọc được trạng thái quạt: {}", one_line(e)))?;
+                print_fan_state(&state);
+            }
+            FanCommand::Mode(mode) => {
+                proxy
+                    .set_fan_mode(mode.as_str())
+                    .await
+                    .map_err(|e| format!("không đổi được chế độ quạt: {}", one_line(e)))?;
+                println!("Fan mode: {}", mode.as_str());
+            }
+            FanCommand::Curve(points) => {
+                let applied = proxy
+                    .set_custom_fan_curve(points.to_vec())
+                    .await
+                    .map_err(|e| format!("không đặt được đường cong quạt: {}", one_line(e)))?;
+                println!("Fan curve: {}", format_fan_points(&applied));
+            }
+        },
+        Command::Ac(cmd) => match cmd {
+            AcCommand::Show => {
+                let policy = proxy
+                    .get_ac_policy()
+                    .await
+                    .map_err(|e| format!("không đọc được chính sách AC: {}", one_line(e)))?;
+                print_ac_policy(&policy);
+            }
+            AcCommand::Set {
+                enabled,
+                ac_preset,
+                battery_preset,
+            } => {
+                let current = proxy
+                    .get_ac_policy()
+                    .await
+                    .map_err(|e| format!("không đọc được chính sách AC: {}", one_line(e)))?;
+                let ac = ac_preset.clone().unwrap_or(current.ac_preset);
+                let battery = battery_preset.clone().unwrap_or(current.battery_preset);
+                proxy
+                    .set_ac_policy(*enabled, &ac, &battery)
+                    .await
+                    .map_err(|e| format!("không đặt được chính sách AC: {}", one_line(e)))?;
+                println!(
+                    "AC policy: {} (cắm: {}, pin: {})",
+                    if *enabled { "bật" } else { "tắt" },
+                    preset_or_default(&ac),
+                    preset_or_default(&battery)
+                );
+            }
+        },
         Command::Preset(cmd) => match cmd {
             PresetCommand::List => {
                 let state = proxy
@@ -504,6 +698,50 @@ mod tests {
     }
 
     #[test]
+    fn fan_and_ac_commands() {
+        assert_eq!(ok(&["fan"]).command, Command::Fan(FanCommand::Show));
+        assert_eq!(
+            ok(&["fan", "quiet"]).command,
+            Command::Fan(FanCommand::Mode(FanMode::Quiet))
+        );
+        let Command::Fan(FanCommand::Curve(points)) = ok(&[
+            "fan", "curve", "10", "20", "30", "40", "50", "60", "70", "80",
+        ])
+        .command
+        else {
+            panic!("expected fan curve");
+        };
+        assert_eq!(points[0], (FAN_TEMPS[0], 10));
+        assert_eq!(points[7], (FAN_TEMPS[7], 80));
+        let Command::Fan(FanCommand::Curve(points)) = ok(&[
+            "fan", "curve", "40:5", "45:10", "55:18", "65:28", "75:45", "80:60", "85:78", "90:95",
+        ])
+        .command
+        else {
+            panic!("expected fan curve");
+        };
+        assert_eq!(points[0], (40, 5));
+
+        assert_eq!(ok(&["ac"]).command, Command::Ac(AcCommand::Show));
+        assert_eq!(
+            ok(&["ac", "on", "Turbo", "-"]).command,
+            Command::Ac(AcCommand::Set {
+                enabled: true,
+                ac_preset: Some("Turbo".into()),
+                battery_preset: Some(String::new()),
+            })
+        );
+        assert_eq!(
+            ok(&["ac", "off"]).command,
+            Command::Ac(AcCommand::Set {
+                enabled: false,
+                ac_preset: None,
+                battery_preset: None,
+            })
+        );
+    }
+
+    #[test]
     fn presets() {
         assert_eq!(
             ok(&["preset", "list"]).command,
@@ -538,6 +776,10 @@ mod tests {
         assert!(parse(&["tdp", "15", "20"]).is_err());
         assert!(parse(&["limits", "10", "15"]).is_err());
         assert!(parse(&["profile", "turbo"]).is_err());
+        assert!(parse(&["fan", "turbo"]).is_err());
+        assert!(parse(&["fan", "curve", "10"]).is_err());
+        assert!(parse(&["fan", "curve", "1", "2", "3", "4", "5", "6", "7", "101"]).is_err());
+        assert!(parse(&["ac", "maybe"]).is_err());
         assert!(parse(&["preset"]).is_err());
         assert!(parse(&["preset", "save", "X", "1", "2", "3"]).is_err());
         assert!(parse(&["--bogus"]).is_err());

@@ -78,6 +78,24 @@ pub struct State {
     pub active_preset: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct FanStateDto {
+    pub available: bool,
+    /// [`deckpanel_core::FanMode::as_str`]
+    pub mode: String,
+    pub active_points: Vec<(u8, u8)>,
+    pub custom_points: Vec<(u8, u8)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct AcPolicyDto {
+    pub enabled: bool,
+    pub ac_preset: String,
+    pub battery_preset: String,
+    /// -1 unknown, 0 on battery, 1 on AC.
+    pub on_ac: i8,
+}
+
 /// An inhibitor reported by systemd-logind (`ListInhibitors`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct InhibitorDto {
@@ -156,4 +174,19 @@ pub trait Daemon {
     fn list_inhibitors(&self) -> zbus::Result<Vec<InhibitorDto>>;
     /// `action` is `suspend`, `reboot` or `power-off`.
     fn power_action(&self, action: &str) -> zbus::Result<()>;
+
+    fn get_fan_state(&self) -> zbus::Result<FanStateDto>;
+    /// `mode` is `auto`, `quiet`, `cool` or `custom`.
+    fn set_fan_mode(&self, mode: &str) -> zbus::Result<()>;
+    /// Eight (temperature °C, percent) points; returns the clamped points.
+    fn set_custom_fan_curve(&self, points: Vec<(u8, u8)>) -> zbus::Result<Vec<(u8, u8)>>;
+
+    fn get_ac_policy(&self) -> zbus::Result<AcPolicyDto>;
+    /// An empty preset string means "no preset switch" for that source.
+    fn set_ac_policy(
+        &self,
+        enabled: bool,
+        ac_preset: &str,
+        battery_preset: &str,
+    ) -> zbus::Result<()>;
 }

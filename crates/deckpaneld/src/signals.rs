@@ -4,7 +4,7 @@ use futures_channel::oneshot;
 use futures_util::stream::StreamExt;
 use zbus::{Connection, MatchRule, MessageStream, message::Type as MessageType};
 
-use crate::service::Service;
+use crate::{intercept::name_has_owner, service::Service};
 
 /// Puts SIGTERM/SIGINT in the blocked set of the calling thread so a wait thread can consume them.
 /// Must run before the zbus runtime spawns threads.
@@ -148,6 +148,115 @@ async fn watch_prepare_for_sleep_once(service: &Service, conn: &Connection) -> z
         }
         if let Err(err) = service.rearm_intercept().await {
             eprintln!("deckpaneld: restoring input intercept after resume failed: {err}");
+        }
+    }
+    Ok(())
+}
+
+const AC_DEBOUNCE: Duration = Duration::from_millis(500);
+const UPOWER_BUS: &str = "org.freedesktop.UPower";
+const UPOWER_PATH: &str = "/org/freedesktop/UPower";
+const PPD_BUS: &str = "org.freedesktop.UPower.PowerProfiles";
+const PPD_PATH: &str = "/org/freedesktop/UPower/PowerProfiles";
+
+#[zbus::proxy(
+    interface = "org.freedesktop.UPower",
+    default_service = "org.freedesktop.UPower",
+    default_path = "/org/freedesktop/UPower"
+)]
+trait UPower {
+    #[zbus(property)]
+    fn on_battery(&self) -> zbus::Result<bool>;
+}
+
+fn properties_changed_relevant(message: &zbus::Message, interface: &str, key: &str) -> bool {
+    let Some(signal) = zbus::fdo::PropertiesChanged::from_message(message.clone()) else {
+        return false;
+    };
+    let Ok(args) = signal.args() else {
+        return false;
+    };
+    args.interface_name.as_str() == interface
+        && (args.changed_properties.keys().any(|name| *name == key)
+            || args.invalidated_properties.contains(&key))
+}
+
+/// Watches UPower's `OnBattery` property and switches presets after a short debounce.
+pub async fn watch_upower(service: Arc<Service>, conn: Connection) {
+    loop {
+        if let Err(err) = watch_upower_once(&service, &conn).await {
+            eprintln!("deckpaneld: UPower watcher: {err}");
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn watch_upower_once(service: &Service, conn: &Connection) -> zbus::Result<()> {
+    if !name_has_owner(conn, UPOWER_BUS).await.unwrap_or(false) {
+        eprintln!("deckpaneld: UPower chưa chạy; chưa thể tự đổi preset theo nguồn điện");
+    }
+    let rule = MatchRule::builder()
+        .msg_type(MessageType::Signal)
+        .sender(UPOWER_BUS)
+        .interface("org.freedesktop.DBus.Properties")
+        .member("PropertiesChanged")
+        .path(UPOWER_PATH)
+        .build()?;
+    let mut stream = MessageStream::for_match_rule(rule, conn, None).await?;
+    while let Some(message) = stream.next().await {
+        let message = message?;
+        if !properties_changed_relevant(&message, UPOWER_BUS, "OnBattery") {
+            continue;
+        }
+        // USB-C PD can flicker while negotiating; wait for a stable state.
+        sleep(AC_DEBOUNCE).await;
+        let Some(on_ac) = confirm_on_ac(service, conn).await else {
+            continue;
+        };
+        if let Err(err) = service.on_power_source_changed(on_ac).await {
+            eprintln!("deckpaneld: applying AC policy preset failed: {err}");
+        }
+    }
+    Ok(())
+}
+
+async fn confirm_on_ac(service: &Service, conn: &Connection) -> Option<bool> {
+    if let Some(on_ac) = service.on_ac() {
+        return Some(on_ac);
+    }
+    let proxy = UPowerProxy::builder(conn)
+        .destination(UPOWER_BUS)
+        .path(UPOWER_PATH)
+        .build()
+        .await
+        .ok()?;
+    let on_battery = proxy.on_battery().await.ok()?;
+    Some(!on_battery)
+}
+
+/// Watches `ActiveProfile` from power-profiles-daemon to reapply a custom fan curve.
+pub async fn watch_power_profiles(service: Arc<Service>, conn: Connection) {
+    loop {
+        if let Err(err) = watch_power_profiles_once(&service, &conn).await {
+            eprintln!("deckpaneld: PowerProfiles watcher: {err}");
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn watch_power_profiles_once(service: &Service, conn: &Connection) -> zbus::Result<()> {
+    let rule = MatchRule::builder()
+        .msg_type(MessageType::Signal)
+        .sender(PPD_BUS)
+        .interface("org.freedesktop.DBus.Properties")
+        .member("PropertiesChanged")
+        .path(PPD_PATH)
+        .build()?;
+    let mut stream = MessageStream::for_match_rule(rule, conn, None).await?;
+    while let Some(message) = stream.next().await {
+        let message = message?;
+        if properties_changed_relevant(&message, PPD_BUS, "ActiveProfile") {
+            service.on_external_profile_changed().await;
         }
     }
     Ok(())

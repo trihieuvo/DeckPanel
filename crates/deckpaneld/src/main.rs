@@ -171,12 +171,14 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             service.clone(),
             conn.clone(),
         )),
+        Box::pin(signals::watch_upower(service.clone(), conn.clone())),
+        Box::pin(signals::watch_power_profiles(service.clone(), conn.clone())),
         Box::pin(signals::shutdown_signal()),
     ];
     select_all(tasks).await;
 
     if let Err(err) = service.shutdown().await {
-        eprintln!("deckpaneld: releasing input intercept on shutdown failed: {err}");
+        eprintln!("deckpaneld: shutdown cleanup failed: {err}");
     }
     Ok(())
 }
@@ -227,11 +229,20 @@ mod tests {
     #[test]
     fn fake_power_backend_is_selected_for_test_flags() {
         let default = parse(&[]).unwrap();
-        assert!(!power::use_fake_backend(default.session_bus, &default.sysfs_root));
+        assert!(!power::use_fake_backend(
+            default.session_bus,
+            &default.sysfs_root
+        ));
         let session = parse(&["--session-bus"]).unwrap();
-        assert!(power::use_fake_backend(session.session_bus, &session.sysfs_root));
+        assert!(power::use_fake_backend(
+            session.session_bus,
+            &session.sysfs_root
+        ));
         let sysfs = parse(&["--sysfs-root", "/tmp/fake-sys"]).unwrap();
-        assert!(power::use_fake_backend(sysfs.session_bus, &sysfs.sysfs_root));
+        assert!(power::use_fake_backend(
+            sysfs.session_bus,
+            &sysfs.sysfs_root
+        ));
     }
 
     #[test]

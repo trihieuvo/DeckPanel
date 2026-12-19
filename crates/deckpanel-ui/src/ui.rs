@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use deckpanel_core::Profile;
+use deckpanel_core::{FanMode, Profile};
 use deckpanel_ipc::PowerAction;
 use iced::{
     Alignment, Border, Color, Element, Length, Shadow, Task, Theme,
@@ -127,7 +127,7 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
         Message::Ui(action) => {
             let rescroll = matches!(
                 action,
-                UiAction::ToggleExpand | UiAction::SelectTab(_)
+                UiAction::ToggleExpand | UiAction::SelectTab(_) | UiAction::SetFanMode(_)
             );
             let commands = ui.app.handle_ui(action, now);
             let task = apply_commands(ui, commands);
@@ -153,6 +153,14 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
         }
         Message::DaemonState(state) => {
             ui.app.apply_daemon_state(state);
+            Task::none()
+        }
+        Message::FanState(state) => {
+            ui.app.apply_fan_state(state);
+            Task::none()
+        }
+        Message::AcPolicy(policy) => {
+            ui.app.apply_ac_policy(policy);
             Task::none()
         }
         Message::DaemonError(error) => {
@@ -225,10 +233,7 @@ fn navigate(ui: &mut Ui, action: NavAction, repeat: bool, now: Instant) -> Task<
     }
     if matches!(
         action,
-        NavAction::Up
-            | NavAction::Down
-            | NavAction::PrevTab
-            | NavAction::NextTab
+        NavAction::Up | NavAction::Down | NavAction::PrevTab | NavAction::NextTab
     ) || rows != ui.app.row_list().len()
         || tab != ui.app.tab
     {
@@ -872,6 +877,176 @@ fn profile_section(app: &App) -> El<'_> {
     card(content, highlighted)
 }
 
+fn fan_mode_label(mode: FanMode) -> &'static str {
+    match mode {
+        FanMode::Auto => "Tự động",
+        FanMode::Quiet => "Yên tĩnh",
+        FanMode::Cool => "Mát",
+        FanMode::Custom => "Tuỳ chỉnh",
+    }
+}
+
+fn fan_mode_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::FanMode;
+    let enabled = app.daemon_online && app.fan_available;
+    let trailing = if app.fan_available {
+        fan_mode_label(app.fan_mode).to_owned()
+    } else {
+        "Không hỗ trợ".to_owned()
+    };
+    let mut lines: Vec<El<'_>> = vec![section_title("Đường cong quạt", trailing)];
+    if !app.fan_available {
+        lines.push(
+            text("Máy không hỗ trợ đường cong quạt")
+                .size(14)
+                .color(MUTED_COLOR)
+                .into(),
+        );
+    } else {
+        let buttons: Vec<El<'_>> = FanMode::ALL
+            .into_iter()
+            .map(|mode| {
+                let kind = if app.fan_mode == mode {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Secondary
+                };
+                action_button(
+                    fan_mode_label(mode),
+                    Message::Ui(UiAction::SetFanMode(mode)),
+                    kind,
+                    enabled,
+                    Length::Fill,
+                )
+                .into()
+            })
+            .collect();
+        lines.push(row(buttons).spacing(6).width(Length::Fill).into());
+    }
+    card(column(lines).spacing(8), highlighted)
+}
+
+fn fan_chip<'a>(index: usize, point: (u8, u8), selected: bool, enabled: bool) -> El<'a> {
+    let content = column![
+        text(format!("{}°C", point.0)).size(11).color(MUTED_COLOR),
+        text(format!("{}%", point.1)).size(14).color(TEXT_COLOR),
+    ]
+    .align_x(Alignment::Center)
+    .spacing(2);
+    let kind = if selected {
+        ButtonKind::Selected
+    } else {
+        ButtonKind::Secondary
+    };
+    let mut widget = button(content)
+        .width(Length::Fill)
+        .height(56)
+        .padding([4, 2])
+        .style(button_style(kind, enabled));
+    if enabled {
+        widget = widget.on_press(Message::Ui(UiAction::SelectFanPoint(index)));
+    }
+    widget.into()
+}
+
+fn fan_curve_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::FanCurve;
+    let selected = app.fan_selected_point.min(7);
+    let editable = app.daemon_online && app.fan_available;
+    let chips: Vec<El<'_>> = (0..8)
+        .map(|index| fan_chip(index, app.fan_custom[index], index == selected, editable))
+        .collect();
+    let (temp, pct) = app.fan_custom[selected];
+    let hint = if app.fan_editing {
+        text("Đang chỉnh mốc • B để thoát").size(13).color(ACCENT)
+    } else {
+        text("A để chỉnh mốc").size(13).color(MUTED_COLOR)
+    };
+    let head = row![
+        text(format!("Mốc {}/8 • {temp}°C • {pct}%", selected + 1))
+            .size(14)
+            .color(TEXT_COLOR),
+        space().width(Length::Fill),
+        hint,
+    ]
+    .align_y(Alignment::Center);
+    let bar = slider(0..=100u8, pct, move |value| {
+        Message::Ui(UiAction::SetFanPoint(selected, value))
+    })
+    .step(5u8)
+    .width(Length::Fill);
+    let content = column![
+        section_title("Tuỳ chỉnh 8 mốc", "kéo để đổi %".to_owned()),
+        row(chips).spacing(4).width(Length::Fill),
+        head,
+        bar,
+    ]
+    .spacing(8);
+    card(content, highlighted)
+}
+
+fn ac_preset_label(name: &str) -> String {
+    if name.is_empty() {
+        "Không đổi".to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn ac_policy_section(app: &App) -> El<'_> {
+    let enabled = app.daemon_online;
+    let policy_highlighted = app.current_row() == StateRow::AcPolicy;
+    let source = match app.ac_on {
+        1 => "Đang cắm sạc",
+        0 => "Đang dùng pin",
+        _ => "Không rõ nguồn",
+    };
+    let switch = toggler(app.ac_enabled)
+        .size(30)
+        .on_toggle_maybe(
+            enabled.then_some(|value: bool| Message::Ui(UiAction::SetAcEnabled(value))),
+        )
+        .style(toggler_style);
+    let policy_card = card(
+        row![
+            column![
+                text("Tự đổi preset theo nguồn điện")
+                    .size(16)
+                    .color(MUTED_COLOR),
+                text(source).size(14).color(TEXT_COLOR),
+            ]
+            .spacing(4),
+            space().width(Length::Fill),
+            switch,
+        ]
+        .align_y(Alignment::Center),
+        policy_highlighted,
+    );
+    let ac_card = card(
+        action_button(
+            format!("Khi cắm sạc: {}", ac_preset_label(&app.ac_preset)),
+            Message::Ui(UiAction::CycleAcPreset(true, 1)),
+            ButtonKind::Secondary,
+            enabled,
+            Length::Fill,
+        ),
+        app.current_row() == StateRow::AcPreset,
+    );
+    let battery_card = card(
+        action_button(
+            format!("Khi dùng pin: {}", ac_preset_label(&app.battery_preset)),
+            Message::Ui(UiAction::CycleAcPreset(false, 1)),
+            ButtonKind::Secondary,
+            enabled,
+            Length::Fill,
+        ),
+        app.current_row() == StateRow::BatteryPreset,
+    );
+    column![policy_card, ac_card, battery_card]
+        .spacing(8)
+        .into()
+}
+
 fn charge_section(app: &App) -> El<'_> {
     let highlighted = app.current_row() == StateRow::Charge;
     let supported = app.charge_limit != 0;
@@ -1115,12 +1290,7 @@ fn power_section(app: &App) -> El<'_> {
                 .into(),
         );
         for line in app.power_inhibitor_lines(now) {
-            body.push(
-                text(format!("• {line}"))
-                    .size(13)
-                    .color(MUTED_COLOR)
-                    .into(),
-            );
+            body.push(text(format!("• {line}")).size(13).color(MUTED_COLOR).into());
         }
     }
     if app.power_updating(now) {
@@ -1129,7 +1299,10 @@ fn power_section(app: &App) -> El<'_> {
             PowerAction::Reboot => "Đang cập nhật: không thể khởi động lại",
             PowerAction::PowerOff => "Đang cập nhật: không thể tắt máy",
         };
-        body.push(status_banner(warning.to_owned(), Color::from_rgb8(66, 28, 28)));
+        body.push(status_banner(
+            warning.to_owned(),
+            Color::from_rgb8(66, 28, 28),
+        ));
     }
     card(column(body).spacing(8), highlighted)
 }
@@ -1280,10 +1453,15 @@ pub fn view(ui: &Ui) -> El<'_> {
             items.push(preset_section(app));
             items.push(tdp_section(app));
             items.push(profile_section(app));
+            items.push(fan_mode_section(app));
+            if app.fan_mode == FanMode::Custom && app.fan_available {
+                items.push(fan_curve_section(app));
+            }
             items.push(actions_section(app));
         }
         Tab::System => {
             items.push(charge_section(app));
+            items.push(ac_policy_section(app));
             items.push(screen_section(app));
             items.push(power_section(app));
             items.push(telemetry_section(app));
@@ -1407,10 +1585,7 @@ mod tests {
             fan_rpm: vec![3200],
             ..deckpanel_core::Telemetry::default()
         });
-        assert_eq!(
-            summary_line(&ui.app),
-            "79% • 9.3 W • 54 °C • 3200 RPM"
-        );
+        assert_eq!(summary_line(&ui.app), "79% • 9.3 W • 54 °C • 3200 RPM");
         let empty = App::new();
         assert_eq!(summary_line(&empty), "— • — • — • —");
     }

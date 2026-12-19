@@ -3,9 +3,13 @@
 
 use std::time::{Duration, Instant};
 
-use deckpanel_core::{PowerLimit, Profile, Telemetry, Watts};
+use deckpanel_core::{
+    FanMode, PowerLimit, Profile, Telemetry, Watts, default_fan_custom_points, enforce_fan_safety,
+    fan_safety_floor,
+};
 use deckpanel_ipc::{
-    InhibitorDto, PowerAction, PresetDto, State as DaemonState, is_update_inhibitor,
+    AcPolicyDto, FanStateDto, InhibitorDto, PowerAction, PresetDto, State as DaemonState,
+    is_update_inhibitor,
 };
 
 use crate::{
@@ -35,6 +39,13 @@ pub enum IoCommand {
     ApplyPreset(String),
     SavePreset(PresetDto),
     DeletePreset(String),
+    SetFanMode(FanMode),
+    SetCustomFanCurve(Vec<(u8, u8)>),
+    SetAcPolicy {
+        enabled: bool,
+        ac_preset: String,
+        battery_preset: String,
+    },
     SaveScreen(ScreenPref),
     Quick(QuickCommand),
     EnableIntercept,
@@ -104,6 +115,11 @@ pub enum UiAction {
     ToggleMute,
     SetWifi(bool),
     SetBluetooth(bool),
+    SetFanMode(FanMode),
+    SelectFanPoint(usize),
+    SetFanPoint(usize, u8),
+    SetAcEnabled(bool),
+    CycleAcPreset(bool, i32),
     PowerPress(PowerAction),
     Refresh,
 }
@@ -120,7 +136,12 @@ pub enum Row {
     Sppt,
     Fppt,
     Profile,
+    FanMode,
+    FanCurve,
     Charge,
+    AcPolicy,
+    AcPreset,
+    BatteryPreset,
     SavePreset,
     AddPreset,
     DeletePreset,
@@ -144,6 +165,12 @@ enum PendingApply {
 #[derive(Debug, Clone)]
 struct PendingState {
     apply: PendingApply,
+    deadline: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct PendingFan {
+    points: [(u8, u8); 8],
     deadline: Instant,
 }
 
@@ -211,6 +238,18 @@ pub struct App {
     pub volume_muted: bool,
     pub wifi: RadioState,
     pub bluetooth: RadioState,
+    pub fan_available: bool,
+    pub fan_mode: FanMode,
+    pub fan_active: Vec<(u8, u8)>,
+    pub fan_custom: [(u8, u8); 8],
+    pub fan_selected_point: usize,
+    pub fan_editing: bool,
+    pending_fan: Option<PendingFan>,
+    pub ac_enabled: bool,
+    pub ac_preset: String,
+    pub battery_preset: String,
+    /// -1 unknown, 0 on battery, 1 on AC.
+    pub ac_on: i8,
     pub power_choice: PowerAction,
     power_confirm: Option<PowerConfirmation>,
     next_power_request_id: u64,
@@ -265,6 +304,17 @@ impl App {
             volume_muted: false,
             wifi: RadioState::default(),
             bluetooth: RadioState::default(),
+            fan_available: false,
+            fan_mode: FanMode::Auto,
+            fan_active: Vec::new(),
+            fan_custom: default_fan_custom_points(),
+            fan_selected_point: 0,
+            fan_editing: false,
+            pending_fan: None,
+            ac_enabled: false,
+            ac_preset: String::new(),
+            battery_preset: String::new(),
+            ac_on: -1,
             power_choice: PowerAction::Suspend,
             power_confirm: None,
             next_power_request_id: 0,
@@ -280,26 +330,27 @@ impl App {
 
     pub fn row_list(&self) -> Vec<Row> {
         match self.tab {
-            Tab::Quick => vec![
-                Row::Brightness,
-                Row::Volume,
-                Row::Wifi,
-                Row::Bluetooth,
-            ],
+            Tab::Quick => vec![Row::Brightness, Row::Volume, Row::Wifi, Row::Bluetooth],
             Tab::Performance => {
                 let mut rows = vec![Row::Preset, Row::Tdp];
                 if self.tdp_expanded {
                     rows.extend([Row::Spl, Row::Sppt, Row::Fppt]);
                 }
-                rows.extend([
-                    Row::Profile,
-                    Row::SavePreset,
-                    Row::AddPreset,
-                    Row::DeletePreset,
-                ]);
+                rows.extend([Row::Profile, Row::FanMode]);
+                if self.fan_mode == FanMode::Custom && self.fan_available {
+                    rows.push(Row::FanCurve);
+                }
+                rows.extend([Row::SavePreset, Row::AddPreset, Row::DeletePreset]);
                 rows
             }
-            Tab::System => vec![Row::Charge, Row::Screen, Row::Power],
+            Tab::System => vec![
+                Row::Charge,
+                Row::AcPolicy,
+                Row::AcPreset,
+                Row::BatteryPreset,
+                Row::Screen,
+                Row::Power,
+            ],
         }
     }
 
@@ -316,6 +367,10 @@ impl App {
             Row::Tdp => 170.0,
             Row::Spl | Row::Sppt | Row::Fppt => 100.0,
             Row::Profile | Row::Charge | Row::Screen | Row::Power => 100.0,
+            Row::FanMode => 112.0,
+            Row::FanCurve => 210.0,
+            Row::AcPolicy => 100.0,
+            Row::AcPreset | Row::BatteryPreset => 74.0,
             Row::SavePreset => 100.0,
             // Add and delete share one line.
             Row::AddPreset => 0.0,
@@ -486,6 +541,31 @@ impl App {
         self.bluetooth = state.bluetooth;
     }
 
+    pub fn apply_fan_state(&mut self, state: FanStateDto) {
+        self.fan_available = state.available;
+        self.fan_mode = state.mode.parse::<FanMode>().unwrap_or(FanMode::Auto);
+        self.fan_active = state.active_points;
+        let custom = fan_points_array(&state.custom_points);
+        if self.pending_fan.is_none() {
+            self.fan_custom = enforce_fan_safety(custom);
+        }
+        if self.fan_mode != FanMode::Custom || !self.fan_available {
+            self.fan_editing = false;
+        }
+        self.fan_selected_point = self.fan_selected_point.min(7);
+        let rows = self.row_list().len();
+        if rows > 0 && self.selected_row >= rows {
+            self.selected_row = rows - 1;
+        }
+    }
+
+    pub fn apply_ac_policy(&mut self, policy: AcPolicyDto) {
+        self.ac_enabled = policy.enabled;
+        self.ac_preset = policy.ac_preset;
+        self.battery_preset = policy.battery_preset;
+        self.ac_on = policy.on_ac.clamp(-1, 1);
+    }
+
     pub fn set_quick_notice(&mut self, notice: String) {
         self.notice = Some(notice);
         // A failed write is followed by the real hardware snapshot; let it
@@ -598,6 +678,146 @@ impl App {
         }
         self.confirm_delete = None;
         self.power_confirm = None;
+        self.fan_editing = false;
+    }
+
+    fn set_fan_mode(&mut self, mode: FanMode) -> Vec<IoCommand> {
+        if !self.daemon_online {
+            self.warn("Daemon chưa chạy");
+            return Vec::new();
+        }
+        if !self.fan_available {
+            self.warn("Không hỗ trợ đường cong quạt");
+            return Vec::new();
+        }
+        if mode == self.fan_mode {
+            return Vec::new();
+        }
+        self.fan_mode = mode;
+        if mode != FanMode::Custom {
+            self.fan_editing = false;
+        }
+        vec![IoCommand::SetFanMode(mode)]
+    }
+
+    fn cycle_fan_mode(&mut self, delta: i32) -> Vec<IoCommand> {
+        let current = FanMode::ALL
+            .iter()
+            .position(|mode| *mode == self.fan_mode)
+            .unwrap_or(0) as i32;
+        let len = FanMode::ALL.len() as i32;
+        let next = FanMode::ALL[((current + delta).rem_euclid(len)) as usize];
+        self.set_fan_mode(next)
+    }
+
+    fn clamp_fan_point(&self, index: usize, pct: u8) -> u8 {
+        let (temp, _) = self.fan_custom[index];
+        let floor = fan_safety_floor(temp);
+        let prev = if index > 0 {
+            self.fan_custom[index - 1].1
+        } else {
+            0
+        };
+        let next = if index < 7 {
+            self.fan_custom[index + 1].1
+        } else {
+            100
+        };
+        let lo = floor.max(prev);
+        let hi = next.max(lo).min(100);
+        pct.min(100).clamp(lo, hi)
+    }
+
+    fn set_fan_point(&mut self, index: usize, pct: i32, now: Instant) -> Vec<IoCommand> {
+        if !self.daemon_online {
+            self.warn("Daemon chưa chạy");
+            return Vec::new();
+        }
+        if !self.fan_available {
+            self.warn("Không hỗ trợ đường cong quạt");
+            return Vec::new();
+        }
+        if index >= 8 || self.fan_mode != FanMode::Custom {
+            return Vec::new();
+        }
+        let pct = pct.clamp(0, 100) as u8;
+        let value = self.clamp_fan_point(index, pct);
+        self.fan_selected_point = index;
+        if self.fan_custom[index].1 == value {
+            return Vec::new();
+        }
+        self.fan_custom[index].1 = value;
+        self.fan_custom = enforce_fan_safety(self.fan_custom);
+        self.pending_fan = Some(PendingFan {
+            points: self.fan_custom,
+            deadline: now + DEBOUNCE,
+        });
+        Vec::new()
+    }
+
+    fn cycle_fan_point(&mut self, delta: i32) -> Vec<IoCommand> {
+        if !self.daemon_online || !self.fan_available || self.fan_mode != FanMode::Custom {
+            return Vec::new();
+        }
+        let next = (self.fan_selected_point as i32 + delta).clamp(0, 7);
+        self.fan_selected_point = next as usize;
+        Vec::new()
+    }
+
+    fn ac_preset_options(&self) -> Vec<String> {
+        let mut options = vec![String::new()];
+        options.extend(self.presets.iter().map(|preset| preset.name.clone()));
+        for current in [&self.ac_preset, &self.battery_preset] {
+            if !current.is_empty() && !options.contains(current) {
+                options.push(current.clone());
+            }
+        }
+        options
+    }
+
+    fn set_ac_enabled(&mut self, enabled: bool) -> Vec<IoCommand> {
+        if !self.daemon_online {
+            self.warn("Daemon chưa chạy");
+            return Vec::new();
+        }
+        if self.ac_enabled == enabled {
+            return Vec::new();
+        }
+        self.ac_enabled = enabled;
+        vec![IoCommand::SetAcPolicy {
+            enabled,
+            ac_preset: self.ac_preset.clone(),
+            battery_preset: self.battery_preset.clone(),
+        }]
+    }
+
+    fn cycle_ac_preset(&mut self, for_ac: bool, delta: i32) -> Vec<IoCommand> {
+        if !self.daemon_online {
+            self.warn("Daemon chưa chạy");
+            return Vec::new();
+        }
+        let options = self.ac_preset_options();
+        let current_name = if for_ac {
+            &self.ac_preset
+        } else {
+            &self.battery_preset
+        };
+        let current = options
+            .iter()
+            .position(|name| name == current_name)
+            .unwrap_or(0) as i32;
+        let len = options.len() as i32;
+        let chosen = options[((current + delta).rem_euclid(len)) as usize].clone();
+        if for_ac {
+            self.ac_preset = chosen;
+        } else {
+            self.battery_preset = chosen;
+        }
+        vec![IoCommand::SetAcPolicy {
+            enabled: self.ac_enabled,
+            ac_preset: self.ac_preset.clone(),
+            battery_preset: self.battery_preset.clone(),
+        }]
     }
 
     fn start_power_confirmation(&mut self, action: PowerAction, now: Instant) -> Vec<IoCommand> {
@@ -841,6 +1061,16 @@ impl App {
             UiAction::ToggleMute => self.toggle_mute(now),
             UiAction::SetWifi(enabled) => self.set_wifi(enabled),
             UiAction::SetBluetooth(enabled) => self.set_bluetooth(enabled),
+            UiAction::SetFanMode(mode) => self.set_fan_mode(mode),
+            UiAction::SelectFanPoint(index) => {
+                if self.fan_available && self.fan_mode == FanMode::Custom && index < 8 {
+                    self.fan_selected_point = index;
+                }
+                Vec::new()
+            }
+            UiAction::SetFanPoint(index, pct) => self.set_fan_point(index, i32::from(pct), now),
+            UiAction::SetAcEnabled(enabled) => self.set_ac_enabled(enabled),
+            UiAction::CycleAcPreset(for_ac, delta) => self.cycle_ac_preset(for_ac, delta),
             UiAction::PowerPress(action) => self.press_power(action, now),
             UiAction::Refresh => vec![IoCommand::RefreshState],
         }
@@ -934,22 +1164,35 @@ impl App {
     /// been stable for [`DEBOUNCE`].
     pub fn tick(&mut self, now: Instant) -> Vec<IoCommand> {
         self.expire_power_confirm(now);
-        if self.pending.as_ref().is_none_or(|p| now < p.deadline) {
+        let tdp_due = self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| now >= pending.deadline);
+        let fan_due = self
+            .pending_fan
+            .as_ref()
+            .is_some_and(|pending| now >= pending.deadline);
+        if !tdp_due && !fan_due {
             return Vec::new();
         }
         self.flush_pending()
     }
 
     fn flush_pending(&mut self) -> Vec<IoCommand> {
+        let mut commands = Vec::new();
         match self.pending.take().map(|p| p.apply) {
-            Some(PendingApply::Flat(watts)) => vec![IoCommand::SetTdp(watts)],
-            Some(PendingApply::Custom(watts)) => vec![IoCommand::SetPowerLimits(watts)],
-            None => Vec::new(),
+            Some(PendingApply::Flat(watts)) => commands.push(IoCommand::SetTdp(watts)),
+            Some(PendingApply::Custom(watts)) => commands.push(IoCommand::SetPowerLimits(watts)),
+            None => {}
         }
+        if let Some(pending) = self.pending_fan.take() {
+            commands.push(IoCommand::SetCustomFanCurve(pending.points.to_vec()));
+        }
+        commands
     }
 
     pub fn pending_debounce(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.pending_fan.is_some()
     }
 
     fn set_profile(&mut self, profile: Profile) -> Vec<IoCommand> {
@@ -1073,6 +1316,7 @@ impl App {
     }
 
     fn move_selection(&mut self, delta: i32) {
+        self.fan_editing = false;
         let len = self.row_list().len() as i32;
         if len == 0 {
             self.selected_row = 0;
@@ -1087,6 +1331,12 @@ impl App {
         if action == NavAction::Close && self.power_confirm.is_some() {
             if !repeat {
                 self.power_confirm = None;
+            }
+            return Vec::new();
+        }
+        if action == NavAction::Close && self.fan_editing {
+            if !repeat {
+                self.fan_editing = false;
             }
             return Vec::new();
         }
@@ -1156,10 +1406,23 @@ impl App {
             Row::Sppt => self.adjust_limit_via_ui(1, delta, now),
             Row::Fppt => self.adjust_limit_via_ui(2, delta, now),
             Row::Profile => self.cycle_profile(delta),
+            Row::FanMode => self.cycle_fan_mode(delta),
+            Row::FanCurve => {
+                if self.fan_editing {
+                    let step = if delta < 0 { -5 } else { 5 };
+                    let current = i32::from(self.fan_custom[self.fan_selected_point].1);
+                    self.set_fan_point(self.fan_selected_point, current + step, now)
+                } else {
+                    self.cycle_fan_point(delta)
+                }
+            }
             Row::Charge => {
                 let percent = if delta < 0 { 80 } else { 100 };
                 self.set_charge(percent)
             }
+            Row::AcPolicy => self.set_ac_enabled(delta > 0),
+            Row::AcPreset => self.cycle_ac_preset(true, delta),
+            Row::BatteryPreset => self.cycle_ac_preset(false, delta),
             Row::SavePreset | Row::AddPreset | Row::DeletePreset => Vec::new(),
             Row::Screen => self.cycle_screen(delta),
             Row::Power => {
@@ -1190,10 +1453,20 @@ impl App {
             }
             Row::Spl | Row::Sppt | Row::Fppt => Vec::new(),
             Row::Profile => self.cycle_profile(1),
+            Row::FanMode => self.cycle_fan_mode(1),
+            Row::FanCurve => {
+                if self.daemon_online && self.fan_available && self.fan_mode == FanMode::Custom {
+                    self.fan_editing = true;
+                }
+                Vec::new()
+            }
             Row::Charge => {
                 let next = if self.charge_limit == 80 { 100 } else { 80 };
                 self.set_charge(next)
             }
+            Row::AcPolicy => self.set_ac_enabled(!self.ac_enabled),
+            Row::AcPreset => self.cycle_ac_preset(true, 1),
+            Row::BatteryPreset => self.cycle_ac_preset(false, 1),
             Row::SavePreset => self.save_selected_preset(),
             Row::AddPreset => self.add_preset(),
             Row::DeletePreset => self.delete_selected_preset(),
@@ -1205,10 +1478,7 @@ impl App {
 
 /// Blocking inhibitors that apply to `action`, without delay or login-manager
 /// internal `handle-*`/`idle` entries. Keeps at most [`POWER_INHIBITOR_LINES`].
-pub fn relevant_inhibitors(
-    inhibitors: &[InhibitorDto],
-    action: PowerAction,
-) -> Vec<&InhibitorDto> {
+pub fn relevant_inhibitors(inhibitors: &[InhibitorDto], action: PowerAction) -> Vec<&InhibitorDto> {
     let target = action.inhibitor_what();
     inhibitors
         .iter()
@@ -1228,6 +1498,14 @@ pub fn inhibitor_lines(inhibitors: &[InhibitorDto], action: PowerAction) -> Vec<
         .into_iter()
         .map(|inhibitor| format!("{}: {}", inhibitor.who, inhibitor.why))
         .collect()
+}
+
+fn fan_points_array(points: &[(u8, u8)]) -> [(u8, u8); 8] {
+    if points.len() == 8 {
+        std::array::from_fn(|i| points[i])
+    } else {
+        default_fan_custom_points()
+    }
 }
 
 fn clamp_delta(current: u32, delta: i32, lo: u32, hi: u32) -> u32 {
@@ -1340,6 +1618,16 @@ mod tests {
                 .is_empty()
         );
         assert!(app.handle_ui(UiAction::SetCharge(100), now).is_empty());
+        assert!(
+            app.handle_ui(UiAction::SetFanMode(FanMode::Quiet), now)
+                .is_empty()
+        );
+        assert!(app.handle_ui(UiAction::SetFanPoint(0, 20), now).is_empty());
+        assert!(app.handle_ui(UiAction::SetAcEnabled(true), now).is_empty());
+        assert!(
+            app.handle_ui(UiAction::CycleAcPreset(true, 1), now)
+                .is_empty()
+        );
         assert!(app.handle_ui(UiAction::SavePreset, now).is_empty());
         assert!(app.handle_ui(UiAction::AddPreset, now).is_empty());
         assert!(app.handle_ui(UiAction::DeletePreset, now).is_empty());
@@ -1646,6 +1934,7 @@ mod tests {
                 Row::Sppt,
                 Row::Fppt,
                 Row::Profile,
+                Row::FanMode,
                 Row::SavePreset,
                 Row::AddPreset,
                 Row::DeletePreset,
@@ -1736,12 +2025,7 @@ mod tests {
         assert_eq!(app.tab, Tab::Quick);
         assert_eq!(
             app.row_list(),
-            vec![
-                Row::Brightness,
-                Row::Volume,
-                Row::Wifi,
-                Row::Bluetooth
-            ]
+            vec![Row::Brightness, Row::Volume, Row::Wifi, Row::Bluetooth]
         );
         // Up from the first row wraps inside Nhanh, never into another tab.
         app.handle_nav(NavAction::Up, false, now);
@@ -1758,6 +2042,7 @@ mod tests {
                 Row::Preset,
                 Row::Tdp,
                 Row::Profile,
+                Row::FanMode,
                 Row::SavePreset,
                 Row::AddPreset,
                 Row::DeletePreset,
@@ -1769,7 +2054,17 @@ mod tests {
         app.handle_nav(NavAction::NextTab, false, now);
         assert_eq!(app.tab, Tab::System);
         assert_eq!(app.selected_row, 0);
-        assert_eq!(app.row_list(), vec![Row::Charge, Row::Screen, Row::Power]);
+        assert_eq!(
+            app.row_list(),
+            vec![
+                Row::Charge,
+                Row::AcPolicy,
+                Row::AcPreset,
+                Row::BatteryPreset,
+                Row::Screen,
+                Row::Power,
+            ]
+        );
         app.handle_nav(NavAction::NextTab, false, now);
         assert_eq!(app.tab, Tab::Quick);
         app.handle_nav(NavAction::PrevTab, false, now);
@@ -1781,7 +2076,10 @@ mod tests {
 
         // Tapping a tab switches directly and resets the row selection.
         app.selected_row = 2;
-        assert!(app.handle_ui(UiAction::SelectTab(Tab::Performance), now).is_empty());
+        assert!(
+            app.handle_ui(UiAction::SelectTab(Tab::Performance), now)
+                .is_empty()
+        );
         assert_eq!(app.tab, Tab::Performance);
         assert_eq!(app.selected_row, 0);
     }
@@ -1841,12 +2139,7 @@ mod tests {
         let mut app = App::new();
         assert_eq!(
             app.row_list(),
-            vec![
-                Row::Brightness,
-                Row::Volume,
-                Row::Wifi,
-                Row::Bluetooth,
-            ]
+            vec![Row::Brightness, Row::Volume, Row::Wifi, Row::Bluetooth,]
         );
         app.tab = Tab::Performance;
         assert_eq!(app.row_list()[0], Row::Preset);
@@ -2230,7 +2523,12 @@ mod tests {
             inhibitor("sleep", "ModemManager", "modem đang bận", "block"),
             inhibitor("sleep", "plasmashell", "chờ chút", "delay"),
             inhibitor("sleep:handle-lid-switch", "systemd-logind", "nắp", "block"),
-            inhibitor("shutdown:sleep:handle-power-key", "systemd-logind", "phím nguồn", "block"),
+            inhibitor(
+                "shutdown:sleep:handle-power-key",
+                "systemd-logind",
+                "phím nguồn",
+                "block",
+            ),
             inhibitor("idle", "idle", "không dùng", "block"),
             inhibitor("shutdown", "PackageKit", "cập nhật", "block"),
             inhibitor("sleep", "Game", "đang lưu", "block"),
@@ -2283,7 +2581,10 @@ mod tests {
         assert_eq!(app.power_confirmation(t0), Some(PowerAction::Suspend));
 
         // Before the inhibitor list returns a second press does nothing.
-        assert!(app.handle_nav(NavAction::Enter, false, t0 + Duration::from_millis(500)).is_empty());
+        assert!(
+            app.handle_nav(NavAction::Enter, false, t0 + Duration::from_millis(500))
+                .is_empty()
+        );
         assert_eq!(
             app.power_confirmation(t0 + Duration::from_millis(500)),
             Some(PowerAction::Suspend)
@@ -2334,15 +2635,17 @@ mod tests {
             vec![inhibitor("sleep", "Old", "cũ", "block")],
             true,
         );
-        assert!(app.power_inhibitor_lines(late + Duration::from_millis(1)).is_empty());
-        assert!(!app.power_updating(late + Duration::from_millis(1)));
-        app.set_power_inhibitor_error(
-            request_id,
-            "lỗi cũ".into(),
-            late + Duration::from_millis(2),
+        assert!(
+            app.power_inhibitor_lines(late + Duration::from_millis(1))
+                .is_empty()
         );
+        assert!(!app.power_updating(late + Duration::from_millis(1)));
+        app.set_power_inhibitor_error(request_id, "lỗi cũ".into(), late + Duration::from_millis(2));
         assert_eq!(app.power_error, None);
-        assert_eq!(app.power_confirmation(late + Duration::from_millis(2)), Some(PowerAction::Suspend));
+        assert_eq!(
+            app.power_confirmation(late + Duration::from_millis(2)),
+            Some(PowerAction::Suspend)
+        );
 
         // The matching request still works, and its 5 s deadline starts on arrival.
         let ready = late + Duration::from_millis(10);
@@ -2359,7 +2662,10 @@ mod tests {
             Some(PowerAction::Suspend)
         );
         assert_eq!(app.power_confirmation(ready + POWER_CONFIRM_TIMEOUT), None);
-        assert!(app.power_inhibitor_lines(ready + POWER_CONFIRM_TIMEOUT).is_empty());
+        assert!(
+            app.power_inhibitor_lines(ready + POWER_CONFIRM_TIMEOUT)
+                .is_empty()
+        );
         let cmds = app.handle_nav(NavAction::Enter, false, ready + POWER_CONFIRM_TIMEOUT);
         assert_ne!(listed_request(&cmds), replacement);
     }
@@ -2383,10 +2689,7 @@ mod tests {
     fn tapping_another_power_button_switches_and_starts_new_confirmation() {
         let mut app = online();
         let t0 = Instant::now();
-        let first = listed_request(&app.handle_ui(
-            UiAction::PowerPress(PowerAction::Suspend),
-            t0,
-        ));
+        let first = listed_request(&app.handle_ui(UiAction::PowerPress(PowerAction::Suspend), t0));
         assert_eq!(app.power_choice, PowerAction::Suspend);
         assert_eq!(app.power_confirmation(t0), Some(PowerAction::Suspend));
 
@@ -2404,15 +2707,27 @@ mod tests {
         assert_eq!(app.tab, Tab::System);
         assert_eq!(
             app.selected_row,
-            app.row_list().iter().position(|row| *row == Row::Power).unwrap()
+            app.row_list()
+                .iter()
+                .position(|row| *row == Row::Power)
+                .unwrap()
         );
 
         // Old lookup result/error does not affect the new button's confirmation.
-        ready_confirmation(&mut app, first, t0 + Duration::from_millis(20), Vec::new(), true);
+        ready_confirmation(
+            &mut app,
+            first,
+            t0 + Duration::from_millis(20),
+            Vec::new(),
+            true,
+        );
         assert!(!app.power_updating(t0 + Duration::from_millis(20)));
         app.set_power_inhibitor_error(first, "lỗi cũ".into(), t0 + Duration::from_millis(30));
         assert_eq!(app.power_error, None);
-        assert_eq!(app.power_confirmation(t0 + Duration::from_millis(30)), Some(PowerAction::PowerOff));
+        assert_eq!(
+            app.power_confirmation(t0 + Duration::from_millis(30)),
+            Some(PowerAction::PowerOff)
+        );
 
         // Two taps are enough: the first already selected and opened confirmation.
         let ready = t0 + Duration::from_millis(40);
@@ -2429,10 +2744,7 @@ mod tests {
     fn tapping_reboot_without_confirmation_needs_only_two_taps() {
         let mut app = online();
         let t0 = Instant::now();
-        let request = listed_request(&app.handle_ui(
-            UiAction::PowerPress(PowerAction::Reboot),
-            t0,
-        ));
+        let request = listed_request(&app.handle_ui(UiAction::PowerPress(PowerAction::Reboot), t0));
         assert_eq!(app.power_choice, PowerAction::Reboot);
         assert_eq!(app.power_confirmation(t0), Some(PowerAction::Reboot));
         let ready = t0 + Duration::from_millis(10);
@@ -2547,11 +2859,7 @@ mod tests {
         ));
         let ready = t0 + Duration::from_millis(20);
         ready_confirmation(&mut app, request, ready, Vec::new(), false);
-        let cmds = app.handle_nav(
-            NavAction::Enter,
-            false,
-            ready + POWER_FIRST_PRESS_IGNORE,
-        );
+        let cmds = app.handle_nav(NavAction::Enter, false, ready + POWER_FIRST_PRESS_IGNORE);
         assert_eq!(
             cmds,
             vec![
@@ -2566,10 +2874,8 @@ mod tests {
     fn power_update_warning_and_error_keep_panel_open() {
         let mut app = online();
         let t0 = Instant::now();
-        let request = listed_request(&app.handle_ui(
-            UiAction::PowerPress(PowerAction::Suspend),
-            t0,
-        ));
+        let request =
+            listed_request(&app.handle_ui(UiAction::PowerPress(PowerAction::Suspend), t0));
         ready_confirmation(
             &mut app,
             request,
@@ -2578,16 +2884,11 @@ mod tests {
             false,
         );
         assert!(app.power_updating(t0));
-        assert_eq!(
-            app.power_inhibitor_lines(t0),
-            vec!["fwupd: đang cập nhật"]
-        );
+        assert_eq!(app.power_inhibitor_lines(t0), vec!["fwupd: đang cập nhật"]);
 
         let mut locked = online();
-        let request = listed_request(&locked.handle_ui(
-            UiAction::PowerPress(PowerAction::Suspend),
-            t0,
-        ));
+        let request =
+            listed_request(&locked.handle_ui(UiAction::PowerPress(PowerAction::Suspend), t0));
         ready_confirmation(&mut locked, request, t0, Vec::new(), true);
         assert!(locked.power_updating(t0));
         // Not ready yet: no warning before the inhibitors are known.
@@ -2632,6 +2933,200 @@ mod tests {
         assert!(cmds.is_empty());
         assert!(app.power_confirmation(now).is_none());
         assert!(app.notice.is_some());
-        assert!(app.handle_ui(UiAction::PowerPress(PowerAction::Suspend), now).is_empty());
+        assert!(
+            app.handle_ui(UiAction::PowerPress(PowerAction::Suspend), now)
+                .is_empty()
+        );
+    }
+
+    fn fan_state(mode: &str, available: bool) -> FanStateDto {
+        FanStateDto {
+            available,
+            mode: mode.to_owned(),
+            active_points: default_fan_custom_points().to_vec(),
+            custom_points: default_fan_custom_points().to_vec(),
+        }
+    }
+
+    #[test]
+    fn fan_mode_cycle_and_touch_curve_debounce() {
+        let mut app = online();
+        app.apply_fan_state(fan_state("auto", true));
+        assert!(app.fan_available);
+        app.tab = Tab::Performance;
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::FanMode)
+            .unwrap();
+        let t0 = Instant::now();
+        assert_eq!(
+            app.handle_nav(NavAction::Right, false, t0),
+            vec![IoCommand::SetFanMode(FanMode::Quiet)]
+        );
+        assert_eq!(app.fan_mode, FanMode::Quiet);
+        app.handle_ui(UiAction::SetFanMode(FanMode::Custom), t0);
+        app.apply_fan_state(fan_state("custom", true));
+        assert!(app.row_list().contains(&Row::FanCurve));
+
+        assert_eq!(
+            app.handle_ui(UiAction::SelectFanPoint(1), t0),
+            Vec::<IoCommand>::new()
+        );
+        assert_eq!(app.fan_selected_point, 1);
+        // Touch drag is clamped by the neighbor above and below.
+        app.handle_ui(UiAction::SetFanPoint(1, 99), t0);
+        assert_eq!(app.fan_custom[1].1, 28);
+        app.handle_ui(UiAction::SetFanPoint(1, 5), t0);
+        assert_eq!(app.fan_custom[1].1, 10);
+        // Safety floor at 90 °C is 80 %.
+        app.fan_custom = enforce_fan_safety([
+            (35, 0),
+            (45, 0),
+            (55, 0),
+            (65, 0),
+            (75, 0),
+            (80, 55),
+            (85, 55),
+            (90, 100),
+        ]);
+        app.handle_ui(UiAction::SetFanPoint(7, 0), t0);
+        assert_eq!(app.fan_custom[7].1, 80);
+
+        assert!(
+            app.tick(t0 + DEBOUNCE - Duration::from_millis(1))
+                .is_empty()
+        );
+        let cmds = app.tick(t0 + DEBOUNCE);
+        assert_eq!(
+            cmds,
+            vec![IoCommand::SetCustomFanCurve(app.fan_custom.to_vec())]
+        );
+        assert!(!app.pending_debounce());
+        app.handle_ui(UiAction::SetFanPoint(7, 95), t0 + DEBOUNCE);
+        let cmds = app.request_close();
+        assert_eq!(
+            cmds,
+            vec![
+                IoCommand::SetCustomFanCurve(app.fan_custom.to_vec()),
+                IoCommand::Shutdown
+            ]
+        );
+    }
+
+    #[test]
+    fn gamepad_fan_curve_points_and_back_exits_editing() {
+        let mut app = online();
+        app.apply_fan_state(fan_state("custom", true));
+        app.tab = Tab::Performance;
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::FanCurve)
+            .unwrap();
+        let t0 = Instant::now();
+        app.handle_nav(NavAction::Right, false, t0);
+        assert_eq!(app.fan_selected_point, 1);
+        app.handle_nav(NavAction::Left, false, t0);
+        assert_eq!(app.fan_selected_point, 0);
+        assert!(app.handle_nav(NavAction::Enter, false, t0).is_empty());
+        assert!(app.fan_editing);
+        app.handle_nav(NavAction::Right, false, t0);
+        assert_eq!(app.fan_custom[0].1, 15);
+        let cmds = app.tick(t0 + DEBOUNCE);
+        assert_eq!(
+            cmds,
+            vec![IoCommand::SetCustomFanCurve(app.fan_custom.to_vec())]
+        );
+
+        // B/Esc leaves point editing without closing the panel.
+        assert!(app.handle_nav(NavAction::Close, false, t0).is_empty());
+        assert!(!app.fan_editing);
+        assert!(!app.closing);
+        let cmds = app.handle_nav(NavAction::Close, false, t0);
+        assert!(cmds.contains(&IoCommand::Shutdown));
+        assert!(app.closing);
+    }
+
+    #[test]
+    fn fan_unavailable_is_muted() {
+        let mut app = online();
+        app.apply_fan_state(fan_state("auto", false));
+        let now = Instant::now();
+        assert!(
+            app.handle_ui(UiAction::SetFanMode(FanMode::Quiet), now)
+                .is_empty()
+        );
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("quạt")));
+        assert_eq!(app.fan_mode, FanMode::Auto);
+    }
+
+    #[test]
+    fn ac_policy_toggle_and_preset_cycles() {
+        let mut app = online();
+        app.apply_ac_policy(AcPolicyDto {
+            enabled: false,
+            ac_preset: String::new(),
+            battery_preset: String::new(),
+            on_ac: 1,
+        });
+        app.tab = Tab::System;
+        let t0 = Instant::now();
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::AcPolicy)
+            .unwrap();
+        assert_eq!(
+            app.handle_nav(NavAction::Enter, false, t0),
+            vec![IoCommand::SetAcPolicy {
+                enabled: true,
+                ac_preset: String::new(),
+                battery_preset: String::new(),
+            }]
+        );
+
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::AcPreset)
+            .unwrap();
+        assert_eq!(
+            app.handle_nav(NavAction::Right, false, t0),
+            vec![IoCommand::SetAcPolicy {
+                enabled: true,
+                ac_preset: "Silent".into(),
+                battery_preset: String::new(),
+            }]
+        );
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::BatteryPreset)
+            .unwrap();
+        assert_eq!(
+            app.handle_nav(NavAction::Left, false, t0),
+            vec![IoCommand::SetAcPolicy {
+                enabled: true,
+                ac_preset: "Silent".into(),
+                battery_preset: "Turbo".into(),
+            }]
+        );
+        assert_eq!(
+            app.handle_ui(UiAction::SetAcEnabled(false), t0),
+            vec![IoCommand::SetAcPolicy {
+                enabled: false,
+                ac_preset: "Silent".into(),
+                battery_preset: "Turbo".into(),
+            }]
+        );
+        assert_eq!(
+            app.handle_ui(UiAction::CycleAcPreset(true, 1), t0),
+            vec![IoCommand::SetAcPolicy {
+                enabled: false,
+                ac_preset: "Turbo".into(),
+                battery_preset: "Turbo".into(),
+            }]
+        );
     }
 }

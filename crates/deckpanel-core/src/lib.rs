@@ -10,6 +10,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+mod fan;
+pub use fan::*;
+
 /// The three power limits: sustained, short boost, instant boost.
 pub const LIMITS: [&str; 3] = ["ppt_pl1_spl", "ppt_pl2_sppt", "ppt_pl3_fppt"];
 pub const CHARGE_LIMIT_RANGE: std::ops::RangeInclusive<u8> = 40..=100;
@@ -137,6 +140,17 @@ pub struct Preset {
     pub profile: Profile,
 }
 
+/// Switches presets automatically when the power source changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcPolicyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub ac_preset: Option<String>,
+    #[serde(default)]
+    pub battery_preset: Option<String>,
+}
+
 /// User-editable settings, stored as TOML.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
@@ -152,6 +166,10 @@ pub struct Config {
     /// Charge threshold last set by the user.
     #[serde(default)]
     pub charge_limit: Option<u8>,
+    #[serde(default)]
+    pub fan: FanConfig,
+    #[serde(default)]
+    pub ac_policy: AcPolicyConfig,
 }
 
 const MAX_PRESET_NAME_CHARS: usize = 24;
@@ -187,6 +205,8 @@ impl Default for Config {
             last_watts: None,
             last_profile: None,
             charge_limit: None,
+            fan: FanConfig::default(),
+            ac_policy: AcPolicyConfig::default(),
         }
     }
 }
@@ -199,9 +219,12 @@ impl Config {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(err) => return Err(err),
         };
-        toml::from_str(&text).map_err(|err| {
+        let mut config: Self = toml::from_str(&text).map_err(|err| {
             io::Error::new(io::ErrorKind::InvalidData, format!("invalid config: {err}"))
-        })
+        })?;
+        // A hand-edited config must still respect the hard thermal safety floor.
+        config.fan.sanitize();
+        Ok(config)
     }
 
     /// Atomic (temporary file + rename), creating the parent directory.
@@ -212,7 +235,9 @@ impl Config {
             fs::create_dir_all(parent)?;
         }
 
-        let text = toml::to_string(self).map_err(|err| {
+        let mut safe = self.clone();
+        safe.fan.sanitize();
+        let text = toml::to_string(&safe).map_err(|err| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("serialize config: {err}"),
@@ -293,6 +318,12 @@ impl Config {
         let removed = self.presets.remove(index);
         if self.active.as_deref() == Some(removed.name.as_str()) {
             self.active = None;
+        }
+        if self.ac_policy.ac_preset.as_deref() == Some(removed.name.as_str()) {
+            self.ac_policy.ac_preset = None;
+        }
+        if self.ac_policy.battery_preset.as_deref() == Some(removed.name.as_str()) {
+            self.ac_policy.battery_preset = None;
         }
         Ok(())
     }
@@ -469,7 +500,10 @@ impl Sysfs {
             ));
         }
         candidates.sort_by(|a, b| a.0.cmp(&b.0));
-        candidates.into_iter().next().map(|(_, backlight)| backlight)
+        candidates
+            .into_iter()
+            .next()
+            .map(|(_, backlight)| backlight)
     }
 
     /// Aggregates `class/rfkill/rfkill*/{type,soft,hard}` for `kind`.
@@ -492,6 +526,30 @@ impl Sysfs {
             soft_blocked,
             hard_blocked,
         })
+    }
+
+    /// Reads `class/power_supply/AC*/online`; `None` when unknown.
+    pub fn on_ac(&self) -> Option<bool> {
+        let entries = fs::read_dir(self.root.join("class/power_supply")).ok()?;
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .map(|n| n.to_string_lossy().starts_with("AC"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        paths.sort();
+        for dir in paths {
+            match read_trimmed(&dir.join("online")).as_deref() {
+                Some("1") => return Some(true),
+                Some("0") => return Some(false),
+                _ => {}
+            }
+        }
+        None
     }
 
     /// `class/power_supply/BAT*/charge_control_end_threshold`
@@ -594,31 +652,7 @@ impl Sysfs {
             }
         }
 
-        if let Ok(entries) = fs::read_dir(self.root.join("class/power_supply")) {
-            let mut paths: Vec<PathBuf> = entries
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.is_dir()
-                        && p.file_name()
-                            .map(|n| n.to_string_lossy().starts_with("AC"))
-                            .unwrap_or(false)
-                })
-                .collect();
-            paths.sort();
-            for dir in paths {
-                if let Some(value) = read_trimmed(&dir.join("online")) {
-                    telemetry.on_ac = match value.as_str() {
-                        "1" => Some(true),
-                        "0" => Some(false),
-                        _ => None,
-                    };
-                    if telemetry.on_ac.is_some() {
-                        break;
-                    }
-                }
-            }
-        }
+        telemetry.on_ac = self.on_ac();
 
         telemetry
     }
@@ -1002,6 +1036,73 @@ profile = "performance"
         assert_eq!(config.last_watts, None);
         assert_eq!(config.last_profile, None);
         assert_eq!(config.charge_limit, None);
+        assert_eq!(config.fan, FanConfig::default());
+        assert_eq!(config.ac_policy, AcPolicyConfig::default());
+    }
+
+    #[test]
+    fn config_hand_edited_fan_curve_is_clamped_on_load_and_save() {
+        let tmp = TempDir::new("config-fan-safety");
+        let path = tmp.path.join("config.toml");
+        write_file(
+            &path,
+            r#"
+active = "Turbo"
+
+[[presets]]
+name = "Turbo"
+watts = { spl = 25, sppt = 25, fppt = 25 }
+profile = "performance"
+
+[fan]
+mode = "custom"
+custom = [[20, 0], [70, 0], [75, 0], [80, 0], [85, 0], [90, 0], [96, 0], [99, 0]]
+"#,
+        );
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.fan.mode, FanMode::Custom);
+        assert_eq!(loaded.fan.custom, enforce_fan_safety(loaded.fan.custom));
+        assert!(loaded.fan.custom[0].0 >= 30);
+        assert_eq!(loaded.fan.custom[7].0, 95);
+        assert_eq!(loaded.fan.custom[7].1, 100);
+
+        let mut unsafe_config = loaded.clone();
+        unsafe_config.fan.custom = [(10, 0); 8];
+        unsafe_config.save(&path).unwrap();
+        let saved = Config::load(&path).unwrap();
+        assert_eq!(saved.fan.custom, enforce_fan_safety([(10, 0); 8]));
+    }
+
+    #[test]
+    fn config_remove_clears_ac_policy_references() {
+        let mut config = Config {
+            ac_policy: AcPolicyConfig {
+                enabled: true,
+                ac_preset: Some("Turbo".into()),
+                battery_preset: Some("Silent".into()),
+            },
+            ..Default::default()
+        };
+        config.remove("Turbo").unwrap();
+        assert_eq!(config.ac_policy.ac_preset, None);
+        assert_eq!(config.ac_policy.battery_preset.as_deref(), Some("Silent"));
+
+        config.remove("Silent").unwrap();
+        assert_eq!(config.ac_policy.battery_preset, None);
+        assert!(config.ac_policy.enabled);
+    }
+
+    #[test]
+    fn on_ac_reads_ac_online_or_none() {
+        let tmp = TempDir::new("on-ac");
+        let root = &tmp.path;
+        assert_eq!(Sysfs::new(root).on_ac(), None);
+        write_file(&root.join("class/power_supply/AC0/online"), "1\n");
+        assert_eq!(Sysfs::new(root).on_ac(), Some(true));
+        write_file(&root.join("class/power_supply/AC0/online"), "0\n");
+        assert_eq!(Sysfs::new(root).on_ac(), Some(false));
+        write_file(&root.join("class/power_supply/AC0/online"), "bogus\n");
+        assert_eq!(Sysfs::new(root).on_ac(), None);
     }
 
     #[test]

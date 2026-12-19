@@ -140,13 +140,15 @@ fn stream() -> impl Stream<Item = Message> {
         use_session,
         quick.clone(),
     );
-    spawn_telemetry(out.clone(), shutdown.clone(), sysfs_root.clone(), quick.clone());
+    spawn_telemetry(
+        out.clone(),
+        shutdown.clone(),
+        sysfs_root.clone(),
+        quick.clone(),
+    );
     spawn_ticker(out.clone(), tick_rx);
     spawn_input_listener(out.clone(), use_session);
-    let sleep = spawn_sleep_watcher(
-        out.clone(),
-        sleep::should_watch(use_session, &sysfs_root),
-    );
+    let sleep = spawn_sleep_watcher(out.clone(), sleep::should_watch(use_session, &sysfs_root));
     if let Some(listener) = listener {
         spawn_socket_listener(out, listener);
     }
@@ -402,6 +404,19 @@ impl WorkerState {
             Ok(state) => {
                 self.daemon_ok = true;
                 self.emit(Message::DaemonState(state));
+                let extra = match self.proxy_or_connect() {
+                    Ok(proxy) => (
+                        zbus::block_on(proxy.get_fan_state()).ok(),
+                        zbus::block_on(proxy.get_ac_policy()).ok(),
+                    ),
+                    Err(_) => (None, None),
+                };
+                if let Some(fan) = extra.0 {
+                    self.emit(Message::FanState(fan));
+                }
+                if let Some(policy) = extra.1 {
+                    self.emit(Message::AcPolicy(policy));
+                }
                 self.maybe_enable_intercept();
             }
             Err(error) => self.fail(error),
@@ -523,6 +538,22 @@ impl WorkerState {
             IoCommand::DeletePreset(name) => self.call(|proxy| {
                 zbus::block_on(proxy.delete_preset(&name)).map_err(|e| e.to_string())
             }),
+            IoCommand::SetFanMode(mode) => self.call(|proxy| {
+                zbus::block_on(proxy.set_fan_mode(mode.as_str())).map_err(|e| e.to_string())
+            }),
+            IoCommand::SetCustomFanCurve(points) => self.call(|proxy| {
+                zbus::block_on(proxy.set_custom_fan_curve(points))
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }),
+            IoCommand::SetAcPolicy {
+                enabled,
+                ac_preset,
+                battery_preset,
+            } => self.call(|proxy| {
+                zbus::block_on(proxy.set_ac_policy(enabled, &ac_preset, &battery_preset))
+                    .map_err(|e| e.to_string())
+            }),
             IoCommand::EnableIntercept => {
                 self.want_intercept = true;
                 // Sent whenever InputPlumber (re)appears, which resets its mode.
@@ -609,9 +640,7 @@ mod tests {
 
     #[test]
     fn transport_and_missing_daemon_errors_are_not_business_failures() {
-        let fdo = |error| {
-            zbus::Error::FDO(Box::new(error))
-        };
+        let fdo = |error| zbus::Error::FDO(Box::new(error));
         assert!(is_transport_error(&zbus::Error::InputOutput(Arc::new(
             std::io::Error::other("bus closed")
         ))));
