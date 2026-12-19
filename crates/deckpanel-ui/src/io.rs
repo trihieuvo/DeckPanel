@@ -918,10 +918,10 @@ mod tests {
 
     #[test]
     fn maps_upower_device_properties_and_filters_estimates() {
-        let discharging = upower_battery(2, 5340, 0, 0.82);
+        let discharging = upower_battery(2, 5340, 0, 8.2);
         assert_eq!(discharging.status, Some(BatteryStatus::Discharging));
         assert_eq!(discharging.time_secs, Some(5340));
-        assert_eq!(discharging.watts, Some(0.82));
+        assert_eq!(discharging.watts, Some(8.2));
         assert!(deckpanel_core::valid_battery_time_secs(5340, discharging.watts).is_some());
 
         // UPower's absurd estimate is rejected by the same filter as sysfs.

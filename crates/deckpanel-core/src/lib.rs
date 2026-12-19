@@ -129,10 +129,12 @@ pub struct BatteryReading {
 
 pub const MIN_BATTERY_TIME_SECS: u64 = 60;
 pub const MAX_BATTERY_TIME_SECS: u64 = 48 * 3600;
-pub const MIN_BATTERY_POWER_W: f32 = 0.5;
+/// The Ally's gauge sometimes reports 0..2 W while the APU alone draws 6 W, which
+/// turns into "15 hours left". The handheld with its screen on never draws this little.
+pub const MIN_BATTERY_POWER_W: f32 = 3.0;
 
 /// Drops nonsensical battery estimates (0 or seconds outside 1 minute..48 hours,
-/// or a battery power below 0.5 W) instead of showing numbers like "61 days".
+/// or a battery power below [`MIN_BATTERY_POWER_W`]) instead of showing numbers like "61 days".
 pub fn valid_battery_time_secs(secs: u64, battery_watts: Option<f32>) -> Option<u64> {
     if !(MIN_BATTERY_TIME_SECS..=MAX_BATTERY_TIME_SECS).contains(&secs) {
         return None;
@@ -769,7 +771,7 @@ fn read_u64(path: &Path) -> Option<u64> {
 /// cannot be computed the estimate is `None` instead of a bogus duration.
 fn estimate_battery_time(dir: &Path, status: Option<BatteryStatus>) -> Option<u64> {
     let power_uw = read_u64(&dir.join("power_now"))?;
-    if power_uw < 500_000 {
+    if (power_uw as f32) < MIN_BATTERY_POWER_W * 1e6 {
         return None;
     }
     let energy_uwh = if status == Some(BatteryStatus::Charging) {
@@ -1418,11 +1420,11 @@ custom = [[20, 0], [70, 0], [75, 0], [80, 0], [85, 0], [90, 0], [96, 0], [99, 0]
         let bat = root.join("class/power_supply/BAT0");
         write_file(&bat.join("capacity"), "55\n");
         write_file(&bat.join("status"), "Discharging\n");
-        write_file(&bat.join("power_now"), "2000000\n");
-        write_file(&bat.join("energy_now"), "5000000\n");
+        write_file(&bat.join("power_now"), "4000000\n");
+        write_file(&bat.join("energy_now"), "10000000\n");
         let telemetry = Sysfs::new(root).telemetry();
         assert_eq!(telemetry.battery_status, Some(BatteryStatus::Discharging));
-        assert_eq!(telemetry.battery_watts, Some(2.0));
+        assert_eq!(telemetry.battery_watts, Some(4.0));
         assert_eq!(telemetry.battery_time_secs, Some(9000));
 
         // A direct kernel estimate wins over the energy/power calculation.
@@ -1452,11 +1454,11 @@ custom = [[20, 0], [70, 0], [75, 0], [80, 0], [85, 0], [90, 0], [96, 0], [99, 0]
         let root = &tmp.path;
         let bat = root.join("class/power_supply/BAT0");
         write_file(&bat.join("status"), "Charging\n");
-        write_file(&bat.join("power_now"), "2000000\n");
-        write_file(&bat.join("energy_now"), "5000000\n");
-        write_file(&bat.join("energy_full"), "8000000\n");
+        write_file(&bat.join("power_now"), "4000000\n");
+        write_file(&bat.join("energy_now"), "10000000\n");
+        write_file(&bat.join("energy_full"), "16000000\n");
         let telemetry = Sysfs::new(root).telemetry();
-        // (8 - 5) Wh / 2 W = 1.5 h = 5400 s, not 5 Wh / 2 W = 9000 s.
+        // (16 - 10) Wh / 4 W = 1.5 h = 5400 s, not 10 Wh / 4 W = 9000 s.
         assert_eq!(telemetry.battery_time_secs, Some(5400));
 
         // Missing energy_full cannot be estimated.
@@ -1464,9 +1466,9 @@ custom = [[20, 0], [70, 0], [75, 0], [80, 0], [85, 0], [90, 0], [96, 0], [99, 0]
         assert_eq!(Sysfs::new(root).telemetry().battery_time_secs, None);
 
         // Full or over-reported energy gives None, never 0 or a wrapped value.
-        write_file(&bat.join("energy_full"), "5000000\n");
+        write_file(&bat.join("energy_full"), "10000000\n");
         assert_eq!(Sysfs::new(root).telemetry().battery_time_secs, None);
-        write_file(&bat.join("energy_full"), "4000000\n");
+        write_file(&bat.join("energy_full"), "8000000\n");
         assert_eq!(Sysfs::new(root).telemetry().battery_time_secs, None);
     }
 
@@ -1478,10 +1480,11 @@ custom = [[20, 0], [70, 0], [75, 0], [80, 0], [85, 0], [90, 0], [96, 0], [99, 0]
         assert_eq!(valid_battery_time_secs(60, Some(8.0)), Some(60));
         assert_eq!(valid_battery_time_secs(48 * 3600, Some(8.0)), Some(48 * 3600));
         assert_eq!(valid_battery_time_secs(48 * 3600 + 1, Some(8.0)), None);
-        assert_eq!(valid_battery_time_secs(3600, Some(0.49)), None);
+        // The gauge's bogus low reading on the Ally (1.5 W while the APU draws 6 W).
+        assert_eq!(valid_battery_time_secs(54352, Some(1.479)), None);
+        assert_eq!(valid_battery_time_secs(3600, Some(2.99)), None);
         assert_eq!(valid_battery_time_secs(3600, None), None);
-        assert_eq!(valid_battery_time_secs(3600, Some(0.5)), Some(3600));
-        assert_eq!(valid_battery_time_secs(3600, Some(2.5)), Some(3600));
+        assert_eq!(valid_battery_time_secs(3600, Some(3.0)), Some(3600));
     }
 
     #[test]

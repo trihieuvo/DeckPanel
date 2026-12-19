@@ -30,6 +30,16 @@ impl KdeDesktopActions {
     }
 }
 
+/// fcitx5-osk draws its own window and ignores KWin's forceActivate, so ask it first.
+#[zbus::proxy(
+    interface = "io.github.trihieuvo.Fcitx5OskCustom.Controller1",
+    default_service = "io.github.trihieuvo.Fcitx5OskCustom",
+    default_path = "/io/github/trihieuvo/Fcitx5OskCustom/Controller"
+)]
+trait FcitxOsk {
+    fn force_show(&self) -> zbus::Result<()>;
+}
+
 #[zbus::proxy(
     interface = "org.kde.kwin.VirtualKeyboard",
     default_service = "org.kde.KWin",
@@ -51,6 +61,11 @@ impl DesktopActions for KdeDesktopActions {
     fn open_virtual_keyboard(&mut self) -> Result<(), String> {
         let conn = Self::session_bus()?;
         zbus::block_on(async {
+            if let Ok(osk) = FcitxOskProxy::new(&conn).await
+                && osk.force_show().await.is_ok()
+            {
+                return Ok(());
+            }
             let keyboard = VirtualKeyboardProxy::builder(&conn)
                 .cache_properties(zbus::proxy::CacheProperties::No)
                 .build()

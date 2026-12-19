@@ -2441,7 +2441,7 @@ mod tests {
         let mut app = App::new();
         app.apply_telemetry(Telemetry {
             battery_percent: Some(18),
-            battery_watts: Some(2.0),
+            battery_watts: Some(9.0),
             battery_status: Some(BatteryStatus::Discharging),
             battery_time_secs: Some(5400),
             ..Telemetry::default()
