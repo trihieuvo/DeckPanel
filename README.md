@@ -1,131 +1,216 @@
 # DeckPanel
 
-Bảng chỉnh nhanh kiểu Armoury Crate cho ROG Ally trên Linux, viết bằng Rust.
+**A native, Armoury Crate–style quick settings overlay for the ASUS ROG Ally on Linux, written in Rust.**
 
-Kế hoạch chi tiết và tiến độ: [docs/PLAN.md](docs/PLAN.md).
-Thiết kế 7 tính năng: [docs/THIET-KE-7-TINH-NANG.md](docs/THIET-KE-7-TINH-NANG.md).
+[![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)](https://www.rust-lang.org/)
+[![Wayland](https://img.shields.io/badge/Wayland-wlr--layer--shell-blue.svg)](https://wayland.app/protocols/wlr-layer-shell-unstable-v1)
+[![UI](https://img.shields.io/badge/UI-Iced%200.14%20%2B%20Optical%20Liquid%20Glass-white.svg)](https://iced.rs/)
+[![Arch Linux](https://img.shields.io/badge/Arch%20Linux-PKGBUILD%20included-1793d1.svg)](packaging/arch/PKGBUILD)
 
-## Thành phần
+DeckPanel is a fast, floating overlay panel designed for handheld gaming on Linux desktops (KDE Plasma / SteamOS Desktop Mode and other Wayland compositors). Press the ROG Ally **Armoury Crate** button at any time to adjust power limits, fan curves, controller mode, display settings, RGB rings, and firmware toggles—by **gamepad, touch, or keyboard**—without leaving your game.
 
-- `deckpanel-core`: đọc và kiểm tra giới hạn phần cứng, đường cong quạt, CPU boost, GPU, đèn RGB, tuỳ chọn firmware.
-- `deckpaneld`: dịch vụ nền chạy quyền root, ghi `/sys`, lưu cấu hình ở `/var/lib/deckpanel/config.toml`, chuyển chế độ InputPlumber.
-- `deckpanelctl`: lệnh dòng lệnh (`status`, `doctor`, TDP, quạt, RGB, firmware, chế độ tay cầm, preset, ...).
-- `deckpanel-agent`: dịch vụ người dùng, mở bảng bằng nút Armoury Crate và báo pin yếu.
-- `deckpanel-ui`: bảng nổi (`iced` + `iced_layershell`), xoay màn hình máy và bật/tắt MangoHud bằng quyền người dùng.
+<p align="center">
+  <img src="docs/screenshots/deckpanel-quick.png" alt="DeckPanel Optical Liquid Glass UI on ROG Ally" width="520" />
+</p>
 
-Đường cong quạt do DeckPanel ghi (Tự động của firmware không bị đụng tới) luôn giữ
-tối thiểu 10% ở mọi nhiệt độ; nhiệt độ cao vẫn có sàn an toàn cao hơn.
+---
 
-## Chạy thử
+## Highlights
+
+- **Pure Achromatic Optical Liquid Glass UI**
+  - Detached floating navigation rail + main glass blade with tight concentric radii (`16 / 14 / 11 / 9 / 7 px`), directional `1.25 px` specular bevel rims, and **Focus Mode C** (subtle depth dimming on unfocused cards + pure-white directional prism highlight on the focused card—zero neon clutter).
+  - **Portable across DEs, WMs, and VMs:** Uses standard Wayland protocols (`wlr-layer-shell` + `ext_background_effect_manager_v1` background blur) and 2D vector canvas rendering (`wgpu` GPU first, with automatic `tiny-skia` CPU fallback and high-contrast obsidian glass tint when compositor blur is unavailable). Automatically falls back to a standard floating window on GNOME, X11, or VMs.
+- **Ergonomic 6-Tab Layout & Unified Controls**
+  - **Quick:** 3-mode Controller switcher (`Xbox 360` / `Mouse + KB` / `Steam Deck`), Quick Actions (`Steam FPS (F10)` / `Virtual Keyboard` / `Screenshot`), Brightness, Volume (+ Mute), Wi-Fi, Bluetooth.
+  - **Perf:** Power Presets (locked `Silent 10W`, `Performance 15W`, `Turbo 25W` + **Auto-Save** on `Custom` & user presets), TDP (`SPL / SPPT / FPPT`), Power Profile, CPU Boost, GPU Clock Lock, 8-point safety-enforced Fan Curve editor, Add/Delete custom presets, and Restore Defaults.
+  - **Media:** Refresh Rate (`60 / 120 Hz`), VRR, built-in eDP Display Rotation (with 10-second confirmation & auto-revert), Panel Display target, Audio Output selector, Microphone mute.
+  - **RGB:** Direct `hidraw` joystick RGB ring control (`Static`, `Breathing`, `Rainbow`, and `Battery %` live indicator), preset colors, brightness.
+  - **Power:** Sleep / Reboot / Power Off (with double confirmation and `systemd` inhibitor awareness), Battery Charge Limit (`80% / 100%`), AC/Battery automatic preset switching.
+  - **System:** ASUS firmware toggles (`Boot sound`, `MCU power save`) and live hardware telemetry (`Power`, `Temp`, `Battery`, `Dual Fan RPM`).
+- **Handheld-First Navigation**
+  - Unified `← / →` immediate switching on non-destructive settings, `LB / RB` tab switching, smooth inertial touch scrolling with slider touch-guard, and a dynamic context-aware footer showing exact controls for the focused card.
+- **Privilege Separation & Hardware Safety**
+  - Only `deckpaneld` runs as root, validating every D-Bus request via **Polkit** and strict parameter clamping.
+  - Custom fan curves enforce monotonic temperature ordering and hardware safety floors (`>= 10%` everywhere, escalating floors at high temperatures) so the APU can never be silently suffocated.
+- **Multilingual (i18n)**
+  - English by default (independent of system locale), with full Vietnamese support via `--lang en|vi` or `DECKPANEL_LANG`.
+
+---
+
+## Feature Details
+
+### 3-Mode Controller Switching (`InputPlumber`)
+On KDE Desktop with Steam running in the background, Steam normally claims InputPlumber's default `deck-uhid` controller and turns it into desktop mouse/keyboard controls (`desktop_neptune.vdf`). DeckPanel solves this cleanly with three modes:
+
+| Mode | InputPlumber Target | Behavior |
+|---|---|---|
+| **Xbox 360** (`gamepad`) | `xb360` + `default.yaml` | True native gamepad (`/dev/input/js*`); Steam loads `empty.vdf` so desktop games and emulators get real controller input without mouse hijacking. |
+| **Mouse + KB** (`mouse`) | Custom `mouse-keyboard.yaml` | Desktop pointer/WASD profile that keeps `ui_*` events intact so the Armoury Crate button still opens and navigates DeckPanel. Automatically restores gamepad mode on agent disconnect, suspend, or restart. |
+| **Steam Deck** (`deck`) | `deck-uhid` | Full Steam Deck emulation when you need gyro, back paddles, or Steam Input layouts. |
+
+### Locked Built-in Presets & Auto-Save Custom Presets
+- Built-in presets (`Silent 10W`, `Performance 15W`, `Turbo 25W`) are locked both in the UI and in `deckpaneld` so they cannot be overwritten or deleted accidentally.
+- Selecting **`Custom`** (or adding up to 8 presets) unlocks TDP (`SPL / SPPT / FPPT`) and Power Profile editing—changes **auto-save** automatically once the debounce settles or when closing the panel.
+- **Restore default presets** (2-tap confirmation, or `deckpanelctl preset reset`) restores the 4 default presets while preserving any extra custom presets you created.
+
+### Steam FPS Overlay Toggle (`F10`)
+Instead of modifying game configs or requiring MangoHud, `deckpaneld` exposes a persistent virtual keyboard (`/dev/uinput`) restricted strictly to allowed keys (`f10`, Polkit-gated). Pressing **FPS (F10)** closes DeckPanel, waits 150 ms for the compositor to restore focus to your game, and taps `F10` to toggle Steam's built-in performance overlay.
+
+### Direct HIDRAW Joystick RGB Rings
+`deckpaneld` writes ASUS Aura packets (`0b05:1abe`, report `0x5A`) directly to `/dev/hidraw*` rather than kernel LED sysfs (which clamps channels and fails to illuminate rings on ROG Ally). Supports `Static`, `Breathing`, `Rainbow`, and `Battery %` (Green `> 50%`, Yellow `21–50%`, Red `≤ 20%`, refreshed every minute).
+
+---
+
+## Architecture
+
+DeckPanel is organized as a 6-crate Rust workspace:
+
+| Crate | Binary / Role | Privilege |
+|---|---|---|
+| `crates/deckpanel-core` | Hardware abstraction (`sysfs`, `hwmon`, `asus-armoury`, `hidraw` RGB, fan safety floor enforcement, config persistence). | Library |
+| `crates/deckpanel-ipc` | Shared D-Bus interface definitions (`io.github.deckpanel.Daemon1`) and DTOs via `zbus`. | Library |
+| `crates/deckpaneld` | System daemon managing `/sys`, `/var/lib/deckpanel/config.toml`, InputPlumber mode switching, Polkit authorization, and `/dev/uinput` key injection. | `root` (systemd system service) |
+| `crates/deckpanel-agent` | User background agent listening for the Armoury Crate quick-access button and monitoring UPower low-battery alerts. | User (systemd user service) |
+| `crates/deckpanel-ui` | Floating overlay UI (`iced 0.14` + `layershellev` + `wgpu`/`tiny-skia`), audio/display/radio/screenshot helpers. | User |
+| `crates/deckpanelctl` | Full-featured CLI client and read-only `doctor` health diagnostic tool. | User |
+
+---
+
+## Requirements
+
+- **Hardware:** ASUS ROG Ally / ROG Ally X running Linux with `asus-armoury` firmware-attributes kernel support (6.12+ / Bazzite / CachyOS / SteamOS / Arch Linux kernels).
+- **Core runtime:** `wayland`, `libxkbcommon`, `systemd`, `polkit`, `dbus`.
+- **Optional (gracefully degraded if absent):**
+  - `vulkan-icd-loader` + `vulkan-radeon` (or `mesa`) — GPU rendering (`wgpu`) for true transparency, drop shadows, and compositor blur (falls back automatically to CPU `tiny-skia`).
+  - `inputplumber` — Armoury Crate trigger button, gamepad navigation, and controller mode switching.
+  - `power-profiles-daemon` — Platform profile switching (`Quiet` / `Balanced` / `Performance`).
+  - `wireplumber` + `libpulse` — Volume, mute, mic, and audio output switching.
+  - `kscreen` (`kscreen-doctor`) — Display refresh rate, VRR, and eDP rotation on KDE Plasma.
+  - `upower` — Battery remaining-time estimates and low-battery alerts.
+  - `spectacle` — Screenshot quick action.
+
+---
+
+## Installation
+
+### Arch Linux / SteamOS / CachyOS (`PKGBUILD`)
+
+Build and install locally using the included Arch package definition (uses `--locked`, no network crate fetch during package build):
 
 ```bash
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo run -p deckpanelctl -- status
-cargo run -p deckpanelctl -- doctor
-cargo run -p deckpanelctl -- rgb
-cargo run -p deckpanelctl -- firmware
-cargo run -p deckpanelctl -- input-mode
+git clone https://github.com/trihieuvo/DeckPanel.git
+cd DeckPanel/packaging/arch
+makepkg -f
+sudo pacman -U deckpanel-*.pkg.tar.zst
 ```
 
-`deckpanelctl doctor` chỉ đọc, không cần sudo và không ghi gì: kiểm tra daemon/D-Bus,
-agent, InputPlumber `CompositeDevice0`/`InterceptMode`, polkit, các điều khiển sysfs
-(kể cả LED RGB và firmware-attributes), `wpctl`/`pactl`/`kscreen-doctor`,
-power-profiles-daemon, steamos-manager và bản cài trùng.
-Mỗi mục in một dòng `OK` / `WARN` / `ERROR` kèm cách sửa; mã thoát khác 0 chỉ khi có `ERROR`.
+The package automatically installs binaries to `/usr/bin`, systemd units to `/usr/lib/systemd/{system,user}`, D-Bus and Polkit policies, and enables `deckpaneld.service` + `deckpanel-agent.service`.
 
-Giao diện `deckpanel-ui` mặc định dùng tiếng Anh (không tự theo locale hệ thống);
-chọn ngôn ngữ bằng `--lang en|vi` hoặc biến môi trường `DECKPANEL_LANG`
-(`--lang` ưu tiên hơn `DECKPANEL_LANG`).
+**Verify your installation:**
 
-## Đèn RGB, tuỳ chọn firmware, xoay màn hình, chuột + phím, MangoHud
+```bash
+deckpanelctl doctor
+```
 
-- **Đèn RGB** quanh cần analog: daemon gửi gói thẳng tới `hidraw` của tay cầm
-  (`0b05:1abe`, report `0x5A`), vì LED của kernel cắt màu về 255 và không làm đèn
-  sáng. Độ sáng giảm bằng cách giảm giá trị màu. Bộ điều khiển không đọc lại được
-  nên trạng thái là lựa chọn đã lưu; chưa từng chỉnh thì không đụng đèn.
-  `deckpanelctl rgb`, `rgb on|off`, `rgb color <tên|RRGGBB>`, `rgb brightness <1-100>`,
-  `rgb effect <static|breathing|rainbow|battery>` (vẫn nhận `cycle`, `tinh`, `tho`, `cau-vong`, `pin` và tên màu tiếng Việt). Hiệu ứng "theo % pin": xanh lá trên 50%,
-  vàng 21–50%, đỏ từ 20% trở xuống; daemon kiểm tra mỗi phút. Cầu vồng chỉ có
-  3 mức sáng.
-- **Tuỳ chọn firmware** (`boot_sound`, `mcu_powersave` trong
-  `class/firmware-attributes/asus-armoury/attributes`): công tắc trong tab Hệ thống
-  hoặc `deckpanelctl firmware [boot-sound|mcu-powersave on|off]`. Ghi qua daemon,
-  không lưu vào `config.toml` vì firmware tự nhớ.
-- **Xoay màn hình máy** (chỉ panel tích hợp eDP, qua `kscreen-doctor` bằng quyền
-  người dùng): chọn Ngang/Trái/Ngược/Phải trong tab Nhanh. Sau khi xoay phải bấm
-  Xác nhận trong 10 giây, nếu không sẽ tự trả lại hướng cũ; đóng bảng khi chưa xác
-  nhận cũng trả lại hướng cũ.
-- **Chế độ tay cầm / Chuột + phím** (InputPlumber `CompositeDevice0`): chọn trong
-  tab Nhanh hoặc `deckpanelctl input-mode [gamepad|mouse]`. Daemon nạp profile riêng
-  `/var/lib/deckpanel/inputplumber-mouse-keyboard.yaml` (giữ chuột/WASD đồng thời
-  phát `ui_*` để nút Armoury vẫn mở bảng và tay cầm vẫn điều hướng bảng), nhớ đúng
-  target/profile trước đó để trả lại, rollback nếu lỗi giữa chừng. Chế độ không lưu
-  qua khởi động: daemon trả về tay cầm khi khởi động, dừng, sau ngủ dậy và khi
-  `deckpanel-agent` mất kết nối; `deckpanelctl input-mode gamepad` trả về tay cầm.
-- **MangoHud**: công tắc hiện/ẩn trong tab Nhanh thêm/bỏ dòng `no_display` trong
-  `~/.config/MangoHud/MangoHud.conf` (giữ nguyên mọi dòng khác, ghi nguyên tử). Chỉ
-  tác dụng với game chạy kèm MangoHud.
+**Uninstall** (preserves `/var/lib/deckpanel` presets and curves):
 
-## Cài từ mã nguồn (install.sh)
+```bash
+sudo pacman -Rns deckpanel
+# Optional: remove saved configuration completely
+sudo rm -rf /var/lib/deckpanel
+```
+
+### From Source (`install.sh`)
 
 ```bash
 cargo build --release --locked
 sudo packaging/install.sh
 ```
 
-`install.sh` cài binary vào `/usr/local/bin`, unit vào `/etc/systemd/system` và
-`/etc/systemd/user`, D-Bus conf vào `/etc/dbus-1/system.d`, polkit vào
-`/usr/share/polkit-1/actions`, desktop vào `/usr/local/share/applications`.
-
-Gỡ cài đặt mà vẫn giữ cấu hình:
+To uninstall without deleting saved presets:
 
 ```bash
 sudo packaging/install.sh --uninstall
 ```
 
-Lệnh này disable service, gỡ đủ 9 file đã cài và reload systemd/D-Bus; nó **không**
-đụng `/var/lib/deckpanel` (preset, cấu hình quạt, TDP đã lưu). Muốn xoá hẳn cấu hình:
-`sudo rm -rf /var/lib/deckpanel`.
+> **Note:** If migrating from `install.sh` to the Arch package, run `sudo packaging/install.sh --uninstall` first to avoid duplicate services in `/usr/local/bin` and `/usr/bin`.
 
-## Gói Arch (`packaging/arch/PKGBUILD`)
+---
 
-PKGBUILD gọi `cargo build --release --locked` ngay trên checkout local (không tự
-tải nguồn, không `cargo update`) và cài vào đường dẫn chuẩn của gói:
+## Usage
 
-- binary: `/usr/bin/{deckpaneld,deckpanelctl,deckpanel-ui,deckpanel-agent}`
-- unit: `/usr/lib/systemd/system/deckpaneld.service`, `/usr/lib/systemd/user/deckpanel-agent.service`
-- D-Bus conf: `/usr/share/dbus-1/system.d/io.github.deckpanel.conf`
-- polkit: `/usr/share/polkit-1/actions/io.github.deckpanel.policy`
-- desktop: `/usr/share/applications/deckpanel.desktop`
+### Launching the Overlay
 
-Unit được sửa `ExecStart` sang `/usr/bin` lúc đóng gói; các file nguồn trong `packaging/`
-vẫn dành cho `install.sh`. Việc bật service làm bằng file `.install` của gói (không
-dùng symlink trong gói): `post_install` chạy `systemctl enable --now deckpaneld.service`
-và `systemctl --global enable deckpanel-agent.service`; `post_upgrade` chỉ `try-restart`
-daemon (không bật lại service người dùng đã tắt) và restart agent trong các phiên có
-`graphical-session.target` đang active; `pre_remove` dừng/disable cả hai trước khi gỡ;
-`post_remove` chạy `daemon-reload` cho systemd người dùng. Không script nào xoá
-`/var/lib/deckpanel`.
-
-Build và cài:
+Press the **Armoury Crate** button (handled by `deckpanel-agent`), or launch manually:
 
 ```bash
-cd packaging/arch
-makepkg -f
-sudo pacman -U deckpanel-0.1.0-6-x86_64.pkg.tar.zst
+deckpanel-ui [--backend auto|layer-shell|floating] [--lang en|vi]
 ```
 
-Nếu vừa cài bằng `install.sh`, gỡ bản đó trước để tránh hai bản cùng chạy:
+- `--backend auto` *(default)*: uses `wlr-layer-shell` on Wayland compositors (except GNOME, which uses floating window mode) and floating window mode on X11/VMs.
+- `--lang en|vi`: overrides `DECKPANEL_LANG` (defaults to `en`).
+
+### Gamepad & Keyboard Controls
+
+| Input | Action |
+|---|---|
+| `LB` / `RB` | Switch tabs (`Quick` / `Perf` / `Media` / `RGB` / `Power` / `System`) |
+| `↑` / `↓` | Move focus between cards |
+| `←` / `→` | Adjust sliders or switch options immediately |
+| `A` / `Enter` | Toggle switch, expand TDP (`SPL/SPPT/FPPT`), edit fan point, or confirm destructive action |
+| `B` / `Esc` | Exit fan-point editing / cancel confirmation / close overlay |
+
+### CLI Reference (`deckpanelctl`)
 
 ```bash
-sudo packaging/install.sh --uninstall
-cd packaging/arch && makepkg -f
-sudo pacman -U deckpanel-*.pkg.tar.zst
-# Gói tự bật daemon và khởi động lại agent của phiên đang mở; kiểm tra lại:
+# Diagnostics & status (read-only, no sudo required)
 deckpanelctl doctor
+deckpanelctl status
+
+# Power & presets
+deckpanelctl tdp 18
+deckpanelctl limits 15 20 25
+deckpanelctl profile balanced
+deckpanelctl preset list
+deckpanelctl preset apply Performance
+deckpanelctl preset save "Indie 12W" 12 15 18 low-power
+deckpanelctl preset delete "Indie 12W"
+deckpanelctl preset reset
+
+# Tuning & fan curves
+deckpanelctl cpu-boost off
+deckpanelctl gpu-clock 1600          # or: auto
+deckpanelctl fan quiet               # auto | quiet | cool | custom
+deckpanelctl fan curve 15 20 30 40 55 70 85 100
+
+# Controller, Steam FPS, RGB & firmware
+deckpanelctl input-mode gamepad      # gamepad (Xbox 360) | mouse | deck
+deckpanelctl send-key f10
+deckpanelctl rgb on
+deckpanelctl rgb effect battery      # static | breathing | rainbow | battery
+deckpanelctl rgb color white         # named color or RRGGBB hex
+deckpanelctl rgb brightness 60
+deckpanelctl firmware boot-sound off
+deckpanelctl firmware mcu-powersave on
+
+# Battery & AC policy
+deckpanelctl charge 80               # 40-100 (80 / 100 in UI)
+deckpanelctl ac on Turbo Custom      # auto-switch preset on AC / Battery
 ```
 
-Cập nhật: build lại và `sudo pacman -U ...` (script `.install` tự restart daemon).
-Gỡ gói: `sudo pacman -Rns deckpanel` (giữ nguyên `/var/lib/deckpanel`); muốn xoá cấu
-hình thì `sudo rm -rf /var/lib/deckpanel`.
+---
+
+## Development & Testing
+
+```bash
+# Run full workspace unit test suite (321 tests)
+cargo test --workspace
+
+# Strict Clippy lint check across all targets
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Run UI against a mock sysfs / session D-Bus without touching real hardware
+deckpanel-ui --backend floating --session-bus --sysfs-root /path/to/mock-sysfs
+```
+
+Additional design notes and planning history are available in [`docs/`](docs/).
