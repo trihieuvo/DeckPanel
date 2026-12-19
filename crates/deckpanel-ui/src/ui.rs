@@ -872,6 +872,15 @@ fn bluetooth_section(app: &App) -> El<'_> {
     )
 }
 
+fn preset_button_label(name: &str, spl: u32, active: bool) -> String {
+    let name = truncate_label(name, 12);
+    if active {
+        format!("{name} • {spl} W")
+    } else {
+        format!("{name}  {spl} W")
+    }
+}
+
 fn preset_section(app: &App) -> El<'_> {
     let highlighted = app.current_row() == StateRow::Preset;
     let mut items: Vec<El<'_>> = Vec::new();
@@ -881,12 +890,7 @@ fn preset_section(app: &App) -> El<'_> {
     for (index, preset) in app.presets.iter().enumerate() {
         let selected = index == app.selected_preset;
         let active = preset.name == app.active_preset;
-        let name = truncate_label(&preset.name, 14);
-        let label = if active {
-            format!("{name}  •  {} W", preset.spl)
-        } else {
-            format!("{name}  {} W", preset.spl)
-        };
+        let label = preset_button_label(&preset.name, preset.spl, active);
         let kind = if selected {
             ButtonKind::Selected
         } else {
@@ -899,7 +903,7 @@ fn preset_section(app: &App) -> El<'_> {
             app.daemon_online,
             Length::Fill,
             14.0,
-            [8.0, 6.0],
+            [8.0, 4.0],
         );
         let wrapper = container(widget)
             .width(Length::Fill)
@@ -1216,24 +1220,28 @@ fn gpu_clock_section(app: &App) -> El<'_> {
         );
         let value_focused = current_row == StateRow::GpuClockValue;
         let slider_row = row![
-            action_button(
+            action_button_sized(
                 "−100",
                 Message::Ui(UiAction::NudgeGpuClock(-100)),
                 ButtonKind::Secondary,
                 enabled,
                 Length::Fixed(60.0),
+                14.0,
+                [8.0, 4.0],
             ),
             slider(min..=max, value, |value| Message::Ui(
                 UiAction::SetGpuClock(value)
             ))
             .step(50u32)
             .width(Length::Fill),
-            action_button(
+            action_button_sized(
                 "+100",
                 Message::Ui(UiAction::NudgeGpuClock(100)),
                 ButtonKind::Secondary,
                 enabled,
                 Length::Fixed(60.0),
+                14.0,
+                [8.0, 4.0],
             ),
         ]
         .spacing(8)
@@ -1531,9 +1539,9 @@ fn actions_section(app: &App) -> El<'_> {
     );
     let delete_enabled = app.daemon_online && app.presets.len() > 1;
     let delete = card(
-        action_button(
+        action_button_sized(
             if app.confirm_delete.is_some() {
-                "Chạm lần nữa để xoá"
+                "Bấm lại để xoá"
             } else {
                 "Xoá preset"
             },
@@ -1541,6 +1549,8 @@ fn actions_section(app: &App) -> El<'_> {
             ButtonKind::Danger,
             delete_enabled,
             Length::Fill,
+            14.0,
+            [8.0, 12.0],
         ),
         delete_row,
     );
@@ -2087,6 +2097,17 @@ mod tests {
             runtime::take_post_close_action(),
             Some(runtime::PostCloseAction::Screenshot)
         );
+    }
+
+    #[test]
+    fn preset_button_label_fits_two_columns() {
+        assert_eq!(
+            preset_button_label("Hiệu năng tối đa", 25, true),
+            "Hiệu năng t… • 25 W"
+        );
+        assert_eq!(preset_button_label("25W", 25, false), "25W  25 W");
+        assert!(preset_button_label("abcdefghijklmnop", 30, true)
+            .starts_with("abcdefghijk… • 30 W"));
     }
 
     #[test]

@@ -9,8 +9,7 @@ use std::{
 };
 
 use deckpanel_core::Sysfs;
-use deckpanel_ipc::DaemonProxy;
-use zbus::Connection;
+use deckpanel_ipc::{BUS_NAME, OBJECT_PATH};
 
 const BINARIES: [&str; 4] = [
     "deckpaneld",
@@ -92,6 +91,10 @@ pub struct Facts {
     pub usr_lib_user_unit: bool,
     pub etc_system_unit: bool,
     pub etc_user_unit: bool,
+    pub usr_share_dbus_conf: bool,
+    pub etc_dbus_conf: bool,
+    pub usr_share_desktop: bool,
+    pub usr_local_desktop: bool,
 }
 
 impl Default for Facts {
@@ -123,6 +126,10 @@ impl Default for Facts {
             usr_lib_user_unit: false,
             etc_system_unit: false,
             etc_user_unit: false,
+            usr_share_dbus_conf: false,
+            etc_dbus_conf: false,
+            usr_share_desktop: false,
+            usr_local_desktop: false,
         }
     }
 }
@@ -346,22 +353,33 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
     // 8. steamos-manager.
     let steamos_system_running = facts.steamos_manager_system == Some(true);
     let steamos_user_running = facts.steamos_manager_user == Some(true);
-    if steamos_system_running || steamos_user_running {
-        checks.push(warn(
+    match (steamos_system_running, steamos_user_running) {
+        (true, true) => checks.push(warn(
             "steamos-manager",
-            "đang chạy — có thể ghi đè TDP/GPU khi Steam gọi",
-            "tắt thanh TDP/GPU trong Steam Desktop hoặc: systemctl --user mask steamos-manager (nếu không dùng Game Mode)",
-        ));
-    } else if facts.steamos_manager_system == Some(false)
-        && facts.steamos_manager_user == Some(false)
-    {
-        checks.push(ok("steamos-manager", "không chạy"));
-    } else {
-        checks.push(warn(
+            "đang chạy ở cả system và user — có thể ghi đè TDP/GPU khi Steam gọi",
+            "sudo systemctl mask --now steamos-manager.service; systemctl --user mask --now steamos-manager.service",
+        )),
+        (true, false) => checks.push(warn(
+            "steamos-manager",
+            "đang chạy ở system — có thể ghi đè TDP/GPU khi Steam gọi",
+            "sudo systemctl mask --now steamos-manager.service",
+        )),
+        (false, true) => checks.push(warn(
+            "steamos-manager",
+            "đang chạy ở user — có thể ghi đè TDP/GPU khi Steam gọi",
+            "systemctl --user mask --now steamos-manager.service",
+        )),
+        (false, false)
+            if facts.steamos_manager_system == Some(false)
+                && facts.steamos_manager_user == Some(false) =>
+        {
+            checks.push(ok("steamos-manager", "không chạy"));
+        }
+        _ => checks.push(warn(
             "steamos-manager",
             "không kiểm tra được trạng thái",
             "kiểm tra steamos-manager.service (system và --user)",
-        ));
+        )),
     }
 
     // 9. Duplicate installation.
@@ -375,6 +393,8 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
         .collect();
     let duplicate_system_unit = facts.etc_system_unit && facts.usr_lib_system_unit;
     let duplicate_user_unit = facts.etc_user_unit && facts.usr_lib_user_unit;
+    let duplicate_dbus_conf = facts.etc_dbus_conf && facts.usr_share_dbus_conf;
+    let duplicate_desktop = facts.usr_local_desktop && facts.usr_share_desktop;
     let mut problems = Vec::new();
     if !duplicate_bins.is_empty() {
         problems.push(format!(
@@ -391,6 +411,18 @@ pub fn evaluate(facts: &Facts) -> Vec<Check> {
     if duplicate_user_unit {
         problems.push(
             "/etc/systemd/user/deckpanel-agent.service đè unit gói ở /usr/lib/systemd/user/"
+                .to_owned(),
+        );
+    }
+    if duplicate_dbus_conf {
+        problems.push(
+            "/etc/dbus-1/system.d/io.github.deckpanel.conf đè conf gói ở /usr/share/dbus-1/system.d/"
+                .to_owned(),
+        );
+    }
+    if duplicate_desktop {
+        problems.push(
+            "/usr/local/share/applications/deckpanel.desktop đè desktop gói ở /usr/share/applications/"
                 .to_owned(),
         );
     }
@@ -434,13 +466,22 @@ fn command_in_path(program: &str) -> bool {
     std::env::split_paths(&path).any(|dir| dir.join(program).is_file())
 }
 
+fn parse_systemctl_active(stdout: &[u8]) -> Option<bool> {
+    let text = String::from_utf8_lossy(stdout);
+    match text.trim() {
+        "" => None,
+        "active" => Some(true),
+        _ => Some(false),
+    }
+}
+
 fn systemctl_active(unit: &str, user: bool) -> Option<bool> {
     let mut command = Command::new("systemctl");
     if user {
         command.arg("--user");
     }
-    let status = command.args(["--quiet", "is-active", unit]).status().ok()?;
-    Some(status.success())
+    let output = command.args(["is-active", unit]).output().ok()?;
+    parse_systemctl_active(&output.stdout)
 }
 
 fn one_line(err: impl std::fmt::Display) -> String {
@@ -466,14 +507,21 @@ trait CompositeDevice {
     fn intercept_mode(&self) -> zbus::Result<u32>;
 }
 
+async fn connect_bus(session_bus: bool) -> zbus::Result<zbus::Connection> {
+    let builder = if session_bus {
+        zbus::connection::Builder::session()
+    } else {
+        zbus::connection::Builder::system()
+    };
+    builder
+        .method_timeout(Duration::from_secs(2))
+        .build()
+        .await
+}
+
 async fn probe_bus_async(session_bus: bool) -> BusFacts {
     let mut facts = BusFacts::default();
-    let conn = if session_bus {
-        Connection::session().await
-    } else {
-        Connection::system().await
-    };
-    let conn = match conn {
+    let conn = match connect_bus(session_bus).await {
         Ok(conn) => conn,
         Err(err) => {
             let message = format!("không kết nối được D-Bus: {}", one_line(err));
@@ -483,9 +531,14 @@ async fn probe_bus_async(session_bus: bool) -> BusFacts {
         }
     };
 
-    match DaemonProxy::new(&conn).await {
-        Ok(proxy) => match proxy.get_state().await {
-            Ok(_) => facts.daemon_bus_ok = true,
+    match zbus::fdo::PeerProxy::builder(&conn)
+        .destination(BUS_NAME)
+        .path(OBJECT_PATH)
+        .build()
+        .await
+    {
+        Ok(proxy) => match proxy.ping().await {
+            Ok(()) => facts.daemon_bus_ok = true,
             Err(err) => facts.daemon_bus_error = Some(one_line(err)),
         },
         Err(err) => facts.daemon_bus_error = Some(one_line(err)),
@@ -576,6 +629,11 @@ pub fn gather(session_bus: bool, sysfs_root: &Path) -> Facts {
         usr_lib_user_unit: Path::new("/usr/lib/systemd/user/deckpanel-agent.service").exists(),
         etc_system_unit: Path::new("/etc/systemd/system/deckpaneld.service").exists(),
         etc_user_unit: Path::new("/etc/systemd/user/deckpanel-agent.service").exists(),
+        usr_share_dbus_conf: Path::new("/usr/share/dbus-1/system.d/io.github.deckpanel.conf")
+            .exists(),
+        etc_dbus_conf: Path::new("/etc/dbus-1/system.d/io.github.deckpanel.conf").exists(),
+        usr_share_desktop: Path::new("/usr/share/applications/deckpanel.desktop").exists(),
+        usr_local_desktop: Path::new("/usr/local/share/applications/deckpanel.desktop").exists(),
     }
 }
 
@@ -624,6 +682,10 @@ mod tests {
             usr_lib_user_unit: true,
             etc_system_unit: false,
             etc_user_unit: false,
+            usr_share_dbus_conf: true,
+            etc_dbus_conf: false,
+            usr_share_desktop: true,
+            usr_local_desktop: false,
         }
     }
 
@@ -685,6 +747,8 @@ mod tests {
         facts.usr_local_bin = BINARIES.iter().map(|b| (*b).to_owned()).collect();
         facts.etc_system_unit = true;
         facts.etc_user_unit = true;
+        facts.etc_dbus_conf = true;
+        facts.usr_local_desktop = true;
         let checks = evaluate(&facts);
         for name in [
             "InputPlumber",
@@ -706,6 +770,59 @@ mod tests {
             duplicate
                 .detail
                 .contains("/etc/systemd/system/deckpaneld.service")
+        );
+        assert!(
+            duplicate
+                .detail
+                .contains("/etc/dbus-1/system.d/io.github.deckpanel.conf")
+        );
+        assert!(
+            duplicate
+                .detail
+                .contains("/usr/local/share/applications/deckpanel.desktop")
+        );
+    }
+
+    #[test]
+    fn systemctl_active_parses_states_and_unreachable_systemd() {
+        assert_eq!(parse_systemctl_active(b"active\n"), Some(true));
+        for state in [
+            b"inactive\n".as_slice(),
+            b"failed\n",
+            b"activating\n",
+            b"deactivating\n",
+            b"reloading\n",
+            b"maintenance\n",
+            b"unknown\n",
+        ] {
+            assert_eq!(
+                parse_systemctl_active(state),
+                Some(false),
+                "{}",
+                String::from_utf8_lossy(state)
+            );
+        }
+        assert_eq!(parse_systemctl_active(b""), None);
+        assert_eq!(parse_systemctl_active(b" \n"), None);
+    }
+
+    #[test]
+    fn duplicate_dbus_conf_and_desktop_are_detected() {
+        let mut facts = healthy();
+        facts.etc_dbus_conf = true;
+        facts.usr_local_desktop = true;
+        let checks = evaluate(&facts);
+        let duplicate = checks.iter().find(|c| c.name == "bản cài trùng").unwrap();
+        assert_eq!(duplicate.status, CheckStatus::Warn);
+        assert!(
+            duplicate
+                .detail
+                .contains("/etc/dbus-1/system.d/io.github.deckpanel.conf")
+        );
+        assert!(
+            duplicate
+                .detail
+                .contains("/usr/local/share/applications/deckpanel.desktop")
         );
     }
 
@@ -733,6 +850,18 @@ mod tests {
         facts.inputplumber_error = Some("no such property".into());
         let checks = evaluate(&facts);
         assert_eq!(status_of(&checks, "steamos-manager"), CheckStatus::Warn);
+        let steamos = checks
+            .iter()
+            .find(|c| c.name == "steamos-manager")
+            .unwrap();
+        assert!(steamos.detail.contains("ở system"));
+        assert!(
+            steamos
+                .fix
+                .as_deref()
+                .unwrap()
+                .contains("sudo systemctl mask --now steamos-manager.service")
+        );
         assert_eq!(status_of(&checks, "InputPlumber"), CheckStatus::Warn);
         assert!(
             checks
@@ -763,5 +892,34 @@ mod tests {
             r#"<action id="io.github.deckpanel.control">"#,
             "io.github.deckpanel.power"
         ));
+    }
+
+    #[test]
+    fn steamos_warning_names_the_running_level() {
+        let mut facts = healthy();
+        facts.steamos_manager_user = Some(true);
+        let checks = evaluate(&facts);
+        let steamos = checks
+            .iter()
+            .find(|c| c.name == "steamos-manager")
+            .unwrap();
+        assert_eq!(steamos.status, CheckStatus::Warn);
+        assert!(steamos.detail.contains("ở user"));
+        assert_eq!(
+            steamos.fix.as_deref(),
+            Some("systemctl --user mask --now steamos-manager.service")
+        );
+
+        facts.steamos_manager_system = Some(true);
+        let checks = evaluate(&facts);
+        let steamos = checks
+            .iter()
+            .find(|c| c.name == "steamos-manager")
+            .unwrap();
+        assert!(steamos.detail.contains("system"));
+        assert!(steamos.detail.contains("user"));
+        let fix = steamos.fix.as_deref().unwrap();
+        assert!(fix.contains("sudo systemctl mask --now steamos-manager.service"));
+        assert!(fix.contains("systemctl --user mask --now steamos-manager.service"));
     }
 }

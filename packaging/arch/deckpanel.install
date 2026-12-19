@@ -2,17 +2,41 @@
 # Package hooks for deckpanel. /var/lib/deckpanel holds user configuration and
 # is deliberately never touched here (or on removal).
 
+_user_systemctl() {
+  local runtime="$1" user="$2"
+  shift 2
+  runuser -u "$user" -- env \
+    XDG_RUNTIME_DIR="$runtime" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
+    systemctl --user "$@"
+}
+
 _restart_user_agents() {
   local action="$1" runtime uid user
   for runtime in /run/user/[0-9]*; do
     [ -S "$runtime/bus" ] || continue
     uid="${runtime##*/}"
     user="$(id -un "$uid" 2>/dev/null)" || continue
-    runuser -u "$user" -- env \
-      XDG_RUNTIME_DIR="$runtime" \
-      DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
-      sh -c 'systemctl --user daemon-reload; systemctl --user "$1" deckpanel-agent.service' \
-      sh "$action" >/dev/null 2>&1 || true
+    case "$action" in
+      restart|try-restart)
+        # Never start the agent from an SSH/TTY session without a graphical session.
+        _user_systemctl "$runtime" "$user" is-active --quiet graphical-session.target \
+          >/dev/null 2>&1 || continue
+        ;;
+    esac
+    _user_systemctl "$runtime" "$user" daemon-reload >/dev/null 2>&1 || true
+    _user_systemctl "$runtime" "$user" "$action" deckpanel-agent.service \
+      >/dev/null 2>&1 || true
+  done
+}
+
+_reload_user_systemd() {
+  local runtime uid user
+  for runtime in /run/user/[0-9]*; do
+    [ -S "$runtime/bus" ] || continue
+    uid="${runtime##*/}"
+    user="$(id -un "$uid" 2>/dev/null)" || continue
+    _user_systemctl "$runtime" "$user" daemon-reload >/dev/null 2>&1 || true
   done
 }
 
@@ -29,9 +53,7 @@ post_install() {
 post_upgrade() {
   systemctl daemon-reload
   systemctl reload dbus.service >/dev/null 2>&1 || true
-  systemctl enable deckpaneld.service
-  systemctl restart deckpaneld.service
-  systemctl --global enable deckpanel-agent.service
+  systemctl try-restart deckpaneld.service
   _restart_user_agents try-restart
 }
 
@@ -44,4 +66,5 @@ pre_remove() {
 post_remove() {
   systemctl daemon-reload >/dev/null 2>&1 || true
   systemctl reload dbus.service >/dev/null 2>&1 || true
+  _reload_user_systemd
 }

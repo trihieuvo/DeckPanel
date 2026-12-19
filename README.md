@@ -65,9 +65,11 @@ tải nguồn, không `cargo update`) và cài vào đường dẫn chuẩn củ
 Unit được sửa `ExecStart` sang `/usr/bin` lúc đóng gói; các file nguồn trong `packaging/`
 vẫn dành cho `install.sh`. Việc bật service làm bằng file `.install` của gói (không
 dùng symlink trong gói): `post_install` chạy `systemctl enable --now deckpaneld.service`
-và `systemctl --global enable deckpanel-agent.service`; `post_upgrade` restart daemon
-và restart agent của các phiên đang chạy; `pre_remove` dừng/disable cả hai trước khi gỡ.
-Không script nào xoá `/var/lib/deckpanel`.
+và `systemctl --global enable deckpanel-agent.service`; `post_upgrade` chỉ `try-restart`
+daemon (không bật lại service người dùng đã tắt) và restart agent trong các phiên có
+`graphical-session.target` đang active; `pre_remove` dừng/disable cả hai trước khi gỡ;
+`post_remove` chạy `daemon-reload` cho systemd người dùng. Không script nào xoá
+`/var/lib/deckpanel`.
 
 Build và cài:
 
