@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 mod fan;
 pub use fan::*;
+mod tuning;
+pub use tuning::*;
 
 /// The three power limits: sustained, short boost, instant boost.
 pub const LIMITS: [&str; 3] = ["ppt_pl1_spl", "ppt_pl2_sppt", "ppt_pl3_fppt"];
@@ -170,6 +172,12 @@ pub struct Config {
     pub fan: FanConfig,
     #[serde(default)]
     pub ac_policy: AcPolicyConfig,
+    /// Last CPU boost choice.
+    #[serde(default)]
+    pub cpu_boost: Option<bool>,
+    /// Last GPU clock lock in MHz; `None` means automatic.
+    #[serde(default)]
+    pub gpu_clock_mhz: Option<u32>,
 }
 
 const MAX_PRESET_NAME_CHARS: usize = 24;
@@ -207,6 +215,8 @@ impl Default for Config {
             charge_limit: None,
             fan: FanConfig::default(),
             ac_policy: AcPolicyConfig::default(),
+            cpu_boost: None,
+            gpu_clock_mhz: None,
         }
     }
 }
@@ -1038,6 +1048,8 @@ profile = "performance"
         assert_eq!(config.charge_limit, None);
         assert_eq!(config.fan, FanConfig::default());
         assert_eq!(config.ac_policy, AcPolicyConfig::default());
+        assert_eq!(config.cpu_boost, None);
+        assert_eq!(config.gpu_clock_mhz, None);
     }
 
     #[test]

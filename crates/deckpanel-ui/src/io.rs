@@ -408,14 +408,18 @@ impl WorkerState {
                     Ok(proxy) => (
                         zbus::block_on(proxy.get_fan_state()).ok(),
                         zbus::block_on(proxy.get_ac_policy()).ok(),
+                        zbus::block_on(proxy.get_tuning_state()).ok(),
                     ),
-                    Err(_) => (None, None),
+                    Err(_) => (None, None, None),
                 };
                 if let Some(fan) = extra.0 {
                     self.emit(Message::FanState(fan));
                 }
                 if let Some(policy) = extra.1 {
                     self.emit(Message::AcPolicy(policy));
+                }
+                if let Some(tuning) = extra.2 {
+                    self.emit(Message::TuningState(tuning));
                 }
                 self.maybe_enable_intercept();
             }
@@ -543,6 +547,14 @@ impl WorkerState {
             }),
             IoCommand::SetCustomFanCurve(points) => self.call(|proxy| {
                 zbus::block_on(proxy.set_custom_fan_curve(points))
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }),
+            IoCommand::SetCpuBoost(enabled) => self.call(|proxy| {
+                zbus::block_on(proxy.set_cpu_boost(enabled)).map_err(|e| e.to_string())
+            }),
+            IoCommand::SetGpuClock(mhz) => self.call(|proxy| {
+                zbus::block_on(proxy.set_gpu_clock(mhz))
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             }),

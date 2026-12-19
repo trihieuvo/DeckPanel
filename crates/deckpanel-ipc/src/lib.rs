@@ -96,6 +96,18 @@ pub struct AcPolicyDto {
     pub on_ac: i8,
 }
 
+/// CPU boost and GPU clock lock state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct TuningStateDto {
+    pub cpu_boost_supported: bool,
+    pub cpu_boost: bool,
+    pub gpu_supported: bool,
+    pub gpu_manual: bool,
+    pub gpu_clock_mhz: u32,
+    pub gpu_min_mhz: u32,
+    pub gpu_max_mhz: u32,
+}
+
 /// An inhibitor reported by systemd-logind (`ListInhibitors`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct InhibitorDto {
@@ -189,4 +201,9 @@ pub trait Daemon {
         ac_preset: &str,
         battery_preset: &str,
     ) -> zbus::Result<()>;
+
+    fn get_tuning_state(&self) -> zbus::Result<TuningStateDto>;
+    fn set_cpu_boost(&self, enabled: bool) -> zbus::Result<()>;
+    /// `0` returns to automatic; returns the clamped applied clock in MHz.
+    fn set_gpu_clock(&self, mhz: u32) -> zbus::Result<u32>;
 }

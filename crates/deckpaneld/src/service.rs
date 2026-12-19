@@ -6,7 +6,7 @@ use deckpanel_core::{
 };
 use deckpanel_ipc::{
     AcPolicyDto, FanStateDto, InhibitorDto, LimitDto, POLKIT_POWER_ACTION, PowerAction, PresetDto,
-    State, is_update_inhibitor,
+    State, TuningStateDto, is_update_inhibitor,
 };
 use futures_util::lock::Mutex;
 
@@ -336,6 +336,81 @@ impl Service {
         self.sysfs.on_ac()
     }
 
+    pub async fn get_tuning_state(&self) -> Result<TuningStateDto, ServiceError> {
+        let (configured_boost, configured_gpu) = {
+            let inner = self.inner.lock().await;
+            (inner.config.cpu_boost, inner.config.gpu_clock_mhz)
+        };
+        let cpu_boost_supported = self.sysfs.cpu_boost_supported();
+        let cpu_boost = if cpu_boost_supported {
+            self.sysfs
+                .cpu_boost()
+                .unwrap_or_else(|_| configured_boost.unwrap_or(false))
+        } else {
+            false
+        };
+
+        let gpu_supported = self.sysfs.gpu_supported();
+        let range = if gpu_supported {
+            self.sysfs.gpu_clock_range().ok()
+        } else {
+            None
+        };
+        let gpu_manual = if gpu_supported {
+            self.sysfs.gpu_manual().unwrap_or(false)
+        } else {
+            false
+        };
+        let live_clock = if gpu_supported {
+            self.sysfs.gpu_clock_mhz().ok()
+        } else {
+            None
+        };
+        let gpu_clock_mhz = live_clock
+            .or(if gpu_manual { configured_gpu } else { None })
+            .unwrap_or(0);
+        let (gpu_min_mhz, gpu_max_mhz) = range.unwrap_or((0, 0));
+        Ok(TuningStateDto {
+            cpu_boost_supported,
+            cpu_boost,
+            gpu_supported,
+            gpu_manual,
+            gpu_clock_mhz,
+            gpu_min_mhz,
+            gpu_max_mhz,
+        })
+    }
+
+    pub async fn set_cpu_boost(&self, sender: &str, enabled: bool) -> Result<(), ServiceError> {
+        self.authorize(sender).await?;
+        let mut inner = self.inner.lock().await;
+        if !self.sysfs.cpu_boost_supported() {
+            return Err(ServiceError::InvalidInput("Không hỗ trợ CPU Boost".into()));
+        }
+        self.sysfs.set_cpu_boost(enabled).map_err(io_error)?;
+        let mut config = inner.config.clone();
+        config.cpu_boost = Some(enabled);
+        config.save(&self.config_path).map_err(io_error)?;
+        inner.config = config;
+        Ok(())
+    }
+
+    pub async fn set_gpu_clock(&self, sender: &str, mhz: u32) -> Result<u32, ServiceError> {
+        self.authorize(sender).await?;
+        let mut inner = self.inner.lock().await;
+        if !self.sysfs.gpu_supported() {
+            return Err(ServiceError::InvalidInput(
+                "Không hỗ trợ khoá xung GPU".into(),
+            ));
+        }
+        let applied = self.sysfs.set_gpu_clock(mhz).map_err(io_error)?;
+        let mut config = inner.config.clone();
+        config.gpu_clock_mhz = (applied > 0).then_some(applied);
+        config.save(&self.config_path).map_err(io_error)?;
+        inner.config = config;
+        Ok(applied)
+    }
+
     /// Applies the AC or battery preset when the confirmed power source flips.
     pub async fn on_power_source_changed(&self, on_ac: bool) -> Result<(), ServiceError> {
         let mut inner = self.inner.lock().await;
@@ -631,7 +706,18 @@ impl Service {
     /// resume, without asking polkit. Each step is best-effort so one failure
     /// does not skip the later ones.
     pub async fn restore_all(&self) -> Result<(), ServiceError> {
-        let (ac_preset, preset, last_profile, last_watts, charge_limit, fan, on_ac, ac_enabled) = {
+        let (
+            ac_preset,
+            preset,
+            last_profile,
+            last_watts,
+            charge_limit,
+            fan,
+            cpu_boost,
+            gpu_clock_mhz,
+            on_ac,
+            ac_enabled,
+        ) = {
             let inner = self.inner.lock().await;
             let on_ac = self.sysfs.on_ac();
             let ac_enabled = inner.config.ac_policy.enabled;
@@ -657,6 +743,8 @@ impl Service {
                 inner.config.last_watts,
                 inner.config.charge_limit,
                 inner.config.fan.clone(),
+                inner.config.cpu_boost,
+                inner.config.gpu_clock_mhz,
                 on_ac,
                 ac_enabled,
             )
@@ -703,6 +791,18 @@ impl Service {
         {
             eprintln!("deckpaneld: restoring charge limit after startup/resume failed: {err}");
         }
+        // 7. CPU boost.
+        if let Some(enabled) = cpu_boost
+            && let Err(err) = self.sysfs.set_cpu_boost(enabled)
+        {
+            eprintln!("deckpaneld: restoring CPU boost after startup/resume failed: {err}");
+        }
+        // 8. GPU clock lock (the core clamps live and rolls back to auto on error).
+        if let Some(mhz) = gpu_clock_mhz
+            && let Err(err) = self.sysfs.set_gpu_clock(mhz)
+        {
+            eprintln!("deckpaneld: restoring GPU clock after startup/resume failed: {err}");
+        }
 
         if ac_enabled && let Some(on_ac) = on_ac {
             let mut inner = self.inner.lock().await;
@@ -740,7 +840,12 @@ impl Service {
         } else {
             Ok(())
         };
-        intercept_result.and(fan_result)
+        let gpu_result = if self.sysfs.gpu_supported() {
+            self.sysfs.gpu_set_auto()
+        } else {
+            Ok(())
+        };
+        intercept_result.and(fan_result).and(gpu_result)
     }
 }
 
@@ -820,7 +925,28 @@ mod tests {
                 write_file(root, &format!("{fan}/{ch}_auto_point{n}_pwm"), "0\n");
             }
         }
+        write_file(root, "devices/system/cpu/cpufreq/boost", "1\n");
+        let gpu = "class/drm/card1/device";
+        write_file(
+            root,
+            &format!("{gpu}/power_dpm_force_performance_level"),
+            "auto\n",
+        );
+        write_file(
+            root,
+            &format!("{gpu}/pp_od_clk_voltage"),
+            "OD_SCLK:\n0: 800Mhz\n1: 2700Mhz\nOD_RANGE:\nSCLK: 800Mhz 2700Mhz\n",
+        );
     }
+
+    fn gpu_level(root: &Path) -> String {
+        fs::read_to_string(root.join("class/drm/card1/device/power_dpm_force_performance_level"))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    const REAL_OD: &str = "OD_SCLK:\n0: 800Mhz\n1: 2700Mhz\nOD_RANGE:\nSCLK: 800Mhz 2700Mhz\n";
 
     fn fan_enable(root: &Path, ch: &str) -> String {
         fs::read_to_string(root.join(format!("class/hwmon/hwmon7/{ch}_enable")))
@@ -1713,5 +1839,187 @@ mod tests {
         assert_eq!(policy.battery_preset, "");
         write_file(env._dir.path(), "class/power_supply/AC0/online", "0\n");
         assert_eq!(zbus::block_on(service.get_ac_policy()).unwrap().on_ac, 0);
+    }
+
+    #[test]
+    fn tuning_state_reads_live_hardware_and_applies_settings() {
+        let env = Env::new();
+        let service = env.service();
+        let state = zbus::block_on(service.get_tuning_state()).unwrap();
+        assert!(state.cpu_boost_supported);
+        assert!(state.cpu_boost);
+        assert!(state.gpu_supported);
+        assert!(!state.gpu_manual);
+        assert_eq!(state.gpu_clock_mhz, 2700);
+        assert_eq!((state.gpu_min_mhz, state.gpu_max_mhz), (800, 2700));
+
+        zbus::block_on(service.set_cpu_boost(":1.1", false)).unwrap();
+        assert_eq!(
+            fs::read_to_string(env._dir.path().join("devices/system/cpu/cpufreq/boost")).unwrap(),
+            "0\n"
+        );
+        assert_eq!(
+            Config::load(&env.config_path).unwrap().cpu_boost,
+            Some(false)
+        );
+        assert!(
+            !zbus::block_on(service.get_tuning_state())
+                .unwrap()
+                .cpu_boost
+        );
+
+        let applied = zbus::block_on(service.set_gpu_clock(":1.1", 99_000)).unwrap();
+        assert_eq!(applied, 2700);
+        assert_eq!(gpu_level(env._dir.path()), "manual");
+        let config = Config::load(&env.config_path).unwrap();
+        assert_eq!(config.gpu_clock_mhz, Some(2700));
+        let state = zbus::block_on(service.get_tuning_state()).unwrap();
+        assert!(state.gpu_manual);
+        assert_eq!(state.gpu_clock_mhz, 2700);
+
+        write_file(
+            env._dir.path(),
+            "class/drm/card1/device/pp_od_clk_voltage",
+            REAL_OD,
+        );
+        let applied = zbus::block_on(service.set_gpu_clock(":1.1", 0)).unwrap();
+        assert_eq!(applied, 0);
+        assert_eq!(gpu_level(env._dir.path()), "auto");
+        assert_eq!(Config::load(&env.config_path).unwrap().gpu_clock_mhz, None);
+    }
+
+    #[test]
+    fn tuning_changes_require_authorization_and_supported_hardware() {
+        let mut env = Env::new();
+        env.allow = false;
+        let service = env.service();
+        assert_eq!(
+            zbus::block_on(service.set_cpu_boost(":1.9", false)).unwrap_err(),
+            ServiceError::Denied
+        );
+        assert_eq!(
+            zbus::block_on(service.set_gpu_clock(":1.9", 1500)).unwrap_err(),
+            ServiceError::Denied
+        );
+        assert_eq!(
+            fs::read_to_string(env._dir.path().join("devices/system/cpu/cpufreq/boost")).unwrap(),
+            "1\n"
+        );
+        assert_eq!(gpu_level(env._dir.path()), "auto");
+
+        let env = Env::new();
+        fs::remove_dir_all(env._dir.path().join("class/drm")).unwrap();
+        fs::remove_dir_all(env._dir.path().join("devices/system/cpu/cpufreq")).unwrap();
+        let service = env.service();
+        let state = zbus::block_on(service.get_tuning_state()).unwrap();
+        assert!(!state.cpu_boost_supported);
+        assert!(!state.gpu_supported);
+        assert!(matches!(
+            zbus::block_on(service.set_cpu_boost(":1.1", false)).unwrap_err(),
+            ServiceError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            zbus::block_on(service.set_gpu_clock(":1.1", 1500)).unwrap_err(),
+            ServiceError::InvalidInput(_)
+        ));
+    }
+
+    #[test]
+    fn restore_all_applies_cpu_boost_and_hand_edited_gpu_clock_after_fan_and_charge() {
+        let env = Env::new();
+        {
+            let service = env.service();
+            zbus::block_on(service.set_fan_mode(":1.1", "quiet")).unwrap();
+            zbus::block_on(service.set_charge_limit(":1.1", 70)).unwrap();
+            zbus::block_on(service.set_cpu_boost(":1.1", false)).unwrap();
+        }
+        let mut config = Config::load(&env.config_path).unwrap();
+        // A hand-edited out-of-range value must still be clamped to OD_RANGE.
+        config.gpu_clock_mhz = Some(99_000);
+        config.save(&env.config_path).unwrap();
+
+        write_file(env._dir.path(), "class/hwmon/hwmon7/pwm1_enable", "2\n");
+        write_file(env._dir.path(), "class/hwmon/hwmon7/pwm2_enable", "2\n");
+        write_file(env._dir.path(), "devices/system/cpu/cpufreq/boost", "1\n");
+        write_file(
+            env._dir.path(),
+            "class/drm/card1/device/power_dpm_force_performance_level",
+            "auto\n",
+        );
+        fs::write(
+            env._dir
+                .path()
+                .join("class/drm/card1/device/pp_od_clk_voltage"),
+            REAL_OD,
+        )
+        .unwrap();
+        write_file(
+            env._dir.path(),
+            "class/power_supply/BAT0/charge_control_end_threshold",
+            "100\n",
+        );
+
+        let restored = env.service();
+        zbus::block_on(restored.restore_all()).unwrap();
+        assert_eq!(fan_enable(env._dir.path(), "pwm1"), "1");
+        assert_eq!(fan_enable(env._dir.path(), "pwm2"), "1");
+        assert_eq!(env.sysfs.charge_limit().unwrap(), 70);
+        assert_eq!(
+            fs::read_to_string(env._dir.path().join("devices/system/cpu/cpufreq/boost")).unwrap(),
+            "0\n"
+        );
+        assert_eq!(gpu_level(env._dir.path()), "manual");
+        // The value written is the clamped 2700 MHz, not 99000.
+        assert_eq!(
+            fs::read_to_string(
+                env._dir
+                    .path()
+                    .join("class/drm/card1/device/pp_od_clk_voltage")
+            )
+            .unwrap(),
+            "c\n"
+        );
+    }
+
+    #[test]
+    fn shutdown_returns_gpu_to_auto() {
+        let env = Env::new();
+        let service = env.service();
+        zbus::block_on(service.set_gpu_clock(":1.1", 1500)).unwrap();
+        assert_eq!(gpu_level(env._dir.path()), "manual");
+        zbus::block_on(service.shutdown()).unwrap();
+        assert_eq!(gpu_level(env._dir.path()), "auto");
+        let od = fs::read_to_string(
+            env._dir
+                .path()
+                .join("class/drm/card1/device/pp_od_clk_voltage"),
+        )
+        .unwrap();
+        assert_eq!(od, "c\n");
+    }
+
+    #[test]
+    fn failed_gpu_restore_rolls_back_to_auto_without_retrying() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let env = Env::new();
+        let config = Config {
+            gpu_clock_mhz: Some(1500),
+            ..Default::default()
+        };
+        config.save(&env.config_path).unwrap();
+        let od = env
+            ._dir
+            .path()
+            .join("class/drm/card1/device/pp_od_clk_voltage");
+        let mut perms = fs::metadata(&od).unwrap().permissions();
+        perms.set_mode(0o444);
+        fs::set_permissions(&od, perms).unwrap();
+
+        let restored = env.service();
+        // Restore stays best-effort and reports Ok even when the GPU step fails.
+        zbus::block_on(restored.restore_all()).unwrap();
+        assert_eq!(gpu_level(env._dir.path()), "auto");
+        assert_eq!(fs::read_to_string(&od).unwrap().trim(), REAL_OD.trim());
     }
 }

@@ -1,7 +1,7 @@
 //! UI messages, including variants injected by `iced_layershell`.
 
 use deckpanel_core::Telemetry;
-use deckpanel_ipc::{AcPolicyDto, FanStateDto, InhibitorDto, State as DaemonState};
+use deckpanel_ipc::{AcPolicyDto, FanStateDto, InhibitorDto, State as DaemonState, TuningStateDto};
 use iced_layershell::to_layer_message;
 
 use crate::{
@@ -22,6 +22,7 @@ pub enum Message {
     DaemonState(DaemonState),
     FanState(FanStateDto),
     AcPolicy(AcPolicyDto),
+    TuningState(TuningStateDto),
     DaemonError(String),
     Telemetry(Telemetry),
     QuickState(QuickSnapshot),

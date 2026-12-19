@@ -9,7 +9,7 @@ use deckpanel_core::{
 };
 use deckpanel_ipc::{
     AcPolicyDto, FanStateDto, InhibitorDto, PowerAction, PresetDto, State as DaemonState,
-    is_update_inhibitor,
+    TuningStateDto, is_update_inhibitor,
 };
 
 use crate::{
@@ -41,6 +41,8 @@ pub enum IoCommand {
     DeletePreset(String),
     SetFanMode(FanMode),
     SetCustomFanCurve(Vec<(u8, u8)>),
+    SetCpuBoost(bool),
+    SetGpuClock(u32),
     SetAcPolicy {
         enabled: bool,
         ac_preset: String,
@@ -118,6 +120,10 @@ pub enum UiAction {
     SetFanMode(FanMode),
     SelectFanPoint(usize),
     SetFanPoint(usize, u8),
+    SetCpuBoost(bool),
+    SetGpuMode(bool),
+    SetGpuClock(u32),
+    NudgeGpuClock(i32),
     SetAcEnabled(bool),
     CycleAcPreset(bool, i32),
     PowerPress(PowerAction),
@@ -136,6 +142,9 @@ pub enum Row {
     Sppt,
     Fppt,
     Profile,
+    CpuBoost,
+    GpuClock,
+    GpuClockValue,
     FanMode,
     FanCurve,
     Charge,
@@ -171,6 +180,12 @@ struct PendingState {
 #[derive(Debug, Clone)]
 struct PendingFan {
     points: [(u8, u8); 8],
+    deadline: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct PendingGpu {
+    mhz: u32,
     deadline: Instant,
 }
 
@@ -245,6 +260,14 @@ pub struct App {
     pub fan_selected_point: usize,
     pub fan_editing: bool,
     pending_fan: Option<PendingFan>,
+    pub cpu_boost_supported: bool,
+    pub cpu_boost: bool,
+    pub gpu_supported: bool,
+    pub gpu_manual: bool,
+    pub gpu_clock_mhz: u32,
+    pub gpu_min_mhz: u32,
+    pub gpu_max_mhz: u32,
+    pending_gpu: Option<PendingGpu>,
     pub ac_enabled: bool,
     pub ac_preset: String,
     pub battery_preset: String,
@@ -311,6 +334,14 @@ impl App {
             fan_selected_point: 0,
             fan_editing: false,
             pending_fan: None,
+            cpu_boost_supported: false,
+            cpu_boost: false,
+            gpu_supported: false,
+            gpu_manual: false,
+            gpu_clock_mhz: 0,
+            gpu_min_mhz: 0,
+            gpu_max_mhz: 0,
+            pending_gpu: None,
             ac_enabled: false,
             ac_preset: String::new(),
             battery_preset: String::new(),
@@ -336,7 +367,11 @@ impl App {
                 if self.tdp_expanded {
                     rows.extend([Row::Spl, Row::Sppt, Row::Fppt]);
                 }
-                rows.extend([Row::Profile, Row::FanMode]);
+                rows.extend([Row::Profile, Row::CpuBoost, Row::GpuClock]);
+                if self.gpu_manual && self.gpu_supported {
+                    rows.push(Row::GpuClockValue);
+                }
+                rows.push(Row::FanMode);
                 if self.fan_mode == FanMode::Custom && self.fan_available {
                     rows.push(Row::FanCurve);
                 }
@@ -367,6 +402,7 @@ impl App {
             Row::Tdp => 170.0,
             Row::Spl | Row::Sppt | Row::Fppt => 100.0,
             Row::Profile | Row::Charge | Row::Screen | Row::Power => 100.0,
+            Row::CpuBoost | Row::GpuClock | Row::GpuClockValue => 100.0,
             Row::FanMode => 112.0,
             Row::FanCurve => 210.0,
             Row::AcPolicy => 100.0,
@@ -553,6 +589,30 @@ impl App {
             self.fan_editing = false;
         }
         self.fan_selected_point = self.fan_selected_point.min(7);
+        let rows = self.row_list().len();
+        if rows > 0 && self.selected_row >= rows {
+            self.selected_row = rows - 1;
+        }
+    }
+
+    pub fn apply_tuning_state(&mut self, state: TuningStateDto) {
+        self.cpu_boost_supported = state.cpu_boost_supported;
+        self.cpu_boost = state.cpu_boost_supported && state.cpu_boost;
+        self.gpu_supported = state.gpu_supported;
+        self.gpu_min_mhz = state.gpu_min_mhz;
+        self.gpu_max_mhz = state.gpu_max_mhz;
+        self.gpu_manual = state.gpu_supported && state.gpu_manual;
+        if !state.gpu_supported {
+            self.gpu_manual = false;
+            self.gpu_clock_mhz = 0;
+            self.pending_gpu = None;
+        } else if self.pending_gpu.is_none() {
+            self.gpu_clock_mhz = state.gpu_clock_mhz;
+        }
+        let (lo, hi) = self.gpu_clock_bounds();
+        if hi > 0 && lo <= hi {
+            self.gpu_clock_mhz = self.gpu_clock_mhz.clamp(lo, hi);
+        }
         let rows = self.row_list().len();
         if rows > 0 && self.selected_row >= rows {
             self.selected_row = rows - 1;
@@ -762,6 +822,101 @@ impl App {
         let next = (self.fan_selected_point as i32 + delta).clamp(0, 7);
         self.fan_selected_point = next as usize;
         Vec::new()
+    }
+
+    pub fn gpu_clock_bounds(&self) -> (u32, u32) {
+        if self.gpu_min_mhz <= self.gpu_max_mhz {
+            (self.gpu_min_mhz, self.gpu_max_mhz)
+        } else {
+            (self.gpu_max_mhz, self.gpu_min_mhz)
+        }
+    }
+
+    fn set_cpu_boost(&mut self, enabled: bool) -> Vec<IoCommand> {
+        if !self.daemon_online {
+            self.warn("Daemon chưa chạy");
+            return Vec::new();
+        }
+        if !self.cpu_boost_supported {
+            self.warn("Không hỗ trợ CPU Boost");
+            return Vec::new();
+        }
+        if self.cpu_boost == enabled {
+            return Vec::new();
+        }
+        self.cpu_boost = enabled;
+        vec![IoCommand::SetCpuBoost(enabled)]
+    }
+
+    fn set_gpu_mode(&mut self, lock: bool, _now: Instant) -> Vec<IoCommand> {
+        if !self.daemon_online {
+            self.warn("Daemon chưa chạy");
+            return Vec::new();
+        }
+        if !self.gpu_supported {
+            self.warn("Không hỗ trợ khoá xung GPU");
+            return Vec::new();
+        }
+        if self.gpu_manual == lock {
+            return Vec::new();
+        }
+        if lock {
+            let (lo, hi) = self.gpu_clock_bounds();
+            if hi == 0 || lo > hi {
+                self.warn("Không đọc được dải xung GPU");
+                return Vec::new();
+            }
+            let value = self.gpu_clock_mhz.clamp(lo, hi);
+            self.gpu_manual = true;
+            self.gpu_clock_mhz = value;
+            self.pending_gpu = None;
+            vec![IoCommand::SetGpuClock(value)]
+        } else {
+            self.gpu_manual = false;
+            self.pending_gpu = None;
+            vec![IoCommand::SetGpuClock(0)]
+        }
+    }
+
+    fn set_gpu_clock(&mut self, mhz: u32, now: Instant) -> Vec<IoCommand> {
+        if !self.daemon_online {
+            self.warn("Daemon chưa chạy");
+            return Vec::new();
+        }
+        if !self.gpu_supported {
+            self.warn("Không hỗ trợ khoá xung GPU");
+            return Vec::new();
+        }
+        if !self.gpu_manual {
+            return Vec::new();
+        }
+        let (lo, hi) = self.gpu_clock_bounds();
+        if hi == 0 || lo > hi {
+            self.warn("Không đọc được dải xung GPU");
+            return Vec::new();
+        }
+        let value = mhz.clamp(lo, hi);
+        if self.gpu_clock_mhz == value {
+            return Vec::new();
+        }
+        self.gpu_clock_mhz = value;
+        self.pending_gpu = Some(PendingGpu {
+            mhz: value,
+            deadline: now + DEBOUNCE,
+        });
+        Vec::new()
+    }
+
+    fn nudge_gpu_clock(&mut self, delta: i32, now: Instant) -> Vec<IoCommand> {
+        if !self.gpu_supported {
+            return Vec::new();
+        }
+        let (lo, hi) = self.gpu_clock_bounds();
+        if hi == 0 || lo > hi {
+            return Vec::new();
+        }
+        let next = clamp_delta(self.gpu_clock_mhz, delta, lo, hi);
+        self.set_gpu_clock(next, now)
     }
 
     fn ac_preset_options(&self) -> Vec<String> {
@@ -1069,6 +1224,10 @@ impl App {
                 Vec::new()
             }
             UiAction::SetFanPoint(index, pct) => self.set_fan_point(index, i32::from(pct), now),
+            UiAction::SetCpuBoost(enabled) => self.set_cpu_boost(enabled),
+            UiAction::SetGpuMode(lock) => self.set_gpu_mode(lock, now),
+            UiAction::SetGpuClock(mhz) => self.set_gpu_clock(mhz, now),
+            UiAction::NudgeGpuClock(delta) => self.nudge_gpu_clock(delta, now),
             UiAction::SetAcEnabled(enabled) => self.set_ac_enabled(enabled),
             UiAction::CycleAcPreset(for_ac, delta) => self.cycle_ac_preset(for_ac, delta),
             UiAction::PowerPress(action) => self.press_power(action, now),
@@ -1172,7 +1331,11 @@ impl App {
             .pending_fan
             .as_ref()
             .is_some_and(|pending| now >= pending.deadline);
-        if !tdp_due && !fan_due {
+        let gpu_due = self
+            .pending_gpu
+            .as_ref()
+            .is_some_and(|pending| now >= pending.deadline);
+        if !tdp_due && !fan_due && !gpu_due {
             return Vec::new();
         }
         self.flush_pending()
@@ -1188,11 +1351,14 @@ impl App {
         if let Some(pending) = self.pending_fan.take() {
             commands.push(IoCommand::SetCustomFanCurve(pending.points.to_vec()));
         }
+        if let Some(pending) = self.pending_gpu.take() {
+            commands.push(IoCommand::SetGpuClock(pending.mhz));
+        }
         commands
     }
 
     pub fn pending_debounce(&self) -> bool {
-        self.pending.is_some() || self.pending_fan.is_some()
+        self.pending.is_some() || self.pending_fan.is_some() || self.pending_gpu.is_some()
     }
 
     fn set_profile(&mut self, profile: Profile) -> Vec<IoCommand> {
@@ -1406,6 +1572,9 @@ impl App {
             Row::Sppt => self.adjust_limit_via_ui(1, delta, now),
             Row::Fppt => self.adjust_limit_via_ui(2, delta, now),
             Row::Profile => self.cycle_profile(delta),
+            Row::CpuBoost => self.set_cpu_boost(delta > 0),
+            Row::GpuClock => self.set_gpu_mode(delta > 0, now),
+            Row::GpuClockValue => self.nudge_gpu_clock(delta * 100, now),
             Row::FanMode => self.cycle_fan_mode(delta),
             Row::FanCurve => {
                 if self.fan_editing {
@@ -1453,6 +1622,9 @@ impl App {
             }
             Row::Spl | Row::Sppt | Row::Fppt => Vec::new(),
             Row::Profile => self.cycle_profile(1),
+            Row::CpuBoost => self.set_cpu_boost(!self.cpu_boost),
+            Row::GpuClock => self.set_gpu_mode(!self.gpu_manual, now),
+            Row::GpuClockValue => Vec::new(),
             Row::FanMode => self.cycle_fan_mode(1),
             Row::FanCurve => {
                 if self.daemon_online && self.fan_available && self.fan_mode == FanMode::Custom {
@@ -1623,6 +1795,9 @@ mod tests {
                 .is_empty()
         );
         assert!(app.handle_ui(UiAction::SetFanPoint(0, 20), now).is_empty());
+        assert!(app.handle_ui(UiAction::SetCpuBoost(true), now).is_empty());
+        assert!(app.handle_ui(UiAction::SetGpuMode(true), now).is_empty());
+        assert!(app.handle_ui(UiAction::SetGpuClock(1500), now).is_empty());
         assert!(app.handle_ui(UiAction::SetAcEnabled(true), now).is_empty());
         assert!(
             app.handle_ui(UiAction::CycleAcPreset(true, 1), now)
@@ -1934,6 +2109,8 @@ mod tests {
                 Row::Sppt,
                 Row::Fppt,
                 Row::Profile,
+                Row::CpuBoost,
+                Row::GpuClock,
                 Row::FanMode,
                 Row::SavePreset,
                 Row::AddPreset,
@@ -2042,6 +2219,8 @@ mod tests {
                 Row::Preset,
                 Row::Tdp,
                 Row::Profile,
+                Row::CpuBoost,
+                Row::GpuClock,
                 Row::FanMode,
                 Row::SavePreset,
                 Row::AddPreset,
@@ -3046,6 +3225,95 @@ mod tests {
         let cmds = app.handle_nav(NavAction::Close, false, t0);
         assert!(cmds.contains(&IoCommand::Shutdown));
         assert!(app.closing);
+    }
+
+    fn tuning_state(
+        cpu_boost_supported: bool,
+        cpu_boost: bool,
+        gpu_supported: bool,
+        gpu_manual: bool,
+    ) -> TuningStateDto {
+        TuningStateDto {
+            cpu_boost_supported,
+            cpu_boost,
+            gpu_supported,
+            gpu_manual,
+            gpu_clock_mhz: if gpu_manual { 1500 } else { 2700 },
+            gpu_min_mhz: if gpu_supported { 800 } else { 0 },
+            gpu_max_mhz: if gpu_supported { 2700 } else { 0 },
+        }
+    }
+
+    #[test]
+    fn cpu_boost_toggles_and_unsupported_is_muted() {
+        let mut app = online();
+        let now = Instant::now();
+        app.apply_tuning_state(tuning_state(true, true, true, false));
+        assert!(app.cpu_boost_supported);
+        assert!(app.cpu_boost);
+        assert_eq!(
+            app.handle_ui(UiAction::SetCpuBoost(false), now),
+            vec![IoCommand::SetCpuBoost(false)]
+        );
+        assert!(!app.cpu_boost);
+        assert!(app.handle_ui(UiAction::SetCpuBoost(false), now).is_empty());
+
+        app.apply_tuning_state(tuning_state(false, false, true, false));
+        assert!(!app.cpu_boost_supported);
+        assert!(app.handle_ui(UiAction::SetCpuBoost(true), now).is_empty());
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("Boost")));
+    }
+
+    #[test]
+    fn gpu_mode_slider_debounces_and_auto_cancels_pending() {
+        let mut app = online();
+        app.apply_tuning_state(tuning_state(true, true, true, false));
+        app.tab = Tab::Performance;
+        assert!(app.row_list().contains(&Row::GpuClock));
+        assert!(!app.row_list().contains(&Row::GpuClockValue));
+        let t0 = Instant::now();
+
+        // Locking from auto starts at the current live clock.
+        assert_eq!(
+            app.handle_ui(UiAction::SetGpuMode(true), t0),
+            vec![IoCommand::SetGpuClock(2700)]
+        );
+        assert!(app.gpu_manual);
+        assert!(app.row_list().contains(&Row::GpuClockValue));
+
+        // Touch slider changes are clamped and debounced 500 ms.
+        assert!(app.handle_ui(UiAction::SetGpuClock(100), t0).is_empty());
+        assert_eq!(app.gpu_clock_mhz, 800);
+        assert!(
+            app.tick(t0 + DEBOUNCE - Duration::from_millis(1))
+                .is_empty()
+        );
+        let cmds = app.tick(t0 + DEBOUNCE);
+        assert_eq!(cmds, vec![IoCommand::SetGpuClock(800)]);
+        assert!(!app.pending_debounce());
+
+        // Gamepad nudges by 100 MHz.
+        assert!(
+            app.handle_ui(UiAction::NudgeGpuClock(100), t0 + DEBOUNCE)
+                .is_empty()
+        );
+        assert_eq!(app.gpu_clock_mhz, 900);
+        // Switching to auto unlocks immediately and drops the pending edit.
+        assert_eq!(
+            app.handle_ui(UiAction::SetGpuMode(false), t0 + DEBOUNCE),
+            vec![IoCommand::SetGpuClock(0)]
+        );
+        assert!(!app.gpu_manual);
+        assert!(!app.row_list().contains(&Row::GpuClockValue));
+        assert!(app.tick(t0 + DEBOUNCE * 2).is_empty());
+
+        app.apply_tuning_state(tuning_state(true, true, false, false));
+        assert!(!app.gpu_supported);
+        assert!(
+            app.handle_ui(UiAction::SetGpuMode(true), t0 + DEBOUNCE * 3)
+                .is_empty()
+        );
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("GPU")));
     }
 
     #[test]

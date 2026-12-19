@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use deckpanel_core::{CHARGE_LIMIT_RANGE, FAN_TEMPS, FanMode, Profile, Sysfs};
-use deckpanel_ipc::{AcPolicyDto, DaemonProxy, FanStateDto, PresetDto, State};
+use deckpanel_ipc::{AcPolicyDto, DaemonProxy, FanStateDto, PresetDto, State, TuningStateDto};
 use zbus::Connection;
 
 const HELP: &str = "\
@@ -22,6 +22,10 @@ Lệnh:
   fan curve <p1> ... <p8>                         Đặt 8 điểm % (hoặc temp:pct)
   ac                                              Xem tự đổi preset theo nguồn
   ac <on|off> [preset cắm] [preset pin]           Bật/tắt (dùng - để bỏ gán)
+  cpu-boost                                       Xem CPU Boost
+  cpu-boost <on|off>                              Bật/tắt CPU Boost
+  gpu-clock                                       Xem khoá xung GPU
+  gpu-clock <auto|MHz>                            Tự động hoặc khoá xung (MHz)
   preset list                                    Liệt kê preset
   preset apply <name>                             Áp dụng preset
   preset save <name> <spl> <sppt> <fppt> <profile>
@@ -51,6 +55,8 @@ enum Command {
     Charge(u8),
     Fan(FanCommand),
     Ac(AcCommand),
+    CpuBoost(Option<bool>),
+    GpuClock(Option<u32>),
     Preset(PresetCommand),
 }
 
@@ -262,6 +268,27 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
             };
             Command::Ac(command)
         }
+        "cpu-boost" => {
+            let command = match rest.as_slice() {
+                [_] => None,
+                [_, value] => match value.as_str() {
+                    "on" => Some(true),
+                    "off" => Some(false),
+                    _ => return Err("cách dùng: cpu-boost [on|off]".to_owned()),
+                },
+                _ => return Err("cách dùng: cpu-boost [on|off]".to_owned()),
+            };
+            Command::CpuBoost(command)
+        }
+        "gpu-clock" => {
+            let command = match rest.as_slice() {
+                [_] => None,
+                [_, value] if value == "auto" => Some(0),
+                [_, value] => Some(parse_u32(value, "MHz")?),
+                _ => return Err("cách dùng: gpu-clock [auto|<MHz>]".to_owned()),
+            };
+            Command::GpuClock(command)
+        }
         "preset" => {
             if rest.len() < 2 {
                 return Err("cách dùng: preset list|apply|save|delete ...".to_owned());
@@ -393,6 +420,29 @@ fn preset_or_default(name: &str) -> &str {
     } else {
         name
     }
+}
+
+fn print_cpu_boost(state: &TuningStateDto) {
+    if !state.cpu_boost_supported {
+        println!("CPU Boost: không hỗ trợ");
+    } else if state.cpu_boost {
+        println!("CPU Boost: bật");
+    } else {
+        println!("CPU Boost: tắt");
+    }
+}
+
+fn print_gpu_clock(state: &TuningStateDto) {
+    if !state.gpu_supported {
+        println!("GPU clock: không hỗ trợ");
+        return;
+    }
+    if state.gpu_manual {
+        println!("GPU clock: khoá {} MHz", state.gpu_clock_mhz);
+    } else {
+        println!("GPU clock: tự động");
+    }
+    println!("GPU range: {}–{} MHz", state.gpu_min_mhz, state.gpu_max_mhz);
 }
 
 fn print_ac_policy(policy: &AcPolicyDto) {
@@ -554,6 +604,42 @@ async fn run(cli: &Cli) -> Result<(), String> {
                     preset_or_default(&ac),
                     preset_or_default(&battery)
                 );
+            }
+        },
+        Command::CpuBoost(enabled) => match enabled {
+            None => {
+                let state = proxy
+                    .get_tuning_state()
+                    .await
+                    .map_err(|e| format!("không đọc được CPU Boost: {}", one_line(e)))?;
+                print_cpu_boost(&state);
+            }
+            Some(enabled) => {
+                proxy
+                    .set_cpu_boost(*enabled)
+                    .await
+                    .map_err(|e| format!("không đặt được CPU Boost: {}", one_line(e)))?;
+                println!("CPU Boost: {}", if *enabled { "bật" } else { "tắt" });
+            }
+        },
+        Command::GpuClock(mhz) => match mhz {
+            None => {
+                let state = proxy
+                    .get_tuning_state()
+                    .await
+                    .map_err(|e| format!("không đọc được xung GPU: {}", one_line(e)))?;
+                print_gpu_clock(&state);
+            }
+            Some(mhz) => {
+                let applied = proxy
+                    .set_gpu_clock(*mhz)
+                    .await
+                    .map_err(|e| format!("không đặt được xung GPU: {}", one_line(e)))?;
+                if applied == 0 {
+                    println!("GPU clock: tự động");
+                } else {
+                    println!("GPU clock: khoá {applied} MHz");
+                }
             }
         },
         Command::Preset(cmd) => match cmd {
@@ -739,6 +825,33 @@ mod tests {
                 battery_preset: None,
             })
         );
+    }
+
+    #[test]
+    fn tuning_commands() {
+        assert_eq!(ok(&["cpu-boost"]).command, Command::CpuBoost(None));
+        assert_eq!(
+            ok(&["cpu-boost", "on"]).command,
+            Command::CpuBoost(Some(true))
+        );
+        assert_eq!(
+            ok(&["cpu-boost", "off"]).command,
+            Command::CpuBoost(Some(false))
+        );
+        assert_eq!(ok(&["gpu-clock"]).command, Command::GpuClock(None));
+        assert_eq!(
+            ok(&["gpu-clock", "auto"]).command,
+            Command::GpuClock(Some(0))
+        );
+        assert_eq!(
+            ok(&["gpu-clock", "1500"]).command,
+            Command::GpuClock(Some(1500))
+        );
+        assert!(parse(&["cpu-boost", "maybe"]).is_err());
+        assert!(parse(&["cpu-boost", "on", "off"]).is_err());
+        assert!(parse(&["gpu-clock", "-1"]).is_err());
+        assert!(parse(&["gpu-clock", "fast"]).is_err());
+        assert!(parse(&["gpu-clock", "100", "200"]).is_err());
     }
 
     #[test]

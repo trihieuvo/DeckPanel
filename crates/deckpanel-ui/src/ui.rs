@@ -127,7 +127,10 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
         Message::Ui(action) => {
             let rescroll = matches!(
                 action,
-                UiAction::ToggleExpand | UiAction::SelectTab(_) | UiAction::SetFanMode(_)
+                UiAction::ToggleExpand
+                    | UiAction::SelectTab(_)
+                    | UiAction::SetFanMode(_)
+                    | UiAction::SetGpuMode(_)
             );
             let commands = ui.app.handle_ui(action, now);
             let task = apply_commands(ui, commands);
@@ -161,6 +164,10 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
         }
         Message::AcPolicy(policy) => {
             ui.app.apply_ac_policy(policy);
+            Task::none()
+        }
+        Message::TuningState(state) => {
+            ui.app.apply_tuning_state(state);
             Task::none()
         }
         Message::DaemonError(error) => {
@@ -877,6 +884,133 @@ fn profile_section(app: &App) -> El<'_> {
     card(content, highlighted)
 }
 
+fn cpu_boost_section(app: &App) -> El<'_> {
+    let highlighted = app.current_row() == StateRow::CpuBoost;
+    let enabled = app.daemon_online && app.cpu_boost_supported;
+    let status = if !app.cpu_boost_supported {
+        "Không hỗ trợ"
+    } else if app.cpu_boost {
+        "Bật"
+    } else {
+        "Tắt"
+    };
+    let status_color = if enabled && app.cpu_boost {
+        OK
+    } else if app.cpu_boost_supported {
+        TEXT_COLOR
+    } else {
+        MUTED_COLOR
+    };
+    let switch = toggler(app.cpu_boost)
+        .size(30)
+        .on_toggle_maybe(enabled.then_some(|value: bool| Message::Ui(UiAction::SetCpuBoost(value))))
+        .style(toggler_style);
+    let content = row![
+        column![
+            text("CPU Boost").size(16).color(MUTED_COLOR),
+            text(status).size(14).color(status_color),
+        ]
+        .spacing(4),
+        space().width(Length::Fill),
+        switch,
+    ]
+    .align_y(Alignment::Center);
+    card(content, highlighted)
+}
+
+fn gpu_clock_section(app: &App) -> El<'_> {
+    let current_row = app.current_row();
+    let highlighted = matches!(current_row, StateRow::GpuClock | StateRow::GpuClockValue);
+    let enabled = app.daemon_online && app.gpu_supported;
+    let (min, max) = app.gpu_clock_bounds();
+    let trailing = if !app.gpu_supported {
+        "Không hỗ trợ".to_owned()
+    } else if app.gpu_manual {
+        format!("{} MHz", app.gpu_clock_mhz)
+    } else {
+        "Tự động".to_owned()
+    };
+    let auto_kind = if app.gpu_manual {
+        ButtonKind::Secondary
+    } else {
+        ButtonKind::Selected
+    };
+    let lock_kind = if app.gpu_manual {
+        ButtonKind::Selected
+    } else {
+        ButtonKind::Secondary
+    };
+    let mut lines: Vec<El<'_>> = vec![
+        section_title("Khoá xung GPU", trailing),
+        row![
+            action_button(
+                "Tự động",
+                Message::Ui(UiAction::SetGpuMode(false)),
+                auto_kind,
+                enabled,
+                Length::Fill,
+            ),
+            action_button(
+                "Khoá xung",
+                Message::Ui(UiAction::SetGpuMode(true)),
+                lock_kind,
+                enabled,
+                Length::Fill,
+            ),
+        ]
+        .spacing(8)
+        .width(Length::Fill)
+        .into(),
+    ];
+    if !app.gpu_supported {
+        lines.push(
+            text("Máy không hỗ trợ khoá xung GPU")
+                .size(14)
+                .color(MUTED_COLOR)
+                .into(),
+        );
+    } else if app.gpu_manual && max > 0 && min < max {
+        let value = app.gpu_clock_mhz.clamp(min, max);
+        lines.push(
+            row![
+                text(format!("{value} MHz")).size(18).color(TEXT_COLOR),
+                space().width(Length::Fill),
+                text(format!("{min}–{max} MHz")).size(13).color(MUTED_COLOR),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+        );
+        lines.push(
+            row![
+                action_button(
+                    "−100",
+                    Message::Ui(UiAction::NudgeGpuClock(-100)),
+                    ButtonKind::Secondary,
+                    enabled,
+                    Length::Fixed(60.0),
+                ),
+                slider(min..=max, value, |value| Message::Ui(
+                    UiAction::SetGpuClock(value)
+                ))
+                .step(50u32)
+                .width(Length::Fill),
+                action_button(
+                    "+100",
+                    Message::Ui(UiAction::NudgeGpuClock(100)),
+                    ButtonKind::Secondary,
+                    enabled,
+                    Length::Fixed(60.0),
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+        );
+    }
+    card(column(lines).spacing(8), highlighted)
+}
+
 fn fan_mode_label(mode: FanMode) -> &'static str {
     match mode {
         FanMode::Auto => "Tự động",
@@ -1453,6 +1587,8 @@ pub fn view(ui: &Ui) -> El<'_> {
             items.push(preset_section(app));
             items.push(tdp_section(app));
             items.push(profile_section(app));
+            items.push(cpu_boost_section(app));
+            items.push(gpu_clock_section(app));
             items.push(fan_mode_section(app));
             if app.fan_mode == FanMode::Custom && app.fan_available {
                 items.push(fan_curve_section(app));

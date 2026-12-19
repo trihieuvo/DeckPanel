@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use deckpanel_ipc::{AcPolicyDto, FanStateDto, InhibitorDto, PresetDto, State};
+use deckpanel_ipc::{AcPolicyDto, FanStateDto, InhibitorDto, PresetDto, State, TuningStateDto};
 use zbus::message::Header;
 
 use crate::service::Service;
@@ -160,5 +160,27 @@ impl DaemonInterface {
             .service
             .set_ac_policy(&sender, enabled, ac_preset, battery_preset)
             .await?)
+    }
+
+    async fn get_tuning_state(&self) -> zbus::fdo::Result<TuningStateDto> {
+        Ok(self.service.get_tuning_state().await?)
+    }
+
+    async fn set_cpu_boost(
+        &self,
+        enabled: bool,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let sender = sender_of(&header)?;
+        Ok(self.service.set_cpu_boost(&sender, enabled).await?)
+    }
+
+    async fn set_gpu_clock(
+        &self,
+        mhz: u32,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<u32> {
+        let sender = sender_of(&header)?;
+        Ok(self.service.set_gpu_clock(&sender, mhz).await?)
     }
 }
