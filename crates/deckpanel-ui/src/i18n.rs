@@ -86,24 +86,10 @@ impl Lang {
         }
     }
 
-    pub fn selected_preset(self, name: &str) -> String {
-        match self {
-            Self::En => format!("Selected preset: {name}"),
-            Self::Vi => format!("Preset đang chọn: {name}"),
-        }
-    }
-
     pub fn preset_locked_edit_hint(self, name: &str) -> String {
         match self {
             Self::En => format!("Locked by {name} • Select Custom to edit"),
             Self::Vi => format!("Đang khoá theo {name} • Chọn Custom để chỉnh"),
-        }
-    }
-
-    pub fn preset_save_target(self, name: &str) -> String {
-        match self {
-            Self::En => format!("Save to {name}"),
-            Self::Vi => format!("Lưu vào {name}"),
         }
     }
 
@@ -326,13 +312,10 @@ pub struct Strings {
     pub fan_edit_hint: &'static str,
     pub fan_custom_title: &'static str,
     pub fan_custom_hint: &'static str,
-    pub save_to_preset: &'static str,
     pub add_preset: &'static str,
     pub delete_preset: &'static str,
     pub delete_preset_confirm: &'static str,
-    pub preset_locked_badge: &'static str,
-    pub preset_unsaved_badge: &'static str,
-    pub preset_locked_save_hint: &'static str,
+    pub preset_auto_save: &'static str,
     pub reset_presets_title: &'static str,
     pub reset_presets_hint: &'static str,
     pub reset_presets_action: &'static str,
@@ -388,7 +371,19 @@ pub struct Strings {
     // Footer and battery banner
     pub gamepad_pending: &'static str,
     pub gamepad_ready: &'static str,
-    pub footer_controls: &'static str,
+    pub hint_switch: &'static str,
+    pub hint_toggle: &'static str,
+    pub hint_slider_pct: &'static str,
+    pub hint_volume: &'static str,
+    pub hint_tdp: &'static str,
+    pub hint_tdp_locked: &'static str,
+    pub hint_watts: &'static str,
+    pub hint_gpu_clock: &'static str,
+    pub hint_fan_point: &'static str,
+    pub hint_fan_edit: &'static str,
+    pub hint_action: &'static str,
+    pub hint_power: &'static str,
+    pub hint_reset: &'static str,
     pub battery_low: &'static str,
     pub battery_critical: &'static str,
 
@@ -408,7 +403,6 @@ pub struct Strings {
     pub warn_bluetooth_hardware_blocked: &'static str,
     pub warn_tdp_limits_unknown: &'static str,
     pub warn_charge_unsupported: &'static str,
-    pub warn_no_presets: &'static str,
     pub warn_max_presets: &'static str,
     pub warn_delete_last_preset: &'static str,
     pub warn_preset_locked: &'static str,
@@ -516,13 +510,10 @@ const EN: Strings = Strings {
     fan_edit_hint: "A to edit",
     fan_custom_title: "Custom 8 points",
     fan_custom_hint: "drag to adjust %",
-    save_to_preset: "Save to this preset",
     add_preset: "Add custom",
     delete_preset: "Delete preset",
     delete_preset_confirm: "Press again",
-    preset_locked_badge: "Locked",
-    preset_unsaved_badge: "Unsaved",
-    preset_locked_save_hint: "Built-in presets are locked. Select Custom or add a new preset.",
+    preset_auto_save: "Auto-save",
     reset_presets_title: "Restore default presets",
     reset_presets_hint: "Resets Silent (10W), Performance (15W), Turbo (25W) and Custom (18W) to defaults.",
     reset_presets_action: "Restore defaults",
@@ -576,7 +567,19 @@ const EN: Strings = Strings {
 
     gamepad_pending: "Gamepad: detecting",
     gamepad_ready: "Gamepad: ready",
-    footer_controls: "LB/RB tabs • ↑↓ select • ←→ adjust • A select • B/Esc close",
+    hint_switch: "←→ switch  •  ↑↓ move  •  LB/RB tabs  •  B close",
+    hint_toggle: "A toggle  •  ↑↓ move  •  LB/RB tabs  •  B close",
+    hint_slider_pct: "←→ ±5%  •  ↑↓ move  •  LB/RB tabs  •  B close",
+    hint_volume: "←→ ±5%  •  A mute  •  ↑↓ move  •  B close",
+    hint_tdp: "←→ ±1W (auto-saves)  •  A SPL/SPPT  •  B close",
+    hint_tdp_locked: "Preset locked  •  ↑ select Custom to edit  •  B close",
+    hint_watts: "←→ ±1W (auto-saves)  •  ↑↓ move  •  B close",
+    hint_gpu_clock: "←→ ±100 MHz  •  ↑↓ move  •  B close",
+    hint_fan_point: "←→ pick point  •  A edit speed  •  B close",
+    hint_fan_edit: "←→ ±5% speed  •  B done editing",
+    hint_action: "←→ choose  •  A run  •  ↑↓ move  •  B close",
+    hint_power: "←→ choose  •  A confirm (×2)  •  B close",
+    hint_reset: "A restore defaults (×2)  •  ↑↓ move  •  B close",
     battery_low: "Low battery",
     battery_critical: "Critical battery",
 
@@ -595,7 +598,6 @@ const EN: Strings = Strings {
     warn_bluetooth_hardware_blocked: "Bluetooth is hardware-blocked",
     warn_tdp_limits_unknown: "TDP limits not yet loaded",
     warn_charge_unsupported: "Charge limit not supported",
-    warn_no_presets: "No presets",
     warn_max_presets: "Maximum 8 presets",
     warn_delete_last_preset: "Cannot delete the last preset",
     warn_preset_locked: "Built-in preset is locked — select Custom to edit",
@@ -703,13 +705,10 @@ const VI: Strings = Strings {
     fan_edit_hint: "A để chỉnh mốc",
     fan_custom_title: "Tuỳ chỉnh 8 mốc",
     fan_custom_hint: "kéo để đổi %",
-    save_to_preset: "Lưu vào preset này",
     add_preset: "Thêm custom",
     delete_preset: "Xoá preset",
     delete_preset_confirm: "Bấm lại để xoá",
-    preset_locked_badge: "Đã khoá",
-    preset_unsaved_badge: "Chưa lưu",
-    preset_locked_save_hint: "3 mức cơ bản đã khoá. Chọn Custom hoặc thêm preset mới.",
+    preset_auto_save: "Tự động lưu",
     reset_presets_title: "Khôi phục mức điện mặc định",
     reset_presets_hint: "Khôi phục Silent (10W), Performance (15W), Turbo (25W) và Custom (18W) về mặc định.",
     reset_presets_action: "Khôi phục mặc định",
@@ -763,7 +762,19 @@ const VI: Strings = Strings {
 
     gamepad_pending: "Tay cầm: đang dò",
     gamepad_ready: "Tay cầm: sẵn sàng",
-    footer_controls: "LB/RB đổi tab • ↑↓ chọn • ←→ chỉnh • A chọn • B/Esc đóng",
+    hint_switch: "←→ đổi ngay  •  ↑↓ di chuyển  •  LB/RB tab  •  B đóng",
+    hint_toggle: "A bật/tắt  •  ↑↓ di chuyển  •  LB/RB tab  •  B đóng",
+    hint_slider_pct: "←→ ±5%  •  ↑↓ di chuyển  •  LB/RB tab  •  B đóng",
+    hint_volume: "←→ ±5%  •  A tắt tiếng  •  ↑↓ di chuyển  •  B đóng",
+    hint_tdp: "←→ ±1W (tự lưu)  •  A SPL/SPPT  •  B đóng",
+    hint_tdp_locked: "Preset đang khoá  •  ↑ chọn Custom để chỉnh  •  B đóng",
+    hint_watts: "←→ ±1W (tự lưu)  •  ↑↓ di chuyển  •  B đóng",
+    hint_gpu_clock: "←→ ±100 MHz  •  ↑↓ di chuyển  •  B đóng",
+    hint_fan_point: "←→ chọn mốc  •  A sửa tốc độ  •  B đóng",
+    hint_fan_edit: "←→ ±5% quạt  •  B xong",
+    hint_action: "←→ chọn  •  A chạy  •  ↑↓ di chuyển  •  B đóng",
+    hint_power: "←→ chọn  •  A xác nhận (×2)  •  B đóng",
+    hint_reset: "A khôi phục mặc định (×2)  •  ↑↓ di chuyển  •  B đóng",
     battery_low: "Pin yếu",
     battery_critical: "Pin rất yếu",
 
@@ -782,7 +793,6 @@ const VI: Strings = Strings {
     warn_bluetooth_hardware_blocked: "Bluetooth đang bị khoá phần cứng",
     warn_tdp_limits_unknown: "Chưa đọc được giới hạn TDP",
     warn_charge_unsupported: "Không hỗ trợ giới hạn sạc",
-    warn_no_presets: "Chưa có preset",
     warn_max_presets: "Tối đa 8 preset",
     warn_delete_last_preset: "Không thể xoá preset cuối cùng",
     warn_preset_locked: "Mức điện cơ bản đã khoá — chọn Custom để chỉnh",

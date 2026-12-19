@@ -150,7 +150,6 @@ pub enum UiAction {
     NudgeLimit(usize, i32),
     SetProfile(Profile),
     SetCharge(u8),
-    SavePreset,
     AddPreset,
     DeletePreset,
     ResetDefaultPresets,
@@ -223,7 +222,6 @@ pub enum Row {
     AcPolicy,
     AcPreset,
     BatteryPreset,
-    SavePreset,
     /// "Add custom" and "Delete preset" share one line; left/right switches
     /// between the two buttons.
     PresetActions,
@@ -519,7 +517,7 @@ impl App {
                 if self.fan_mode == FanMode::Custom && self.fan_available {
                     rows.push(Row::FanCurve);
                 }
-                rows.extend([Row::SavePreset, Row::PresetActions, Row::ResetPresets]);
+                rows.extend([Row::PresetActions, Row::ResetPresets]);
                 rows
             }
             Tab::Media => {
@@ -585,10 +583,9 @@ impl App {
                 Row::RgbColor => 160.0, // 3x2 grid
                 Row::RgbBrightness => 108.0,
                 Row::AcPolicy => 72.0,
-                Row::AcPreset | Row::BatteryPreset => 102.0,
-                Row::SavePreset => 104.0,
-                Row::PresetActions => 72.0,
-                Row::ResetPresets => 122.0,
+                Row::AcPreset | Row::BatteryPreset => 96.0,
+                Row::PresetActions => 64.0,
+                Row::ResetPresets => 112.0,
             };
             body + card_gap
         };
@@ -651,19 +648,6 @@ impl App {
         self.presets
             .get(self.selected_preset)
             .is_some_and(|preset| is_builtin_preset(&preset.name))
-    }
-
-    pub fn selected_preset_has_unsaved_changes(&self) -> bool {
-        let Some(preset) = self.presets.get(self.selected_preset) else {
-            return false;
-        };
-        if is_builtin_preset(&preset.name) {
-            return false;
-        }
-        preset.spl != self.watts.spl
-            || preset.sppt != self.watts.sppt
-            || preset.fppt != self.watts.fppt
-            || preset.profile != self.profile.as_str()
     }
 
     pub fn can_edit_tdp(&self) -> bool {
@@ -1097,20 +1081,18 @@ impl App {
             self.warn(self.lang.strings().warn_fan_unsupported);
             return Vec::new();
         }
-        let current = self.selected_fan_mode();
+        let current = self.fan_mode;
         let position = FanMode::ALL
             .iter()
             .position(|mode| *mode == current)
             .unwrap_or(0) as i32;
         let len = FanMode::ALL.len() as i32;
         let next = FanMode::ALL[((position + delta).rem_euclid(len)) as usize];
-        self.fan_mode_selected = Some(next);
-        Vec::new()
+        self.set_fan_mode(next)
     }
 
     fn apply_selected_fan_mode(&mut self) -> Vec<IoCommand> {
-        let mode = self.selected_fan_mode();
-        self.set_fan_mode(mode)
+        self.select_fan_mode(1)
     }
 
     fn clamp_fan_point(&self, index: usize, pct: u8) -> u8 {
@@ -1229,24 +1211,13 @@ impl App {
         }
     }
 
-    fn select_gpu_mode(&mut self, delta: i32) -> Vec<IoCommand> {
-        if !self.daemon_online {
-            self.warn(self.lang.strings().warn_daemon_offline);
-            return Vec::new();
-        }
-        if !self.gpu_supported {
-            self.warn(self.lang.strings().warn_gpu_unsupported);
-            return Vec::new();
-        }
-        let current = self.selected_gpu_lock() as i32;
-        let next = (current + if delta < 0 { -1 } else { 1 }).rem_euclid(2);
-        self.gpu_mode_selected = Some(next == 1);
-        Vec::new()
+    fn select_gpu_mode(&mut self, delta: i32, now: Instant) -> Vec<IoCommand> {
+        let lock = delta > 0;
+        self.set_gpu_mode(lock, now)
     }
 
     fn apply_selected_gpu_mode(&mut self, now: Instant) -> Vec<IoCommand> {
-        let lock = self.selected_gpu_lock();
-        self.set_gpu_mode(lock, now)
+        self.set_gpu_mode(!self.gpu_manual, now)
     }
 
     fn set_gpu_clock(&mut self, mhz: u32, now: Instant) -> Vec<IoCommand> {
@@ -1854,7 +1825,6 @@ impl App {
             }
             UiAction::SetProfile(profile) => self.set_profile(profile),
             UiAction::SetCharge(percent) => self.set_charge(percent),
-            UiAction::SavePreset => self.save_selected_preset(),
             UiAction::AddPreset => self.add_preset(),
             UiAction::DeletePreset => self.delete_selected_preset(),
             UiAction::ResetDefaultPresets => self.reset_default_presets(),
@@ -2003,6 +1973,9 @@ impl App {
                 PendingApply::Flat(watts) => commands.push(IoCommand::SetTdp(watts)),
                 PendingApply::Custom(watts) => commands.push(IoCommand::SetPowerLimits(watts)),
             }
+            if let Some(save_cmd) = self.auto_save_active_preset() {
+                commands.push(save_cmd);
+            }
         }
         if self
             .pending_fan
@@ -2038,10 +2011,19 @@ impl App {
 
     fn flush_pending(&mut self) -> Vec<IoCommand> {
         let mut commands = Vec::new();
-        match self.pending.take().map(|p| p.apply) {
-            Some(PendingApply::Flat(watts)) => commands.push(IoCommand::SetTdp(watts)),
-            Some(PendingApply::Custom(watts)) => commands.push(IoCommand::SetPowerLimits(watts)),
-            None => {}
+        let flushed_watts = match self.pending.take().map(|p| p.apply) {
+            Some(PendingApply::Flat(watts)) => {
+                commands.push(IoCommand::SetTdp(watts));
+                true
+            }
+            Some(PendingApply::Custom(watts)) => {
+                commands.push(IoCommand::SetPowerLimits(watts));
+                true
+            }
+            None => false,
+        };
+        if flushed_watts && let Some(save_cmd) = self.auto_save_active_preset() {
+            commands.push(save_cmd);
         }
         if let Some(pending) = self.pending_fan.take() {
             commands.push(IoCommand::SetCustomFanCurve(pending.points.to_vec()));
@@ -2080,7 +2062,11 @@ impl App {
             return Vec::new();
         }
         self.profile = profile;
-        vec![IoCommand::SetProfile(profile)]
+        let mut commands = vec![IoCommand::SetProfile(profile)];
+        if let Some(save_cmd) = self.auto_save_active_preset() {
+            commands.push(save_cmd);
+        }
+        commands
     }
 
     fn cycle_profile(&mut self, delta: i32) -> Vec<IoCommand> {
@@ -2132,21 +2118,37 @@ impl App {
         }
     }
 
-    fn save_selected_preset(&mut self) -> Vec<IoCommand> {
+    /// Returns the name of the unlocked custom preset currently being edited,
+    /// if any, so TDP and power-profile changes auto-save into it.
+    pub fn auto_save_target_name(&self) -> Option<&str> {
+        if !self.active_preset.is_empty() {
+            if !is_builtin_preset(&self.active_preset)
+                && self.presets.iter().any(|p| p.name == self.active_preset)
+            {
+                return Some(&self.active_preset);
+            }
+            return None;
+        }
+        self.presets
+            .get(self.selected_preset)
+            .map(|p| p.name.as_str())
+            .filter(|name| !is_builtin_preset(name))
+    }
+
+    fn auto_save_active_preset(&mut self) -> Option<IoCommand> {
         if !self.daemon_online {
-            self.warn(self.lang.strings().warn_daemon_offline);
-            return Vec::new();
+            return None;
         }
-        let Some(preset) = self.presets.get(self.selected_preset) else {
-            self.warn(self.lang.strings().warn_no_presets);
-            return Vec::new();
-        };
-        if is_builtin_preset(&preset.name) {
-            self.warn(self.lang.strings().warn_preset_locked);
-            return Vec::new();
+        let target = self.auto_save_target_name()?.to_owned();
+        let dto = self.current_preset_dto(target.clone());
+        if let Some(existing) = self.presets.iter_mut().find(|p| p.name == target) {
+            existing.spl = dto.spl;
+            existing.sppt = dto.sppt;
+            existing.fppt = dto.fppt;
+            existing.profile = dto.profile.clone();
         }
-        let dto = self.current_preset_dto(preset.name.clone());
-        vec![IoCommand::SavePreset(dto)]
+        self.active_preset = target;
+        Some(IoCommand::SavePreset(dto))
     }
 
     fn add_preset(&mut self) -> Vec<IoCommand> {
@@ -2210,6 +2212,15 @@ impl App {
         let len = self.presets.len() as i32;
         let current = self.selected_preset.min(self.presets.len() - 1) as i32;
         self.selected_preset = (current + delta).rem_euclid(len) as usize;
+    }
+
+    fn cycle_and_apply_preset(&mut self, delta: i32, now: Instant) -> Vec<IoCommand> {
+        if self.presets.is_empty() {
+            self.selected_preset = 0;
+            return Vec::new();
+        }
+        self.cycle_preset(delta);
+        self.handle_ui(UiAction::ApplyPreset(self.selected_preset), now)
     }
 
     fn move_selection(&mut self, delta: i32) {
@@ -2303,10 +2314,7 @@ impl App {
             Row::Wifi => self.set_wifi(delta > 0),
             Row::Bluetooth => self.set_bluetooth(delta > 0),
             Row::InputMode => self.cycle_input_mode(delta),
-            Row::Preset => {
-                self.cycle_preset(delta);
-                Vec::new()
-            }
+            Row::Preset => self.cycle_and_apply_preset(delta, now),
             Row::Tdp => {
                 if !self.require_tdp_edit() {
                     return Vec::new();
@@ -2319,7 +2327,7 @@ impl App {
             Row::Fppt => self.adjust_limit_via_ui(2, delta, now),
             Row::Profile => self.cycle_profile(delta),
             Row::CpuBoost => self.set_cpu_boost(delta > 0),
-            Row::GpuClock => self.select_gpu_mode(delta),
+            Row::GpuClock => self.select_gpu_mode(delta, now),
             Row::GpuClockValue => self.nudge_gpu_clock(delta * 100, now),
             Row::FanMode => self.select_fan_mode(delta),
             Row::FanCurve => {
@@ -2344,7 +2352,6 @@ impl App {
             Row::AcPolicy => self.set_ac_enabled(delta > 0),
             Row::AcPreset => self.cycle_ac_preset(true, delta),
             Row::BatteryPreset => self.cycle_ac_preset(false, delta),
-            Row::SavePreset => Vec::new(),
             Row::PresetActions => {
                 let next = if delta < 0 { 0 } else { 1 };
                 if next != self.preset_action_selected {
@@ -2421,7 +2428,6 @@ impl App {
             Row::AcPolicy => self.set_ac_enabled(!self.ac_enabled),
             Row::AcPreset => self.cycle_ac_preset(true, 1),
             Row::BatteryPreset => self.cycle_ac_preset(false, 1),
-            Row::SavePreset => self.save_selected_preset(),
             Row::PresetActions => {
                 if self.preset_action_selected == 0 {
                     self.add_preset()
@@ -2601,7 +2607,6 @@ mod tests {
             app.handle_ui(UiAction::CycleAcPreset(true, 1), now)
                 .is_empty()
         );
-        assert!(app.handle_ui(UiAction::SavePreset, now).is_empty());
         assert!(app.handle_ui(UiAction::AddPreset, now).is_empty());
         assert!(app.handle_ui(UiAction::DeletePreset, now).is_empty());
         assert!(app.handle_ui(UiAction::SetFlat(20), now).is_empty());
@@ -2637,7 +2642,19 @@ mod tests {
                 .is_empty()
         );
         let cmds = app.tick(t0 + Duration::from_millis(300) + DEBOUNCE);
-        assert_eq!(cmds, vec![IoCommand::SetTdp(25)]);
+        assert_eq!(
+            cmds,
+            vec![
+                IoCommand::SetTdp(25),
+                IoCommand::SavePreset(PresetDto {
+                    name: "Custom".into(),
+                    spl: 25,
+                    sppt: 25,
+                    fppt: 25,
+                    profile: "balanced".into(),
+                }),
+            ]
+        );
         assert!(!app.pending_debounce());
         assert!(app.tick(t0 + Duration::from_secs(5)).is_empty());
     }
@@ -2690,11 +2707,20 @@ mod tests {
         let cmds = app.tick(t0 + DEBOUNCE);
         assert_eq!(
             cmds,
-            vec![IoCommand::SetPowerLimits(Watts {
-                spl: 18,
-                sppt: 25,
-                fppt: 30
-            })]
+            vec![
+                IoCommand::SetPowerLimits(Watts {
+                    spl: 18,
+                    sppt: 25,
+                    fppt: 30
+                }),
+                IoCommand::SavePreset(PresetDto {
+                    name: "Custom".into(),
+                    spl: 18,
+                    sppt: 25,
+                    fppt: 30,
+                    profile: "balanced".into(),
+                }),
+            ]
         );
     }
 
@@ -2721,24 +2747,51 @@ mod tests {
         let mut app = online();
         let t0 = Instant::now();
         let cmds = app.handle_ui(UiAction::SetProfile(Profile::Performance), t0);
-        assert_eq!(cmds, vec![IoCommand::SetProfile(Profile::Performance)]);
+        assert_eq!(
+            cmds,
+            vec![
+                IoCommand::SetProfile(Profile::Performance),
+                IoCommand::SavePreset(PresetDto {
+                    name: "Custom".into(),
+                    spl: 15,
+                    sppt: 18,
+                    fppt: 25,
+                    profile: "performance".into(),
+                }),
+            ]
+        );
         assert!(
             app.handle_ui(UiAction::SetProfile(Profile::Performance), t0)
                 .is_empty()
         );
 
-        // A pending TDP edit is not sent early just because the profile changed.
+        // A pending TDP edit is not sent early just because the profile changed;
+        // both the profile change and the debounced TDP auto-save to the custom preset.
         let mut editing = online();
         editing.handle_ui(UiAction::SetFlat(22), t0);
         let cmds = editing.handle_ui(UiAction::SetProfile(Profile::Performance), t0);
-        assert_eq!(cmds, vec![IoCommand::SetProfile(Profile::Performance)]);
-        assert_eq!(editing.tick(t0 + DEBOUNCE), vec![IoCommand::SetTdp(22)]);
+        assert_eq!(cmds[0], IoCommand::SetProfile(Profile::Performance));
+        assert!(matches!(cmds[1], IoCommand::SavePreset(_)));
+        let tdp_cmds = editing.tick(t0 + DEBOUNCE);
+        assert_eq!(
+            tdp_cmds,
+            vec![
+                IoCommand::SetTdp(22),
+                IoCommand::SavePreset(PresetDto {
+                    name: "Custom".into(),
+                    spl: 22,
+                    sppt: 22,
+                    fppt: 22,
+                    profile: "performance".into(),
+                }),
+            ]
+        );
 
         let cmds = app.cycle_profile(1);
-        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0], IoCommand::SetProfile(Profile::LowPower));
         assert_eq!(app.profile, Profile::LowPower);
         let cmds = app.cycle_profile(-1);
-        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0], IoCommand::SetProfile(Profile::Performance));
         assert_eq!(app.profile, Profile::Performance);
     }
 
@@ -2773,16 +2826,19 @@ mod tests {
         let now = Instant::now();
         app.handle_ui(UiAction::SetFlat(22), now);
         app.handle_ui(UiAction::ToggleExpand, now);
-        let cmds = app.handle_ui(UiAction::SavePreset, now);
+        let cmds = app.tick(now + DEBOUNCE);
         assert_eq!(
             cmds,
-            vec![IoCommand::SavePreset(PresetDto {
-                name: "Custom".into(),
-                spl: 22,
-                sppt: 22,
-                fppt: 22,
-                profile: "balanced".into(),
-            })]
+            vec![
+                IoCommand::SetTdp(22),
+                IoCommand::SavePreset(PresetDto {
+                    name: "Custom".into(),
+                    spl: 22,
+                    sppt: 22,
+                    fppt: 22,
+                    profile: "balanced".into(),
+                }),
+            ]
         );
 
         let cmds = app.handle_ui(UiAction::AddPreset, now);
@@ -2869,12 +2925,14 @@ mod tests {
             .position(|row| *row == Row::Preset)
             .unwrap();
         assert_eq!(app.current_row(), Row::Preset);
-        // Right cycles preset selection without applying (2 -> 0 -> 1).
-        app.handle_nav(NavAction::Right, false, t0);
+        // Right cycles and applies the next preset immediately (2 -> 0 -> 1).
+        let cmds = app.handle_nav(NavAction::Right, false, t0);
         assert_eq!(app.selected_preset, 0);
-        app.handle_nav(NavAction::Right, false, t0);
+        assert_eq!(cmds, vec![IoCommand::ApplyPreset("Silent".into())]);
+        let cmds = app.handle_nav(NavAction::Right, false, t0);
         assert_eq!(app.selected_preset, 1);
-        // Enter applies the selected preset.
+        assert_eq!(cmds, vec![IoCommand::ApplyPreset("Turbo".into())]);
+        // Enter re-applies the selected preset.
         let cmds = app.handle_nav(NavAction::Enter, false, t0);
         assert_eq!(cmds, vec![IoCommand::ApplyPreset("Turbo".into())]);
         // Down to TDP, Right nudges by 1W with debounce.
@@ -2889,9 +2947,22 @@ mod tests {
         assert!(app.tdp_expanded);
         app.handle_nav(NavAction::Enter, false, t0);
         assert!(!app.tdp_expanded);
-        // Esc closes once, sending the edit that was still waiting first.
+        // Esc closes once, sending & auto-saving the edit that was still waiting first.
         let cmds = app.handle_nav(NavAction::Close, false, t0);
-        assert_eq!(cmds, vec![IoCommand::SetTdp(16), IoCommand::Shutdown]);
+        assert_eq!(
+            cmds,
+            vec![
+                IoCommand::SetTdp(16),
+                IoCommand::SavePreset(PresetDto {
+                    name: "Custom".into(),
+                    spl: 16,
+                    sppt: 16,
+                    fppt: 16,
+                    profile: "balanced".into(),
+                }),
+                IoCommand::Shutdown,
+            ]
+        );
         assert!(app.handle_nav(NavAction::Close, false, t0).is_empty());
         assert!(app.closing);
     }
@@ -2914,7 +2985,6 @@ mod tests {
                 Row::CpuBoost,
                 Row::GpuClock,
                 Row::FanMode,
-                Row::SavePreset,
                 Row::PresetActions,
                 Row::ResetPresets,
             ]
@@ -2925,7 +2995,8 @@ mod tests {
         }
         assert_eq!(app.current_row(), Row::Profile);
         let cmds = app.handle_nav(NavAction::Right, false, now);
-        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0], IoCommand::SetProfile(Profile::Performance));
+        assert!(matches!(cmds.get(1), Some(IoCommand::SavePreset(_))));
         assert_eq!(app.profile, Profile::Performance);
         // The Power tab has Power then Charge; Charge toggles between 80 and 100.
         app.handle_ui(UiAction::SelectTab(Tab::Power), now);
@@ -3053,12 +3124,12 @@ mod tests {
         let now = Instant::now();
         app.tab = Tab::Performance;
         let rows = app.row_list();
-        let save = rows.iter().position(|row| *row == Row::SavePreset).unwrap();
+        let fan = rows.iter().position(|row| *row == Row::FanMode).unwrap();
         let actions = rows
             .iter()
             .position(|row| *row == Row::PresetActions)
             .unwrap();
-        assert_eq!(actions, save + 1);
+        assert_eq!(actions, fan + 1);
         assert_eq!(actions, rows.len() - 2);
         app.selected_row = actions;
         assert_eq!(app.current_row(), Row::PresetActions);
@@ -3102,7 +3173,7 @@ mod tests {
         // Up/down move past the whole line, not between add and delete.
         app.selected_row = actions;
         app.handle_nav(NavAction::Up, false, now);
-        assert_eq!(app.current_row(), Row::SavePreset);
+        assert_eq!(app.current_row(), Row::FanMode);
         app.handle_nav(NavAction::Down, false, now);
         assert_eq!(app.current_row(), Row::PresetActions);
         app.handle_nav(NavAction::Down, false, now);
@@ -3366,7 +3437,6 @@ mod tests {
                 Row::CpuBoost,
                 Row::GpuClock,
                 Row::FanMode,
-                Row::SavePreset,
                 Row::PresetActions,
                 Row::ResetPresets,
             ]
@@ -4605,7 +4675,14 @@ mod tests {
             cmds,
             vec![
                 IoCommand::SetTdp(20),
-                IoCommand::Power(PowerAction::Suspend)
+                IoCommand::SavePreset(PresetDto {
+                    name: "Custom".into(),
+                    spl: 20,
+                    sppt: 20,
+                    fppt: 20,
+                    profile: "balanced".into(),
+                }),
+                IoCommand::Power(PowerAction::Suspend),
             ]
         );
         assert!(!app.pending_debounce());
@@ -4701,12 +4778,9 @@ mod tests {
             .position(|row| *row == Row::FanMode)
             .unwrap();
         let t0 = Instant::now();
-        // Gamepad left/right only selects; A applies.
-        assert!(app.handle_nav(NavAction::Right, false, t0).is_empty());
-        assert_eq!(app.selected_fan_mode(), FanMode::Quiet);
-        assert_eq!(app.fan_mode, FanMode::Auto);
+        // Gamepad left/right applies immediately for unified navigation.
         assert_eq!(
-            app.handle_nav(NavAction::Enter, false, t0),
+            app.handle_nav(NavAction::Right, false, t0),
             vec![IoCommand::SetFanMode(FanMode::Quiet)]
         );
         assert_eq!(app.fan_mode, FanMode::Quiet);
@@ -4889,7 +4963,7 @@ mod tests {
     }
 
     #[test]
-    fn gamepad_gpu_and_fan_modes_only_select_until_a_and_discard_on_move_or_tab() {
+    fn gamepad_gpu_and_fan_modes_apply_immediately_on_left_right() {
         let mut app = online();
         app.apply_fan_state(fan_state("auto", true));
         app.apply_tuning_state(tuning_state(true, true, true, false));
@@ -4900,44 +4974,38 @@ mod tests {
             .iter()
             .position(|row| *row == Row::GpuClock)
             .unwrap();
-        // Right selects Lock without touching hardware; A applies it at midpoint.
-        assert!(app.handle_nav(NavAction::Right, false, t0).is_empty());
-        assert!(app.selected_gpu_lock());
+        // Right locks GPU clock immediately at midpoint.
+        assert_eq!(
+            app.handle_nav(NavAction::Right, false, t0),
+            vec![IoCommand::SetGpuClock(1750)]
+        );
+        assert!(app.gpu_manual);
+
+        // Left returns to Auto immediately.
+        assert_eq!(
+            app.handle_nav(NavAction::Left, false, t0),
+            vec![IoCommand::SetGpuClock(0)]
+        );
         assert!(!app.gpu_manual);
+
+        // Enter toggles GPU lock immediately.
         assert_eq!(
             app.handle_nav(NavAction::Enter, false, t0),
             vec![IoCommand::SetGpuClock(1750)]
         );
         assert!(app.gpu_manual);
 
-        // Left selects Auto without unlocking; changing row discards it.
-        assert!(app.handle_nav(NavAction::Left, false, t0).is_empty());
-        assert!(!app.selected_gpu_lock());
-        assert!(app.gpu_manual);
-        app.handle_nav(NavAction::Down, false, t0);
-        assert!(app.selected_gpu_lock());
-
-        // Back to GpuClock: select Auto and then switch tab discards it.
-        app.handle_nav(NavAction::Up, false, t0);
-        assert!(app.handle_nav(NavAction::Left, false, t0).is_empty());
-        assert!(!app.selected_gpu_lock());
-        app.handle_nav(NavAction::NextTab, false, t0);
-        assert!(app.selected_gpu_lock());
-        app.handle_nav(NavAction::PrevTab, false, t0);
-
-        // FanMode uses the same select-then-A flow, and touch still applies.
+        // FanMode also applies immediately on Left/Right and touch.
         app.selected_row = app
             .row_list()
             .iter()
             .position(|row| *row == Row::FanMode)
             .unwrap();
-        assert!(app.handle_nav(NavAction::Right, false, t0).is_empty());
-        assert_eq!(app.selected_fan_mode(), FanMode::Quiet);
-        assert_eq!(app.fan_mode, FanMode::Auto);
         assert_eq!(
-            app.handle_nav(NavAction::Enter, false, t0),
+            app.handle_nav(NavAction::Right, false, t0),
             vec![IoCommand::SetFanMode(FanMode::Quiet)]
         );
+        assert_eq!(app.fan_mode, FanMode::Quiet);
         assert_eq!(
             app.handle_ui(UiAction::SetFanMode(FanMode::Cool), t0),
             vec![IoCommand::SetFanMode(FanMode::Cool)]
@@ -4980,7 +5048,19 @@ mod tests {
             t0 + Duration::from_millis(200),
         );
         let cmds = app.tick(t0 + DEBOUNCE);
-        assert_eq!(cmds, vec![IoCommand::SetTdp(20)]);
+        assert_eq!(
+            cmds,
+            vec![
+                IoCommand::SetTdp(20),
+                IoCommand::SavePreset(PresetDto {
+                    name: "Custom".into(),
+                    spl: 20,
+                    sppt: 20,
+                    fppt: 20,
+                    profile: "balanced".into(),
+                }),
+            ]
+        );
         assert!(app.pending_debounce());
         assert!(app.tick(t0 + DEBOUNCE + Duration::from_millis(50)).is_empty());
         let cmds = app.tick(t0 + Duration::from_millis(600));
@@ -5095,17 +5175,17 @@ mod tests {
         assert!(!app.can_edit_tdp());
         assert!(!app.can_edit_profile());
 
-        // Editing TDP, limits, profile, saving, or deleting built-in presets is refused.
+        // Editing TDP, limits, profile, or deleting built-in presets is refused.
         assert!(app.handle_ui(UiAction::SetFlat(22), now).is_empty());
         assert_eq!(app.watts.spl, 15);
         assert!(app.handle_ui(UiAction::SetLimit(0, 20), now).is_empty());
         assert!(app.handle_ui(UiAction::SetProfile(Profile::LowPower), now).is_empty());
-        assert!(app.handle_ui(UiAction::SavePreset, now).is_empty());
+        assert!(app.auto_save_target_name().is_none());
         assert!(app.handle_ui(UiAction::DeletePreset, now).is_empty());
         assert!(app.confirm_delete.is_none());
         assert!(app.notice.is_some());
 
-        // Switching to Custom unlocks everything.
+        // Switching to Custom unlocks everything and auto-saves edits on debounce.
         app.apply_daemon_state(DaemonState {
             active_preset: "Custom".into(),
             presets: vec![
@@ -5120,9 +5200,23 @@ mod tests {
         assert!(!app.is_active_preset_locked());
         assert!(app.can_edit_tdp());
         assert!(app.can_edit_profile());
+        assert_eq!(app.auto_save_target_name(), Some("Custom"));
         app.handle_ui(UiAction::SetFlat(21), now);
         assert_eq!(app.watts.spl, 21);
-        assert!(app.selected_preset_has_unsaved_changes());
+        let cmds = app.tick(now + DEBOUNCE);
+        assert_eq!(
+            cmds,
+            vec![
+                IoCommand::SetTdp(21),
+                IoCommand::SavePreset(PresetDto {
+                    name: "Custom".into(),
+                    spl: 21,
+                    sppt: 21,
+                    fppt: 21,
+                    profile: "balanced".into(),
+                }),
+            ]
+        );
     }
 
     #[test]

@@ -1,12 +1,14 @@
-//! Design tokens and widget styles for Style 1 ("Optical Liquid Glass").
+//! Design tokens and widget styles for Style 1 + Focus C
+//! ("Pure Achromatic Optical Liquid Glass — Hybrid Depth + Specular Prism Rim").
 //!
 //! Portable across Wayland compositors, DEs, WMs, and VMs:
 //! - Uses standard `ext_background_effect_v1` blur when available (`blur_active`),
-//!   allowing low-alpha smoked obsidian glass (`0.48–0.58`) to refract the scene.
+//!   allowing translucent smoked obsidian glass (`0.55–0.62`) to refract the scene.
 //! - Automatically steps up to high-contrast deep smoked obsidian (`0.84–0.90`)
 //!   when running on a DE/WM/VM without compositor blur or on CPU `tiny-skia`.
-//! - Tight concentric radii (`16 / 14 / 11 / 9 / 7 px`), recessed smoked wells,
-//!   illuminated glass-lens active controls, and restrained monochrome + ice accent.
+//! - Zero blue color bias: focus, active lenses, switches, and primary actions use
+//!   pure optical light/depth physics (bright white specular prism rim + subtle
+//!   receding of unfocused cards).
 
 use iced::{
     Background, Border, Color, Degrees, Gradient, Padding, Radians, Shadow, Theme, Vector,
@@ -67,9 +69,15 @@ pub const FOOTER_PAD: Padding = Padding {
     left: 16.0,
 };
 pub const CARD_PAD: Padding = Padding {
-    top: 11.0,
+    top: 10.0,
     right: 13.0,
-    bottom: 11.0,
+    bottom: 10.0,
+    left: 13.0,
+};
+pub const CARD_PAD_COMPACT: Padding = Padding {
+    top: 7.0,
+    right: 13.0,
+    bottom: 7.0,
     left: 13.0,
 };
 pub const SUB_CARD_PAD: Padding = Padding {
@@ -79,16 +87,16 @@ pub const SUB_CARD_PAD: Padding = Padding {
     left: 11.0,
 };
 
-pub const CARD_GAP: f32 = 9.0;
+pub const CARD_GAP: f32 = 8.0;
 pub const CONTROL_GAP: f32 = 6.0;
 pub const SEG_GAP: f32 = 4.0;
-pub const TOUCH_HEIGHT: f32 = 38.0;
-pub const SLIDER_HEIGHT: f32 = 32.0;
-pub const STEP_BTN_WIDTH: f32 = 44.0;
-pub const STEP_WIDE_WIDTH: f32 = 56.0;
-pub const SWITCH_TRACK_W: f32 = 46.0;
-pub const SWITCH_TRACK_H: f32 = 26.0;
-pub const SWITCH_KNOB_SIZE: f32 = 20.0;
+pub const TOUCH_HEIGHT: f32 = 36.0;
+pub const SLIDER_HEIGHT: f32 = 30.0;
+pub const STEP_BTN_WIDTH: f32 = 42.0;
+pub const STEP_WIDE_WIDTH: f32 = 54.0;
+pub const SWITCH_TRACK_W: f32 = 44.0;
+pub const SWITCH_TRACK_H: f32 = 24.0;
+pub const SWITCH_KNOB_SIZE: f32 = 18.0;
 pub const CARD_ICON_SIZE: f32 = 16.0;
 pub const RAIL_ICON_SIZE: f32 = 18.0;
 
@@ -111,77 +119,91 @@ pub const RADIUS_BANNER: f32 = 9.0;
 pub const RADIUS_FULL: f32 = 999.0;
 
 // ---------------------------------------------------------------------------
-// Color palette (Optical Liquid Glass — Smoked Obsidian + Ice Specular)
+// Color palette (Pure Achromatic Optical Liquid Glass — Zero Blue Bias)
 // ---------------------------------------------------------------------------
 
 pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
     Color::from_rgba8(r, g, b, a)
 }
 
-// Restrained luminous ice accent (switches, focus bar, primary confirm)
-pub const ACCENT: Color = rgba(108, 184, 255, 1.0);
-pub const ACCENT_BRIGHT: Color = rgba(154, 212, 255, 1.0);
-pub const ACCENT_SOFT: Color = rgba(120, 192, 255, 0.16);
-pub const ON_ACCENT: Color = rgba(9, 14, 24, 1.0);
+// Pure frosted crystal white (switches ON, primary confirmation CTAs, optical highlights)
+pub const CRYSTAL: Color = rgba(246, 249, 254, 0.93);
+pub const CRYSTAL_HOVER: Color = rgba(255, 255, 255, 0.99);
+pub const CRYSTAL_PRESSED: Color = rgba(224, 230, 240, 0.86);
+pub const CRYSTAL_SOFT: Color = rgba(255, 255, 255, 0.14);
+pub const ON_CRYSTAL: Color = rgba(12, 15, 22, 1.0);
 
 // Glass surfaces: universal fallback when compositor blur is unavailable (DEs/WMs/VMs).
-pub const SHELL_TOP: Color = rgba(22, 26, 36, 0.84);
-pub const SHELL_MID: Color = rgba(12, 15, 22, 0.89);
-pub const SHELL_BOT: Color = rgba(17, 21, 30, 0.85);
+pub const SHELL_TOP: Color = rgba(22, 25, 33, 0.84);
+pub const SHELL_MID: Color = rgba(12, 14, 20, 0.89);
+pub const SHELL_BOT: Color = rgba(17, 20, 28, 0.85);
 
-pub const RAIL_TOP: Color = rgba(24, 28, 39, 0.86);
-pub const RAIL_BOT: Color = rgba(12, 15, 22, 0.90);
+pub const RAIL_TOP: Color = rgba(24, 27, 36, 0.86);
+pub const RAIL_BOT: Color = rgba(12, 14, 20, 0.90);
 
 // Glass surfaces when standard Wayland compositor blur (`ext_background_effect_v1`) is active.
 // Translucent smoked obsidian (0.55–0.62) lets KWin/Wayland blur refract color & light
 // while preserving crisp white-text readability even over bright daylight wallpapers.
-pub const SHELL_BLUR_TOP: Color = rgba(15, 19, 28, 0.55);
-pub const SHELL_BLUR_MID: Color = rgba(10, 13, 20, 0.62);
-pub const SHELL_BLUR_BOT: Color = rgba(14, 18, 27, 0.57);
+pub const SHELL_BLUR_TOP: Color = rgba(15, 18, 26, 0.55);
+pub const SHELL_BLUR_MID: Color = rgba(10, 12, 18, 0.62);
+pub const SHELL_BLUR_BOT: Color = rgba(14, 17, 25, 0.57);
 
-pub const RAIL_BLUR_TOP: Color = rgba(15, 19, 28, 0.57);
-pub const RAIL_BLUR_BOT: Color = rgba(10, 13, 20, 0.62);
+pub const RAIL_BLUR_TOP: Color = rgba(15, 18, 26, 0.57);
+pub const RAIL_BLUR_BOT: Color = rgba(10, 12, 18, 0.62);
 
-// Recessed smoked glass wells (eliminates grey-on-grey card slop)
-pub const CARD_TOP: Color = rgba(6, 9, 16, 0.34);
-pub const CARD_BOT: Color = rgba(5, 8, 14, 0.28);
-pub const CARD_FOCUS_TOP: Color = rgba(18, 24, 38, 0.42);
-pub const CARD_FOCUS_BOT: Color = rgba(8, 12, 20, 0.34);
+// Focus Mode C (Hybrid Depth + Specular Prism Rim):
+// Unfocused cards recede gently as calm dark wells; focused card rises with a
+// subtle luminous top wash + pure white directional specular prism bevel.
+pub const CARD_TOP: Color = rgba(6, 8, 14, 0.30);
+pub const CARD_BOT: Color = rgba(5, 7, 12, 0.24);
+pub const CARD_FOCUS_TOP: Color = rgba(255, 255, 255, 0.11);
+pub const CARD_FOCUS_BOT: Color = rgba(12, 15, 24, 0.38);
 
 pub const SUB_CARD_BG: Color = rgba(0, 0, 0, 0.32);
 pub const TRACK_BG: Color = rgba(0, 0, 0, 0.38);
 pub const GRAPH_BG: Color = rgba(0, 0, 0, 0.34);
 
-// Tactile glass keys & segments
+// Tactile glass keys & segments (pure achromatic frosted glass lenses)
 pub const GLASS_KEY_TOP: Color = rgba(255, 255, 255, 0.11);
 pub const GLASS_KEY_BOT: Color = rgba(255, 255, 255, 0.045);
-pub const GLASS_KEY_HOVER_TOP: Color = rgba(255, 255, 255, 0.17);
-pub const GLASS_KEY_HOVER_BOT: Color = rgba(255, 255, 255, 0.08);
-pub const GLASS_LENS_TOP: Color = rgba(255, 255, 255, 0.21);
-pub const GLASS_LENS_BOT: Color = rgba(255, 255, 255, 0.11);
-pub const GLASS_LENS_HOVER_TOP: Color = rgba(255, 255, 255, 0.27);
-pub const GLASS_LENS_HOVER_BOT: Color = rgba(255, 255, 255, 0.15);
+pub const GLASS_KEY_HOVER_TOP: Color = rgba(255, 255, 255, 0.18);
+pub const GLASS_KEY_HOVER_BOT: Color = rgba(255, 255, 255, 0.085);
+pub const GLASS_LENS_TOP: Color = rgba(255, 255, 255, 0.23);
+pub const GLASS_LENS_BOT: Color = rgba(255, 255, 255, 0.12);
+pub const GLASS_LENS_HOVER_TOP: Color = rgba(255, 255, 255, 0.29);
+pub const GLASS_LENS_HOVER_BOT: Color = rgba(255, 255, 255, 0.16);
 
 pub const GLASS_PILL: Color = rgba(255, 255, 255, 0.075);
 pub const GLASS_PILL_HOVER: Color = rgba(255, 255, 255, 0.14);
 pub const GLASS_PILL_PRESSED: Color = rgba(255, 255, 255, 0.04);
 pub const GLASS_PILL_DISABLED: Color = rgba(255, 255, 255, 0.03);
-pub const GLASS_TRACK: Color = rgba(255, 255, 255, 0.14);
+pub const GLASS_TRACK: Color = rgba(0, 0, 0, 0.36);
 
-// Hairline borders & dividers (outer specular rim is drawn by `icons::glass_specular_rim`)
-pub const RIM_CARD: Color = rgba(255, 255, 255, 0.11);
-pub const RIM_CARD_FOCUS: Color = rgba(255, 255, 255, 0.44);
+// Hairline borders & dividers (outer & focused prism rims are drawn by `icons`)
+pub const RIM_CARD: Color = rgba(255, 255, 255, 0.075);
+pub const RIM_CARD_FOCUS: Color = rgba(255, 255, 255, 0.48);
 pub const RIM_TRACK: Color = rgba(255, 255, 255, 0.085);
 pub const RIM_KEY: Color = rgba(255, 255, 255, 0.16);
-pub const RIM_LENS: Color = rgba(255, 255, 255, 0.42);
+pub const RIM_LENS: Color = rgba(255, 255, 255, 0.44);
 pub const DIVIDER: Color = rgba(255, 255, 255, 0.09);
 
 // Text hierarchy (high alpha preserved for crisp contrast over bright scenes)
 pub const TEXT_PRIMARY: Color = rgba(252, 253, 255, 0.98);
-pub const TEXT_SECONDARY: Color = rgba(220, 228, 240, 0.90);
-pub const TEXT_MUTED: Color = rgba(190, 202, 220, 0.82);
+pub const TEXT_SECONDARY: Color = rgba(220, 226, 236, 0.90);
+pub const TEXT_MUTED: Color = rgba(190, 198, 214, 0.82);
 
-// Semantic colors (restrained)
+// Focus Mode C: subtle receding luminance for unfocused cards (~76% contrast)
+pub const TEXT_DIM_PRIMARY: Color = rgba(214, 220, 230, 0.76);
+
+pub const fn card_text_primary(focused: bool) -> Color {
+    if focused {
+        TEXT_PRIMARY
+    } else {
+        TEXT_DIM_PRIMARY
+    }
+}
+
+// Semantic colors (restrained — status indicators & destructive confirmations only)
 pub const OK: Color = rgba(91, 227, 151, 1.0);
 
 pub const WARN: Color = rgba(251, 191, 74, 1.0);
@@ -207,9 +229,9 @@ pub const PANEL_SHADOW_GPU: Shadow = Shadow {
 };
 
 pub const FOCUS_SHADOW_GPU: Shadow = Shadow {
-    color: rgba(0, 0, 0, 0.26),
-    offset: Vector::new(0.0, 4.0),
-    blur_radius: 12.0,
+    color: rgba(0, 0, 0, 0.34),
+    offset: Vector::new(0.0, 6.0),
+    blur_radius: 18.0,
 };
 
 pub const fn panel_shadow(is_gpu: bool) -> Shadow {
@@ -300,7 +322,7 @@ pub fn card_bg_t(focus_t: f32) -> Background {
     let t = focus_t.clamp(0.0, 1.0);
     let top = crate::anim::lerp_color(CARD_TOP, CARD_FOCUS_TOP, t);
     let bot = crate::anim::lerp_color(CARD_BOT, CARD_FOCUS_BOT, t);
-    linear(170.0, &[(0.0, top), (1.0, bot)])
+    linear(166.0, &[(0.0, top), (1.0, bot)])
 }
 
 pub fn edge_fade_style(top: bool, opacity: f32, blur_active: bool) -> impl Fn(&Theme) -> container::Style {
@@ -362,7 +384,14 @@ pub fn sheet_inner_style(blur_active: bool) -> impl Fn(&Theme) -> container::Sty
 
 pub fn card_style_animated(focus_t: f32, is_gpu: bool) -> impl Fn(&Theme) -> container::Style {
     let t = focus_t.clamp(0.0, 1.0);
-    let border_color = crate::anim::lerp_color(RIM_CARD, RIM_CARD_FOCUS, t);
+    // When focused, `icons::card_focus_rim` paints the directional white prism bevel,
+    // so the base border smoothly fades out to avoid double-stroking.
+    let border_color = Color::from_rgba(
+        RIM_CARD.r,
+        RIM_CARD.g,
+        RIM_CARD.b,
+        RIM_CARD.a * (1.0 - t),
+    );
     let shadow = if is_gpu && t > 0.02 {
         Shadow {
             color: Color::from_rgba(
@@ -385,7 +414,7 @@ pub fn card_style_animated(focus_t: f32, is_gpu: bool) -> impl Fn(&Theme) -> con
             radius: RADIUS_CARD.into(),
         },
         shadow,
-        text_color: Some(TEXT_PRIMARY),
+        text_color: Some(card_text_primary(t > 0.5)),
         ..container::Style::default()
     }
 }
@@ -399,17 +428,22 @@ pub fn card_button_style(
         let (t, border_color, shadow_t) = match status {
             button::Status::Pressed => (
                 (base_t * 0.35).clamp(0.0, 1.0),
-                crate::anim::lerp_color(RIM_CARD, RIM_CARD_FOCUS, base_t.max(0.5)),
+                crate::anim::lerp_color(RIM_CARD, RIM_CARD_FOCUS, base_t.max(0.45)),
                 base_t * 0.3,
             ),
             button::Status::Hovered => (
                 base_t.max(0.42),
-                crate::anim::lerp_color(RIM_CARD, RIM_CARD_FOCUS, base_t.max(0.5)),
+                crate::anim::lerp_color(RIM_CARD, RIM_CARD_FOCUS, base_t.max(0.48)),
                 base_t.max(0.25),
             ),
             button::Status::Active | button::Status::Disabled => (
                 base_t,
-                crate::anim::lerp_color(RIM_CARD, RIM_CARD_FOCUS, base_t),
+                Color::from_rgba(
+                    RIM_CARD.r,
+                    RIM_CARD.g,
+                    RIM_CARD.b,
+                    RIM_CARD.a * (1.0 - base_t),
+                ),
                 base_t,
             ),
         };
@@ -429,7 +463,7 @@ pub fn card_button_style(
         };
         button::Style {
             background: Some(card_bg_t(t)),
-            text_color: TEXT_PRIMARY,
+            text_color: card_text_primary(t > 0.5),
             border: Border {
                 color: border_color,
                 width: 1.0,
@@ -438,17 +472,6 @@ pub fn card_button_style(
             shadow,
             snap: true,
         }
-    }
-}
-
-pub fn focus_bar_style_t(focus_t: f32) -> impl Fn(&Theme) -> container::Style {
-    let t = focus_t.clamp(0.0, 1.0);
-    let color = Color::from_rgba(ACCENT_BRIGHT.r, ACCENT_BRIGHT.g, ACCENT_BRIGHT.b, t * 0.92);
-    move |_theme| container::Style {
-        background: Some(color.into()),
-        border: border::rounded(RADIUS_FULL),
-        shadow: Shadow::default(),
-        ..container::Style::default()
     }
 }
 
@@ -466,13 +489,13 @@ pub fn segmented_track_style(_theme: &Theme) -> container::Style {
 
 pub fn sub_card_style(focused: bool) -> impl Fn(&Theme) -> container::Style {
     move |_theme| container::Style {
-        background: Some(if focused { ACCENT_SOFT } else { SUB_CARD_BG }.into()),
+        background: Some(if focused { CRYSTAL_SOFT } else { SUB_CARD_BG }.into()),
         border: Border {
-            color: if focused { RIM_LENS } else { RIM_TRACK },
+            color: if focused { RIM_CARD_FOCUS } else { RIM_TRACK },
             width: 1.0,
             radius: RADIUS_SUB_CARD.into(),
         },
-        text_color: Some(TEXT_PRIMARY),
+        text_color: Some(card_text_primary(focused)),
         ..container::Style::default()
     }
 }
@@ -481,7 +504,7 @@ pub fn bumper_hint_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(rgba(255, 255, 255, 0.06).into()),
         border: Border {
-            color: rgba(255, 255, 255, 0.08),
+            color: rgba(255, 255, 255, 0.09),
             width: 1.0,
             radius: RADIUS_BUMPER.into(),
         },
@@ -561,7 +584,7 @@ pub fn banner_style(kind: BannerKind) -> impl Fn(&Theme) -> container::Style {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ButtonKind {
-    /// High-contrast primary confirmation CTA
+    /// High-contrast pure crystal white CTA (zero color bias)
     Primary,
     /// Standalone tactile glass key (e.g. Quick actions, Add custom)
     Secondary,
@@ -602,13 +625,13 @@ pub fn pill_button_style(
             match kind {
                 ButtonKind::Primary => {
                     let c = if pressed {
-                        rgba(86, 162, 236, 1.0)
+                        CRYSTAL_PRESSED
                     } else if hovered {
-                        ACCENT_BRIGHT
+                        CRYSTAL_HOVER
                     } else {
-                        ACCENT
+                        CRYSTAL
                     };
-                    (Background::Color(c), rgba(255, 255, 255, 0.45), 1.0, ON_ACCENT)
+                    (Background::Color(c), rgba(255, 255, 255, 0.92), 1.0, ON_CRYSTAL)
                 }
                 ButtonKind::Secondary => {
                     let bg = if pressed {
@@ -618,7 +641,13 @@ pub fn pill_button_style(
                     };
                     (
                         bg,
-                        if active_ring { OK } else if hovered { rgba(255, 255, 255, 0.24) } else { RIM_KEY },
+                        if active_ring {
+                            rgba(255, 255, 255, 0.72)
+                        } else if hovered {
+                            rgba(255, 255, 255, 0.26)
+                        } else {
+                            RIM_KEY
+                        },
                         if active_ring { 1.5 } else { 1.0 },
                         TEXT_PRIMARY,
                     )
@@ -627,27 +656,27 @@ pub fn pill_button_style(
                     let (bg, border_c, bw) = if pressed {
                         (Background::Color(GLASS_PILL_PRESSED), Color::TRANSPARENT, 0.0)
                     } else if hovered {
-                        (Background::Color(rgba(255, 255, 255, 0.075)), rgba(255, 255, 255, 0.12), 1.0)
+                        (Background::Color(rgba(255, 255, 255, 0.08)), rgba(255, 255, 255, 0.14), 1.0)
                     } else {
                         (Background::Color(Color::TRANSPARENT), Color::TRANSPARENT, 0.0)
                     };
                     (
                         bg,
-                        if active_ring { OK } else { border_c },
-                        if active_ring { 1.5 } else { bw },
+                        if active_ring { rgba(255, 255, 255, 0.65) } else { border_c },
+                        if active_ring { 1.25 } else { bw },
                         if hovered { TEXT_PRIMARY } else { TEXT_SECONDARY },
                     )
                 }
                 ButtonKind::Selected => {
                     let bg = if pressed {
-                        Background::Color(rgba(255, 255, 255, 0.14))
+                        Background::Color(rgba(255, 255, 255, 0.15))
                     } else {
                         glass_lens_bg(hovered)
                     };
                     (
                         bg,
-                        if active_ring { OK } else { RIM_LENS },
-                        if active_ring { 1.5 } else { 1.0 },
+                        if active_ring { rgba(255, 255, 255, 0.72) } else { RIM_LENS },
+                        if active_ring { 1.25 } else { 1.0 },
                         TEXT_PRIMARY,
                     )
                 }
@@ -733,8 +762,6 @@ pub fn rail_icon_btn_style(danger: bool) -> impl Fn(&Theme, button::Status) -> b
     move |_theme, status| {
         let hovered = matches!(status, button::Status::Hovered);
         let pressed = matches!(status, button::Status::Pressed);
-        // Keep close button quiet neutral glass at rest (no loud red circle blob);
-        // reveal subtle danger tint on hover/press.
         let (bg, border_color, text_color) = if danger && (hovered || pressed) {
             let c = if pressed {
                 rgba(255, 107, 122, 0.18)
@@ -834,7 +861,7 @@ pub fn button_text_color(kind: ButtonKind, enabled: bool) -> Color {
     if !enabled {
         TEXT_MUTED
     } else if matches!(kind, ButtonKind::Primary) {
-        ON_ACCENT
+        ON_CRYSTAL
     } else if matches!(kind, ButtonKind::Danger) {
         DANGER
     } else if matches!(kind, ButtonKind::Segment) {

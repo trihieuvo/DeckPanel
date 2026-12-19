@@ -478,6 +478,87 @@ impl canvas::Program<Message> for GlassSpecularRimProgram {
 }
 
 // ---------------------------------------------------------------------------
+// Focus Mode C: pure-white directional specular prism bevel for focused card
+// ---------------------------------------------------------------------------
+
+pub fn card_focus_rim<'a>(radius: f32, intensity: f32) -> Element<'a, Message> {
+    canvas::Canvas::new(CardFocusRimProgram {
+        radius,
+        intensity: intensity.clamp(0.0, 1.0),
+    })
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+struct CardFocusRimProgram {
+    radius: f32,
+    intensity: f32,
+}
+
+impl canvas::Program<Message> for CardFocusRimProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let t = self.intensity;
+        if t <= 0.01 {
+            return vec![frame.into_geometry()];
+        }
+        let w = bounds.width.max(2.0);
+        let h = bounds.height.max(2.0);
+        let r = self.radius.min(w * 0.5).min(h * 0.5);
+
+        // Soft top inner optical catch-light line
+        if w > r * 2.0 + 4.0 {
+            let top_catch = Path::line(Point::new(r * 0.75, 1.4), Point::new(w - r * 0.75, 1.4));
+            let catch_grad = Linear::new(Point::new(r * 0.75, 1.4), Point::new(w - r * 0.75, 1.4))
+                .add_stop(0.0, theme::rgba(255, 255, 255, 0.44 * t))
+                .add_stop(0.55, theme::rgba(255, 255, 255, 0.24 * t))
+                .add_stop(1.0, theme::rgba(255, 255, 255, 0.10 * t));
+            frame.stroke(
+                &top_catch,
+                Stroke {
+                    style: canvas::Style::Gradient(catch_grad.into()),
+                    width: 1.0,
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                },
+            );
+        }
+
+        // Crisp 1.5px pure-white directional specular prism perimeter
+        let rim_path = Path::rounded_rectangle(
+            Point::new(0.75, 0.75),
+            Size::new((w - 1.5).max(0.0), (h - 1.5).max(0.0)),
+            border::Radius::new((r - 0.75).max(0.5)),
+        );
+        let rim_grad = Linear::new(Point::new(0.0, 0.0), Point::new(w, h))
+            .add_stop(0.0, theme::rgba(255, 255, 255, 0.82 * t))
+            .add_stop(0.38, theme::rgba(255, 255, 255, 0.24 * t))
+            .add_stop(0.68, theme::rgba(255, 255, 255, 0.12 * t))
+            .add_stop(1.0, theme::rgba(255, 255, 255, 0.50 * t));
+        frame.stroke(
+            &rim_path,
+            Stroke {
+                style: canvas::Style::Gradient(rim_grad.into()),
+                width: 1.5,
+                ..Stroke::default()
+            },
+        );
+
+        vec![frame.into_geometry()]
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Custom 8-point fan curve mini-graph (matching renderFanSvg() in a.html)
 // ---------------------------------------------------------------------------
 
@@ -550,8 +631,8 @@ impl canvas::Program<Message> for FanCurveProgram {
         area.line_to(Point::new(coords[7].x, base_y));
         area.close();
         let area_grad = Linear::new(Point::new(0.0, pad_top), Point::new(0.0, base_y))
-            .add_stop(0.0, theme::rgba(154, 212, 255, 0.34))
-            .add_stop(1.0, theme::rgba(154, 212, 255, 0.02));
+            .add_stop(0.0, theme::rgba(255, 255, 255, 0.24))
+            .add_stop(1.0, theme::rgba(255, 255, 255, 0.02));
         frame.fill(&area.build(), area_grad);
 
         // Curve polyline
@@ -563,8 +644,8 @@ impl canvas::Program<Message> for FanCurveProgram {
         frame.stroke(
             &line_b.build(),
             Stroke::default()
-                .with_color(theme::ACCENT_BRIGHT)
-                .with_width(2.5)
+                .with_color(theme::rgba(255, 255, 255, 0.92))
+                .with_width(2.2)
                 .with_line_cap(LineCap::Round)
                 .with_line_join(LineJoin::Round),
         );
@@ -572,14 +653,14 @@ impl canvas::Program<Message> for FanCurveProgram {
         // Point dots
         for (i, pt) in coords.into_iter().enumerate() {
             let is_sel = i == self.selected;
-            let radius = if is_sel { 6.0 } else { 3.5 };
+            let radius = if is_sel { 5.5 } else { 3.2 };
             let dot = Path::circle(pt, radius);
             frame.fill(
                 &dot,
                 if is_sel {
-                    theme::ACCENT_BRIGHT
-                } else {
                     Color::WHITE
+                } else {
+                    theme::rgba(220, 226, 236, 0.78)
                 },
             );
             frame.stroke(

@@ -749,20 +749,20 @@ fn card_head<'a>(kind: Icon, icon_color: Color, title: &'a str, trailing: Option
     r.into()
 }
 
-fn focus_bar<'a>(t: f32) -> El<'a> {
-    container(
+/// Mode C (Hybrid Depth): subtle smoked veil over unfocused cards (~76% visual
+/// luminance) so the focused card stands out naturally with zero color bias,
+/// while unfocused cards remain clear and immediately tappable.
+fn card_dim_veil<'a>() -> El<'a> {
+    PassiveOverlay::new(
         container(space())
-            .width(Length::Fixed(3.0))
+            .width(Length::Fill)
             .height(Length::Fill)
-            .style(theme::focus_bar_style_t(t)),
+            .style(|_theme| container::Style {
+                background: Some(theme::rgba(6, 8, 14, 0.24).into()),
+                border: iced::border::rounded(theme::RADIUS_CARD),
+                ..container::Style::default()
+            }),
     )
-    .padding(Padding {
-        top: 10.0,
-        right: 0.0,
-        bottom: 10.0,
-        left: 1.0,
-    })
-    .height(Length::Fill)
     .into()
 }
 
@@ -827,38 +827,57 @@ fn segmented_three_col<'a>(items: Vec<El<'a>>) -> El<'a> {
     )
 }
 
-fn card<'a>(content: impl Into<El<'a>>, focused: bool) -> El<'a> {
+fn card_padded<'a>(content: impl Into<El<'a>>, focused: bool, pad: Padding) -> El<'a> {
     let fx = current_fx();
     let t = if focused { fx.focus_t } else { 0.0 };
     let base: El<'a> = container(content)
         .width(Length::Fill)
-        .padding(theme::CARD_PAD)
+        .padding(pad)
         .style(theme::card_style_animated(t, fx.is_gpu))
         .into();
     if focused {
-        stack![base, focus_bar(t)].into()
+        stack![
+            base,
+            PassiveOverlay::new(icons::card_focus_rim(theme::RADIUS_CARD, t)),
+        ]
+        .width(Length::Fill)
+        .into()
     } else {
-        base
+        stack![base, card_dim_veil()]
+            .width(Length::Fill)
+            .into()
     }
 }
 
-fn card_button<'a>(
+fn card<'a>(content: impl Into<El<'a>>, focused: bool) -> El<'a> {
+    card_padded(content, focused, theme::CARD_PAD)
+}
+
+fn card_button_padded<'a>(
     content: impl Into<El<'a>>,
     focused: bool,
+    pad: Padding,
     on_press: Message,
 ) -> El<'a> {
     let fx = current_fx();
     let t = if focused { fx.focus_t } else { 0.0 };
     let base: El<'a> = button(content)
         .width(Length::Fill)
-        .padding(theme::CARD_PAD)
+        .padding(pad)
         .style(theme::card_button_style(t, fx.is_gpu))
         .on_press(on_press)
         .into();
     if focused {
-        stack![base, focus_bar(t)].into()
+        stack![
+            base,
+            PassiveOverlay::new(icons::card_focus_rim(theme::RADIUS_CARD, t)),
+        ]
+        .width(Length::Fill)
+        .into()
     } else {
-        base
+        stack![base, card_dim_veil()]
+            .width(Length::Fill)
+            .into()
     }
 }
 
@@ -927,20 +946,21 @@ fn pill_button_sized<'a>(
 
 fn m3_switch<'a>(t: f32, enabled: bool) -> El<'a> {
     let t = t.clamp(0.0, 1.0);
+    // Pure achromatic Liquid Glass switch: frosted crystal white + dark obsidian dot when ON.
     let track_bg = if !enabled {
         theme::rgba(255, 255, 255, 0.06)
     } else {
-        lerp_color(theme::GLASS_TRACK, theme::ACCENT, t)
+        lerp_color(theme::GLASS_TRACK, theme::CRYSTAL, t)
     };
     let track_border = if !enabled {
         theme::rgba(255, 255, 255, 0.08)
     } else {
-        lerp_color(theme::rgba(255, 255, 255, 0.14), theme::rgba(255, 255, 255, 0.30), t)
+        lerp_color(theme::rgba(255, 255, 255, 0.16), theme::rgba(255, 255, 255, 0.96), t)
     };
     let knob_color = if !enabled {
         theme::rgba(255, 255, 255, 0.42)
     } else {
-        Color::WHITE
+        lerp_color(theme::rgba(255, 255, 255, 0.72), theme::ON_CRYSTAL, t)
     };
     let inset = 3.0;
     let travel = (theme::SWITCH_TRACK_W - inset * 2.0 - theme::SWITCH_KNOB_SIZE).max(0.0);
@@ -1837,9 +1857,9 @@ fn toggle_card(spec: ToggleCard<'_>) -> El<'_> {
     if spec.enabled
         && let Some(msg) = spec.on_press
     {
-        card_button(body, spec.focused, msg)
+        card_button_padded(body, spec.focused, theme::CARD_PAD_COMPACT, msg)
     } else {
-        card(body, spec.focused)
+        card_padded(body, spec.focused, theme::CARD_PAD_COMPACT)
     }
 }
 
@@ -2289,13 +2309,18 @@ fn preset_section(app: &App) -> El<'_> {
         },
         app.presets.len()
     );
+    let trailing = if app.auto_save_target_name().is_some() {
+        format!("{} • {counter}", s.preset_auto_save)
+    } else {
+        counter
+    };
     card(
         column![
             card_head(
                 Icon::Bolt,
                 theme::TEXT_SECONDARY,
                 s.presets,
-                Some(muted_value(counter)),
+                Some(muted_value(trailing)),
             ),
             body,
         ]
@@ -2745,7 +2770,7 @@ fn fan_curve_section(app: &App) -> El<'_> {
     let editable = app.daemon_online && app.fan_available;
     let (temp, pct) = app.fan_custom[selected];
     let hint_color = if app.fan_editing {
-        theme::ACCENT_BRIGHT
+        theme::TEXT_PRIMARY
     } else {
         theme::TEXT_SECONDARY
     };
@@ -2801,78 +2826,10 @@ fn fan_curve_section(app: &App) -> El<'_> {
 
 fn actions_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
-    let save_focused = app.current_row() == StateRow::SavePreset;
     let actions_focused = app.current_row() == StateRow::PresetActions;
     let reset_focused = app.current_row() == StateRow::ResetPresets;
 
-    let selected_name = app
-        .presets
-        .get(app.selected_preset)
-        .map(|preset| preset.name.clone())
-        .unwrap_or_else(|| "—".to_owned());
     let selected_locked = app.is_selected_preset_locked();
-    let unsaved = app.selected_preset_has_unsaved_changes();
-    let save_enabled = app.daemon_online && !app.presets.is_empty() && !selected_locked;
-    let save_badge: Option<El<'_>> = if selected_locked {
-        Some(
-            row![
-                icons::icon(Icon::Lock, 12.0, theme::TEXT_MUTED),
-                text(s.preset_locked_badge)
-                    .size(11.5)
-                    .font(FONT_BOLD)
-                    .color(theme::TEXT_MUTED),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center)
-            .into(),
-        )
-    } else if unsaved {
-        Some(
-            text(s.preset_unsaved_badge)
-                .size(11.5)
-                .font(FONT_BOLD)
-                .color(theme::WARN)
-                .into(),
-        )
-    } else {
-        None
-    };
-    let mut save_header = row![
-        text(app.lang.selected_preset(&selected_name))
-            .size(12)
-            .color(theme::TEXT_SECONDARY),
-        space().width(Length::Fill),
-    ]
-    .align_y(Alignment::Center);
-    if let Some(badge) = save_badge {
-        save_header = save_header.push(badge);
-    }
-    let save_label = if selected_locked || app.presets.is_empty() {
-        s.save_to_preset.to_owned()
-    } else {
-        app.lang.preset_save_target(&selected_name)
-    };
-    let mut save_col = column![
-        save_header,
-        pill_button(
-            save_label,
-            Message::Ui(UiAction::SavePreset),
-            ButtonKind::Primary,
-            save_enabled,
-            Length::Fill,
-        ),
-    ]
-    .spacing(8);
-    if selected_locked {
-        save_col = save_col.push(
-            text(s.preset_locked_save_hint)
-                .size(11.5)
-                .color(theme::TEXT_MUTED)
-                .wrapping(iced::widget::text::Wrapping::Word),
-        );
-    }
-    let save = card(save_col, save_focused);
-
     let add_enabled = app.daemon_online && app.presets.len() < MAX_PRESETS;
     let delete_enabled = app.daemon_online && app.presets.len() > 1 && !selected_locked;
     let preset_actions = card(
@@ -2947,7 +2904,7 @@ fn actions_section(app: &App) -> El<'_> {
         reset_focused,
     );
 
-    column![save, preset_actions, reset_card]
+    column![preset_actions, reset_card]
         .spacing(theme::CARD_GAP)
         .into()
 }
@@ -3624,8 +3581,57 @@ fn footer_gamepad_status(lang: Lang, status: &GamepadStatus) -> (String, Color) 
     }
 }
 
-fn blade_footer(app: &App) -> El<'_> {
+fn dynamic_footer_hint(app: &App) -> &'static str {
     let s = app.lang.strings();
+    match app.current_row() {
+        StateRow::Brightness | StateRow::RgbBrightness => s.hint_slider_pct,
+        StateRow::Volume => s.hint_volume,
+        StateRow::Tdp => {
+            if app.is_active_preset_locked() {
+                s.hint_tdp_locked
+            } else {
+                s.hint_tdp
+            }
+        }
+        StateRow::Spl | StateRow::Sppt | StateRow::Fppt => s.hint_watts,
+        StateRow::GpuClockValue => s.hint_gpu_clock,
+        StateRow::FanCurve => {
+            if app.fan_editing {
+                s.hint_fan_edit
+            } else {
+                s.hint_fan_point
+            }
+        }
+        StateRow::Wifi
+        | StateRow::Bluetooth
+        | StateRow::MicMute
+        | StateRow::CpuBoost
+        | StateRow::Rgb
+        | StateRow::BootSound
+        | StateRow::McuPowersave
+        | StateRow::AcPolicy => s.hint_toggle,
+        StateRow::Tools | StateRow::PresetActions | StateRow::RotationConfirm => s.hint_action,
+        StateRow::Power => s.hint_power,
+        StateRow::ResetPresets => s.hint_reset,
+        StateRow::Preset
+        | StateRow::Profile
+        | StateRow::InputMode
+        | StateRow::RefreshRate
+        | StateRow::Vrr
+        | StateRow::Rotation
+        | StateRow::Screen
+        | StateRow::AudioOutput
+        | StateRow::GpuClock
+        | StateRow::FanMode
+        | StateRow::Charge
+        | StateRow::RgbEffect
+        | StateRow::RgbColor
+        | StateRow::AcPreset
+        | StateRow::BatteryPreset => s.hint_switch,
+    }
+}
+
+fn blade_footer(app: &App) -> El<'_> {
     let (gamepad_text, gamepad_color) = footer_gamepad_status(app.lang, &app.gamepad_status);
     let label_color = if matches!(app.gamepad_status, GamepadStatus::Ready) {
         theme::TEXT_SECONDARY
@@ -3651,7 +3657,7 @@ fn blade_footer(app: &App) -> El<'_> {
     .clip(true);
     let content = column![
         status_row,
-        text(s.footer_controls)
+        text(dynamic_footer_hint(app))
             .size(10.5)
             .color(theme::TEXT_MUTED)
             .wrapping(iced::widget::text::Wrapping::Word),
