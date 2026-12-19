@@ -163,6 +163,7 @@ mapping:
         button: Select
     target_events:
       - keyboard: KeyTab
+      - dbus: ui_select
 
   - name: A Button
     source_event:
@@ -177,12 +178,14 @@ mapping:
         button: North
     target_events:
       - keyboard: KeyR
+      - dbus: ui_context
   - name: Y Button
     source_event:
       gamepad:
         button: West
     target_events:
       - keyboard: KeyF
+      - dbus: ui_action
   - name: B Button
     source_event:
       gamepad:
@@ -200,6 +203,7 @@ mapping:
     target_events:
       - mouse:
           button: Left
+      - dbus: ui_r2
   - name: Left Trigger
     source_event:
       gamepad:
@@ -209,6 +213,7 @@ mapping:
     target_events:
       - mouse:
           button: Right
+      - dbus: ui_l2
 
   - name: RB
     source_event:
@@ -498,7 +503,19 @@ mod tests {
         assert!(profile.contains("button: QuickAccess2"));
         assert!(profile.contains("- dbus: ui_osk"));
         for event in [
-            "ui_up", "ui_down", "ui_left", "ui_right", "ui_accept", "ui_back", "ui_l1", "ui_r1",
+            "ui_up",
+            "ui_down",
+            "ui_left",
+            "ui_right",
+            "ui_accept",
+            "ui_back",
+            "ui_action",
+            "ui_context",
+            "ui_select",
+            "ui_l1",
+            "ui_r1",
+            "ui_l2",
+            "ui_r2",
         ] {
             assert!(
                 profile.contains(&format!("- dbus: {event}")),
