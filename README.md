@@ -227,7 +227,7 @@ deckpanelctl ac on Turbo Custom      # auto-switch preset on AC / Battery
 ## Development & Testing
 
 ```bash
-# Run full workspace unit test suite (332 tests)
+# Run full workspace unit test suite (333 tests)
 cargo test --workspace
 
 # Strict Clippy lint check across all targets

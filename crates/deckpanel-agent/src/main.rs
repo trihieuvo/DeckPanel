@@ -34,16 +34,21 @@ enum Event {
     Osk,
     /// The daemon (re)started, or a panel we started has exited.
     Rearm,
+    /// InputPlumber restarted; rebuild the signal subscription.
+    InputPlumberChanged,
 }
+
+const INPUTPLUMBER_BUS: &str = "org.shadowblip.InputPlumber";
 
 /// InputPlumber's name for a press of the Armoury Crate (QuickAccess) button.
 fn is_button_press(event: &str, value: f64) -> bool {
     event == "ui_quick" && value > 0.5
 }
 
-/// InputPlumber's name for a long-press of the Armoury Crate (QuickAccess2) button.
+/// InputPlumber's name for a press of the Armoury Crate (QuickAccess2) button,
+/// either through DeckPanel's derived `ui_osk` mapping or the native `ui_quick2`.
 fn is_osk_button_press(event: &str, value: f64) -> bool {
-    event == "ui_osk" && value > 0.5
+    (event == "ui_osk" || event == "ui_quick2") && value > 0.5
 }
 
 const GLASSKEY_BUS_NAME: &str = "io.github.glasskey.UI1";
@@ -183,10 +188,11 @@ where
             Ok(()) => return Ok(OskBackend::GlassKeyDbus),
             Err(err) => errors.push(format!("glasskey dbus: {err}")),
         }
-    }
-    match glasskey_spawn() {
-        Ok(()) => return Ok(OskBackend::GlassKeySpawn),
-        Err(err) => errors.push(format!("glasskey spawn: {err}")),
+    } else {
+        match glasskey_spawn() {
+            Ok(()) => return Ok(OskBackend::GlassKeySpawn),
+            Err(err) => errors.push(format!("glasskey spawn: {err}")),
+        }
     }
     match fcitx().await {
         Ok(()) => return Ok(OskBackend::Fcitx5),
@@ -339,50 +345,83 @@ async fn arm(daemon: &DaemonProxy<'_>) {
 async fn run() -> zbus::Result<()> {
     let conn = zbus::Connection::system().await?;
     let daemon = DaemonProxy::new(&conn).await?;
-    let device = InputPlumberDeviceProxy::new(&conn).await?;
     let bus = zbus::fdo::DBusProxy::new(&conn).await?;
-
-    let buttons = device.receive_input_event().await?.filter_map(|signal| {
-        let event = signal.args().ok().and_then(|args| {
-            if is_button_press(args.event, args.value) {
-                Some(Event::Button)
-            } else if is_osk_button_press(args.event, args.value) {
-                Some(Event::Osk)
-            } else {
-                None
-            }
-        });
-        std::future::ready(event)
-    });
-    let daemon_restarts = bus
-        .receive_name_owner_changed_with_args(&[(0, BUS_NAME)])
-        .await?
-        .filter_map(|signal| {
-            let back = signal.args().is_ok_and(|args| args.new_owner.is_some());
-            std::future::ready(back.then_some(Event::Rearm))
-        });
-    let (exited, exits) = mpsc::unbounded::<Event>();
+    let (exited, mut exits) = mpsc::unbounded::<Event>();
+    let osk_gate = Arc::new(OskGate::default());
 
     arm(&daemon).await;
-    let osk_gate = Arc::new(OskGate::default());
-    let mut events = select_all([buttons.boxed(), daemon_restarts.boxed(), exits.boxed()]);
-    while let Some(event) = events.next().await {
-        match event {
-            Event::Button => toggle_panel(exited.clone()),
-            Event::Osk => {
-                if let Some(permit) = osk_gate.try_acquire(Instant::now()) {
-                    thread::spawn(move || {
-                        let _permit = permit;
-                        if let Err(error) = zbus::block_on(toggle_virtual_keyboard()) {
-                            eprintln!("deckpanel-agent: cannot toggle virtual keyboard: {error}");
-                        }
-                    });
+
+    loop {
+        // Watch InputPlumber owner changes and rebuild the event stream when it
+        // restarts so long-press Armoury Crate keeps working without restarting
+        // deckpanel-agent.
+        let inputplumber_changes = bus
+            .receive_name_owner_changed_with_args(&[(0, INPUTPLUMBER_BUS)])
+            .await?
+            .filter_map(|signal| {
+                let back = signal.args().is_ok_and(|args| args.new_owner.is_some());
+                std::future::ready(back.then_some(Event::InputPlumberChanged))
+            });
+        let daemon_restarts = bus
+            .receive_name_owner_changed_with_args(&[(0, BUS_NAME)])
+            .await?
+            .filter_map(|signal| {
+                let back = signal.args().is_ok_and(|args| args.new_owner.is_some());
+                std::future::ready(back.then_some(Event::Rearm))
+            });
+        let buttons = match InputPlumberDeviceProxy::new(&conn).await {
+            Ok(device) => match device.receive_input_event().await {
+                Ok(signals) => signals
+                    .filter_map(|signal| {
+                        let event = signal.args().ok().and_then(|args| {
+                            if is_button_press(args.event, args.value) {
+                                Some(Event::Button)
+                            } else if is_osk_button_press(args.event, args.value) {
+                                Some(Event::Osk)
+                            } else {
+                                None
+                            }
+                        });
+                        std::future::ready(event)
+                    })
+                    .boxed(),
+                Err(error) => {
+                    eprintln!("deckpanel-agent: cannot watch InputPlumber events: {error}");
+                    futures_util::stream::empty::<Event>().boxed()
                 }
+            },
+            Err(error) => {
+                eprintln!("deckpanel-agent: cannot connect to InputPlumber: {error}");
+                futures_util::stream::empty::<Event>().boxed()
             }
-            Event::Rearm => arm(&daemon).await,
+        };
+
+        let mut events = select_all([
+            buttons,
+            daemon_restarts.boxed(),
+            inputplumber_changes.boxed(),
+            (&mut exits).boxed(),
+        ]);
+        while let Some(event) = events.next().await {
+            match event {
+                Event::Button => toggle_panel(exited.clone()),
+                Event::Osk => {
+                    if let Some(permit) = osk_gate.try_acquire(Instant::now()) {
+                        thread::spawn(move || {
+                            let _permit = permit;
+                            if let Err(error) = zbus::block_on(toggle_virtual_keyboard()) {
+                                eprintln!(
+                                    "deckpanel-agent: cannot toggle virtual keyboard: {error}"
+                                );
+                            }
+                        });
+                    }
+                }
+                Event::Rearm => arm(&daemon).await,
+                Event::InputPlumberChanged => break,
+            }
         }
     }
-    Ok(())
 }
 
 fn main() {
@@ -710,6 +749,8 @@ mod tests {
     fn only_a_press_of_the_osk_button_counts() {
         assert!(is_osk_button_press("ui_osk", 1.0));
         assert!(is_osk_button_press("ui_osk", 0.8));
+        assert!(is_osk_button_press("ui_quick2", 1.0));
+        assert!(is_osk_button_press("ui_quick2", 0.8));
         assert!(!is_osk_button_press("ui_osk", 0.5));
         assert!(!is_osk_button_press("ui_osk", 0.0));
         assert!(!is_osk_button_press("ui_quick", 1.0));
@@ -744,21 +785,12 @@ mod tests {
         ));
         assert_eq!(picked, Ok(OskBackend::GlassKeySpawn));
 
-        // GlassKey owned but D-Bus toggle fails transiently -> tries spawn before fcitx/kwin.
+        // GlassKey owned but D-Bus toggle fails transiently -> must NOT spawn a
+        // duplicate instance; fall through to Fcitx5 directly.
         let picked = zbus::block_on(toggle_osk_with(
             true,
             || async { Err("dbus error".into()) },
-            || Ok(()),
-            || async { panic!("must not fall back to fcitx when spawn succeeds") },
-            || async { panic!("must not fall back to kwin when spawn succeeds") },
-        ));
-        assert_eq!(picked, Ok(OskBackend::GlassKeySpawn));
-
-        // GlassKey owned, D-Bus and spawn both fail -> falls back to Fcitx5.
-        let picked = zbus::block_on(toggle_osk_with(
-            true,
-            || async { Err("dbus error".into()) },
-            || Err("spawn failed".into()),
+            || panic!("must not spawn a duplicate while GlassKey owns the bus name"),
             || async { Ok(()) },
             || async { panic!("must not fall back to kwin") },
         ));

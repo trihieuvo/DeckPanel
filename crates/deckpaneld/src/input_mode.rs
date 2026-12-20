@@ -537,6 +537,32 @@ mod tests {
     }
 
     #[test]
+    fn mouse_keyboard_profile_maps_x_to_backspace_and_y_to_space() {
+        let profile = MOUSE_KEYBOARD_PROFILE;
+        // InputPlumber reports physical X as North and physical Y as West on
+        // ROG Ally. GlassKey maps ui_context -> Backspace and ui_action -> Space,
+        // matching InputPlumber's native DBus target for gamepad/deck mode.
+        let x_block = "\
+  - name: X Button
+    source_event:
+      gamepad:
+        button: North
+    target_events:
+      - keyboard: KeyR
+      - dbus: ui_context";
+        let y_block = "\
+  - name: Y Button
+    source_event:
+      gamepad:
+        button: West
+    target_events:
+      - keyboard: KeyF
+      - dbus: ui_action";
+        assert!(profile.contains(x_block), "X button must emit ui_context");
+        assert!(profile.contains(y_block), "Y button must emit ui_action");
+    }
+
+    #[test]
     fn derives_gamepad_profile_remapping_only_quick_access2() {
         let sample = "\
 version: 1
