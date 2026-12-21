@@ -492,8 +492,10 @@ dependencies = [
 name = "deckpanel-ui"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "deckpanel-core",
  "deckpanel-ipc",
+ "futures-channel",
  "futures-util",
  "iced",
  "iced_core",

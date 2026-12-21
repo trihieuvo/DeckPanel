@@ -1,6 +1,6 @@
 //! UI messages exchanged between background I/O, animation loop, and the view.
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use deckpanel_core::{BatteryReading, Telemetry};
 use deckpanel_ipc::{
@@ -10,17 +10,21 @@ use deckpanel_ipc::{
 use iced::widget::scrollable;
 
 use crate::{
+    backdrop::BackdropImage,
     io::IoHandle,
     quick::QuickSnapshot,
     state::{NavAction, UiAction},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderCaps {
     /// True when rendering with `wgpu` (supports real surface alpha & shadows).
     pub is_gpu: bool,
     /// True when the Wayland compositor advertises blur support.
     pub blur_available: bool,
+    /// Logical layer-surface size (used to build the optical glass scene).
+    pub surface_w: f32,
+    pub surface_h: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +41,7 @@ pub enum Message {
     TouchUp(Instant),
     TouchCancel,
     RenderCaps(RenderCaps),
+    Backdrop(Arc<BackdropImage>),
     IoReady(IoHandle),
     DaemonState(DaemonState),
     FanState(FanStateDto),

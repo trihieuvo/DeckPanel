@@ -1,0 +1,312 @@
+//! Optional real backdrop capture for optical refraction (`uBack`) via KWin's
+//! ScreenShot2 D-Bus service (`CaptureActiveScreen`). On desktops without KWin
+//! or when capture fails/disabled, the glass falls back to compositor-blur mode.
+//!
+//! ScreenShot2 writes raw Qt image bytes into a pipe we pass as a Unix FD.
+//! KWin hides the caller's own windows during the capture (`hide-caller-windows`
+//! defaults to true), so the overlay itself is never baked into the backdrop.
+
+use std::{
+    collections::HashMap,
+    pin::Pin,
+    sync::{Arc, Mutex, OnceLock, atomic::{AtomicU64, Ordering}},
+    task::{Context, Poll},
+};
+
+use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use futures_util::Stream;
+use zbus::OwnedVariant;
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Which edge/region of the output the layer surface occupies.
+/// KWin's screenshot API works in output coordinates; our layer surfaces span
+/// the full width (GlassKey, bottom strip) or full height (DeckPanel, right strip).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceAnchor {
+    /// Full output width, docked to the bottom edge.
+    BottomFullWidth,
+    /// Full output height, docked to the right edge.
+    RightFullHeight,
+}
+
+/// Captured backdrop, already cropped to the layer surface and RGBA8 (sRGB).
+/// `mip_levels[0]` is level 0; further levels are box-downsampled copies used
+/// by the shader's `textureSampleLevel` frost/edge blur.
+#[derive(Debug, Clone)]
+pub struct BackdropImage {
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub mip_levels: Vec<Vec<u8>>,
+    pub mip_dims: Vec<(u32, u32)>,
+}
+
+impl BackdropImage {
+    fn new(levels: Vec<Vec<u8>>, dims: Vec<(u32, u32)>) -> Self {
+        Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            width: dims.first().map(|d| d.0).unwrap_or(1),
+            height: dims.first().map(|d| d.1).unwrap_or(1),
+            mip_levels: levels,
+            mip_dims: dims,
+        }
+    }
+}
+
+pub fn env_enabled(var: &str) -> bool {
+    match std::env::var(var) {
+        Ok(value) => {
+            let trimmed = value.trim();
+            !(trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("off"))
+        }
+        Err(_) => true,
+    }
+}
+
+static CAPTURE_TX: OnceLock<Mutex<Option<UnboundedSender<Arc<BackdropImage>>>>> = OnceLock::new();
+static PENDING: OnceLock<Mutex<Vec<Arc<BackdropImage>>>> = OnceLock::new();
+
+fn sender_slot() -> &'static Mutex<Option<UnboundedSender<Arc<BackdropImage>>>> {
+    CAPTURE_TX.get_or_init(|| Mutex::new(None))
+}
+
+fn pending_slot() -> &'static Mutex<Vec<Arc<BackdropImage>>> {
+    PENDING.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Request a single backdrop capture on a background thread. The result is
+/// delivered asynchronously through [`backdrop_stream`]; the UI never blocks
+/// first paint on KWin's screenshot pipeline (which can wait for a frame).
+pub fn spawn_surface_capture(
+    surface_w: f32,
+    surface_h: f32,
+    anchor: SurfaceAnchor,
+    enable_var: &str,
+) {
+    if !env_enabled(enable_var) || surface_w < 2.0 || surface_h < 2.0 {
+        return;
+    }
+    std::thread::spawn(move || {
+        if let Some(image) = zbus::block_on(capture_async(surface_w, surface_h, anchor)) {
+            let image = Arc::new(image);
+            let sent = sender_slot()
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone())
+                .is_some_and(|tx| tx.unbounded_send(image.clone()).is_ok());
+            if !sent && let Ok(mut pending) = pending_slot().lock() {
+                pending.push(image);
+            }
+        }
+    });
+}
+
+/// Stream of completed backdrop captures; register once in Iced subscriptions.
+pub fn backdrop_stream() -> BackdropStream {
+    let (tx, rx) = unbounded();
+    if let Ok(mut slot) = sender_slot().lock() {
+        *slot = Some(tx.clone());
+    }
+    if let Ok(mut pending) = pending_slot().lock() {
+        for image in pending.drain(..) {
+            let _ = tx.unbounded_send(image);
+        }
+    }
+    BackdropStream { rx }
+}
+
+pub struct BackdropStream {
+    rx: UnboundedReceiver<Arc<BackdropImage>>,
+}
+
+impl Stream for BackdropStream {
+    type Item = Arc<BackdropImage>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.rx).poll_next(cx)
+    }
+}
+
+async fn capture_async(
+    surface_w: f32,
+    surface_h: f32,
+    anchor: SurfaceAnchor,
+) -> Option<BackdropImage> {
+    let (mut reader, writer) = std::io::pipe().ok()?;
+    let read_thread = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let _ = reader.read_to_end(&mut buf);
+        buf
+    });
+
+    let conn = zbus::Connection::session().await.ok()?;
+    let fd = zbus::wire::Fd::Owned(writer.into());
+    let options: HashMap<String, OwnedVariant> = HashMap::new();
+    let body = (options, fd);
+    let reply = conn
+        .call_method(
+            Some("org.kde.KWin.ScreenShot2"),
+            "/org/kde/KWin/ScreenShot2",
+            Some("org.kde.KWin.ScreenShot2"),
+            "CaptureActiveScreen",
+            &body,
+        )
+        .await;
+    let reply = match reply {
+        Ok(r) => r,
+        Err(_) => return None,
+    };
+    // Close our copy of the pipe's write end so the reader thread sees EOF
+    // once KWin's writer finishes; the reply metadata is already in hand.
+    drop(body);
+    let results: HashMap<String, OwnedVariant> = match reply.body().deserialize() {
+        Ok(r) => r,
+        Err(_) => return None,
+    };
+    let width = results.get("width").and_then(|v| u32::try_from(v).ok())?;
+    let height = results.get("height").and_then(|v| u32::try_from(v).ok())?;
+    let stride = results.get("stride").and_then(|v| u32::try_from(v).ok())?;
+    let format = results
+        .get("format")
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(16);
+    if width == 0 || height == 0 || stride < width * 4 {
+        return None;
+    }
+
+    let bytes = read_thread.join().ok()?;
+    if bytes.len() < (stride as usize) * (height as usize) {
+        return None;
+    }
+
+    // Convert screenshot rows to tightly packed RGBA8 (sRGB).
+    let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for y in 0..height as usize {
+        let row = &bytes[y * stride as usize..y * stride as usize + width as usize * 4];
+        match format {
+            // QImage::Format_RGBX8888 — byte-ordered R,G,B,X.
+            16 => {
+                for px in row.chunks_exact(4) {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+            }
+            // QImage::Format_RGBA8888 — byte-ordered R,G,B,A.
+            17 => {
+                for px in row.chunks_exact(4) {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], px[3]]);
+                }
+            }
+            // QImage::Format_RGB32 / ARGB32 — memory B,G,R,A/x on little endian.
+            4 | 5 => {
+                for px in row.chunks_exact(4) {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                }
+            }
+            // Format_BGR888
+            15 => {
+                for px in row.chunks_exact(3) {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    // KWin's ScreenShot2 without `native-resolution` returns one pixel per
+    // logical output pixel. Layer surfaces are docked to the bottom/right of
+    // the output (and may be inset by a panel strut), so crop the surface
+    // strip from the bottom-right corner in logical pixels.
+    let (crop_x, crop_y, crop_w, crop_h) = match anchor {
+        SurfaceAnchor::BottomFullWidth => {
+            let w_target = (surface_w.round() as u32).clamp(1, width);
+            let h_target = (surface_h.round() as u32).clamp(1, height);
+            (width - w_target, height - h_target, w_target, h_target)
+        }
+        SurfaceAnchor::RightFullHeight => {
+            let w_target = (surface_w.round() as u32).clamp(1, width);
+            let h_target = (surface_h.round() as u32).clamp(1, height);
+            (width - w_target, height - h_target, w_target, h_target)
+        }
+    };
+
+    let mut cropped = Vec::with_capacity((crop_w as usize) * (crop_h as usize) * 4);
+    for y in crop_y..crop_y + crop_h {
+        let start = ((y * width + crop_x) as usize) * 4;
+        let end = start + (crop_w as usize) * 4;
+        cropped.extend_from_slice(&rgba[start..end]);
+    }
+
+    Some(build_mips(cropped, crop_w, crop_h))
+}
+
+fn build_mips(mut level: Vec<u8>, mut width: u32, mut height: u32) -> BackdropImage {
+    let mut levels = Vec::new();
+    let mut dims = Vec::new();
+    loop {
+        levels.push(level);
+        dims.push((width, height));
+        if width <= 1 && height <= 1 {
+            break;
+        }
+        let prev = levels.last().expect("just pushed");
+        let nw = (width / 2).max(1);
+        let nh = (height / 2).max(1);
+        let mut next = vec![0u8; (nw as usize) * (nh as usize) * 4];
+        let w_us = width as usize;
+        let h_us = height as usize;
+        for y in 0..nh as usize {
+            let sy0 = ((y * h_us) / nh as usize).min(h_us.saturating_sub(1));
+            let sy1 = (((y + 1) * h_us) / nh as usize).min(h_us).max(sy0 + 1);
+            for x in 0..nw as usize {
+                let sx0 = ((x * w_us) / nw as usize).min(w_us.saturating_sub(1));
+                let sx1 = (((x + 1) * w_us) / nw as usize).min(w_us).max(sx0 + 1);
+                let (mut r, mut g, mut b, mut a, mut count) = (0u32, 0u32, 0u32, 0u32, 0u32);
+                for yy in sy0..sy1 {
+                    let row = yy * w_us;
+                    for xx in sx0..sx1 {
+                        let o = (row + xx) * 4;
+                        r += prev[o] as u32;
+                        g += prev[o + 1] as u32;
+                        b += prev[o + 2] as u32;
+                        a += prev[o + 3] as u32;
+                        count += 1;
+                    }
+                }
+                let o = (y * nw as usize + x) * 4;
+                let n = count.max(1);
+                next[o] = (r / n) as u8;
+                next[o + 1] = (g / n) as u8;
+                next[o + 2] = (b / n) as u8;
+                next[o + 3] = (a / n) as u8;
+            }
+        }
+        level = next;
+        width = nw;
+        height = nh;
+    }
+    BackdropImage::new(levels, dims)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mip_chain_halves_down_to_one_pixel() {
+        let pixels = vec![200u8; 8 * 4 * 4];
+        let image = build_mips(pixels, 8, 4);
+        assert_eq!(image.width, 8);
+        assert_eq!(image.height, 4);
+        assert_eq!(image.mip_dims, vec![(8, 4), (4, 2), (2, 1), (1, 1)]);
+        assert_eq!(image.mip_levels.len(), 4);
+        assert_eq!(image.mip_levels[1].len(), 4 * 2 * 4);
+        assert!(image.mip_levels.iter().all(|lvl| lvl.iter().all(|&b| b == 200)));
+    }
+
+
+}

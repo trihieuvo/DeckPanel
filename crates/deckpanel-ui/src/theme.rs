@@ -356,6 +356,34 @@ pub fn rim_style(radius: f32, is_gpu: bool) -> impl Fn(&Theme) -> container::Sty
     }
 }
 
+/// Transparent rail inner style when the optical glass shader paints it.
+pub fn rail_inner_shader_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: None,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: RADIUS_RAIL.into(),
+        },
+        text_color: Some(TEXT_PRIMARY),
+        ..container::Style::default()
+    }
+}
+
+/// Transparent sheet inner style when the optical glass shader paints it.
+pub fn sheet_inner_shader_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: None,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: RADIUS_SHEET.into(),
+        },
+        text_color: Some(TEXT_PRIMARY),
+        ..container::Style::default()
+    }
+}
+
 pub fn rail_inner_style(blur_active: bool) -> impl Fn(&Theme) -> container::Style {
     move |_theme| container::Style {
         background: Some(rail_bg(blur_active)),

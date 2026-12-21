@@ -1,7 +1,7 @@
 //! iced view and message adapter for Direction A ("Floating Glass Blade").
 //! Pure state transitions live in `state.rs`; design tokens live in `theme.rs`.
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use deckpanel_core::{
     BatteryStatus, FAN_MIN_PCT, FanMode, Profile, RGB_PRESET_COLORS, is_builtin_preset,
@@ -18,6 +18,8 @@ use iced::{
 
 use crate::{
     anim::{SmoothScroll, Spring, TouchRect, lerp_color},
+    backdrop::BackdropImage,
+    glass::{self, GlassScene, GlassShape},
     i18n::Lang,
     icons::{self, Icon},
     io::{self, IoHandle},
@@ -234,6 +236,10 @@ pub struct Ui {
     pub shutdown_sent: bool,
     pub anim: UiAnim,
     pub layer_shell_mode: bool,
+    backdrop: Option<Arc<BackdropImage>>,
+    capture_started: bool,
+    surface_w: f32,
+    surface_h: f32,
     daemon_shutdown_complete: bool,
     quick_shutdown_complete: bool,
 }
@@ -270,6 +276,10 @@ impl Ui {
             shutdown_sent: false,
             anim,
             layer_shell_mode: false,
+            backdrop: None,
+            capture_started: false,
+            surface_w: 0.0,
+            surface_h: 0.0,
             daemon_shutdown_complete: false,
             quick_shutdown_complete: false,
         }
@@ -325,6 +335,7 @@ pub fn subscription(ui: &Ui) -> iced::Subscription<Message> {
         io::subscription(),
         iced::event::listen_with(mapper),
         iced::window::close_requests().map(|_| Message::RemoteClose),
+        iced::Subscription::run(crate::backdrop::backdrop_stream).map(Message::Backdrop),
     ];
     // On floating mode (`winit`), use iced's frame subscription only while animating.
     // On layer-shell mode, `layer_host` drives `AnimTick` directly on its refresh clock.
@@ -497,12 +508,29 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
         Message::RenderCaps(RenderCaps {
             is_gpu,
             blur_available,
+            surface_w,
+            surface_h,
         }) => {
             ui.anim.is_gpu = is_gpu;
             ui.anim.blur_available = is_gpu && blur_available;
+            ui.surface_w = surface_w;
+            ui.surface_h = surface_h;
+            if is_gpu && !ui.capture_started && surface_w > 1.0 && surface_h > 1.0 {
+                ui.capture_started = true;
+                crate::backdrop::spawn_surface_capture(
+                    surface_w,
+                    surface_h,
+                    crate::backdrop::SurfaceAnchor::RightFullHeight,
+                    "DECKPANEL_NO_CAPTURE",
+                );
+            }
             if !is_gpu {
                 ui.anim.entrance.snap_to(1.0);
             }
+            Task::none()
+        }
+        Message::Backdrop(image) => {
+            ui.backdrop = Some(image);
             Task::none()
         }
         Message::DebounceTick => {
@@ -1394,7 +1422,7 @@ fn section_header<'a>(label: &'a str) -> El<'a> {
     .into()
 }
 
-fn nav_rail(app: &App, tab_indicator_pos: f32) -> El<'_> {
+fn nav_rail(app: &App, tab_indicator_pos: f32, shader_active: bool) -> El<'_> {
     let fx = current_fx();
     let tab_buttons: Vec<El<'_>> = Tab::ALL
         .into_iter()
@@ -1527,15 +1555,25 @@ fn nav_rail(app: &App, tab_indicator_pos: f32) -> El<'_> {
     )
     .width(Length::Fill)
     .height(Length::Fill)
-    .style(theme::rail_inner_style(fx.blur_active));
+    .style(move |theme: &Theme| {
+        if shader_active {
+            theme::rail_inner_shader_style(theme)
+        } else {
+            theme::rail_inner_style(fx.blur_active)(theme)
+        }
+    });
 
-    let rail_layered: El<'_> = stack![
-        rail_inner,
-        PassiveOverlay::new(icons::glass_specular_rim(theme::RADIUS_RAIL)),
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into();
+    let rail_layered: El<'_> = if shader_active {
+        rail_inner.into()
+    } else {
+        stack![
+            rail_inner,
+            PassiveOverlay::new(icons::glass_specular_rim(theme::RADIUS_RAIL)),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    };
 
     container(rail_layered)
         .width(Length::Fixed(theme::RAIL_WIDTH))
@@ -3675,6 +3713,8 @@ fn blade_footer(app: &App) -> El<'_> {
 pub fn view(ui: &Ui) -> El<'_> {
     let fx = ui.anim.fx();
     VIEW_FX.with(|cell| cell.set(fx));
+    let shader_active = fx.is_gpu;
+    let glass_scene = build_glass_scene(ui, shader_active);
 
     let app = &ui.app;
     let s = app.lang.strings();
@@ -3849,15 +3889,25 @@ pub fn view(ui: &Ui) -> El<'_> {
     )
     .width(Length::Fill)
     .height(Length::Fill)
-    .style(theme::sheet_inner_style(fx.blur_active));
+    .style(move |theme: &Theme| {
+        if shader_active {
+            theme::sheet_inner_shader_style(theme)
+        } else {
+            theme::sheet_inner_style(fx.blur_active)(theme)
+        }
+    });
 
-    let sheet_layered: El<'_> = stack![
-        sheet_inner,
-        PassiveOverlay::new(icons::glass_specular_rim(theme::RADIUS_SHEET)),
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into();
+    let sheet_layered: El<'_> = if shader_active {
+        sheet_inner.into()
+    } else {
+        stack![
+            sheet_inner,
+            PassiveOverlay::new(icons::glass_specular_rim(theme::RADIUS_SHEET)),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    };
 
     let sheet = container(sheet_layered)
         .width(Length::Fill)
@@ -3865,7 +3915,7 @@ pub fn view(ui: &Ui) -> El<'_> {
         .height(Length::Fill)
         .style(theme::rim_style(theme::RADIUS_SHEET, fx.is_gpu));
 
-    let rail = nav_rail(app, ui.anim.tab_indicator.value);
+    let rail = nav_rail(app, ui.anim.tab_indicator.value, shader_active);
     VIEW_FX.with(|cell| cell.set(ViewFx::default()));
 
     let dock = row![rail, sheet]
@@ -3885,7 +3935,7 @@ pub fn view(ui: &Ui) -> El<'_> {
         Padding::ZERO
     };
 
-    container(dock)
+    let root: El<'_> = container(dock)
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(outer_pad)
@@ -3895,7 +3945,91 @@ pub fn view(ui: &Ui) -> El<'_> {
             text_color: Some(theme::TEXT_PRIMARY),
             ..container::Style::default()
         })
-        .into()
+        .into();
+
+    if shader_active {
+        stack![glass::glass_layer::<Message>(glass_scene), root]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        root
+    }
+}
+
+fn build_glass_scene(ui: &Ui, shader_active: bool) -> Arc<GlassScene> {
+    let w = if ui.surface_w > 1.0 {
+        ui.surface_w
+    } else {
+        theme::LAYER_SURFACE_WIDTH as f32
+    };
+    let h = if ui.surface_h > 1.0 {
+        ui.surface_h
+    } else {
+        720.0
+    };
+    let mut scene = GlassScene::new(w, h);
+    if !shader_active {
+        return Arc::new(scene);
+    }
+    scene.backdrop = ui.backdrop.clone();
+    let has_backdrop = scene.backdrop.is_some();
+    let blur_active = ui.anim.blur_available;
+
+    let regions = ui.blade_regions();
+    let (rail, sheet) = regions.rects(w.round().max(1.0) as u32, h.round().max(1.0) as u32);
+    let rail_f = |v: i32| v as f32;
+    let sheet_f = |v: i32| v as f32;
+
+    // Detached vertical navigation rail: tall clear smoked glass.
+    let rail_shape = GlassShape::new(
+        rail_f(rail.x),
+        rail_f(rail.y),
+        rail_f(rail.w).max(1.0),
+        rail_f(rail.h).max(1.0),
+        theme::RADIUS_RAIL,
+    )
+    .tint(15.0 / 255.0, 18.0 / 255.0, 26.0 / 255.0, if has_backdrop { 0.58 } else if blur_active { 0.57 } else { 0.86 })
+    .refract(if has_backdrop { 15.0 } else { 0.0 })
+    .dispersion(0.14)
+    .magnify(0.012)
+    .frost(if has_backdrop { 0.06 } else { 0.08 })
+    .blur(if has_backdrop { 1.6 } else { 0.35 }, 2.6)
+    .rim(if has_backdrop { 0.86 } else { 0.70 })
+    .top_refl(0.32)
+    .inner(if blur_active || has_backdrop { 0.28 } else { 0.20 })
+    .caustic(0.05)
+    .saturation(1.14)
+    .edge_clear(0.30)
+    .shadow(0.0, 22.0, 8.0)
+    .light(1.0);
+    scene.push(rail_shape);
+
+    // Main settings blade: the largest pane of glass.
+    let sheet_shape = GlassShape::new(
+        sheet_f(sheet.x),
+        sheet_f(sheet.y),
+        sheet_f(sheet.w).max(1.0),
+        sheet_f(sheet.h).max(1.0),
+        theme::RADIUS_SHEET,
+    )
+    .tint(12.0 / 255.0, 14.0 / 255.0, 20.0 / 255.0, if has_backdrop { 0.62 } else if blur_active { 0.60 } else { 0.88 })
+    .refract(if has_backdrop { 26.0 } else { 0.0 })
+    .dispersion(0.14)
+    .magnify(0.010)
+    .frost(if has_backdrop { 0.06 } else { 0.07 })
+    .blur(if has_backdrop { 1.8 } else { 0.35 }, 2.8)
+    .rim(if has_backdrop { 0.92 } else { 0.74 })
+    .top_refl(0.34)
+    .inner(if blur_active || has_backdrop { 0.30 } else { 0.22 })
+    .caustic(0.055)
+    .saturation(1.14)
+    .edge_clear(0.30)
+    .shadow(0.0, 22.0, 8.0)
+    .light(1.0);
+    scene.push(sheet_shape);
+
+    Arc::new(scene)
 }
 
 fn window_title(_ui: &Ui) -> String {
@@ -4135,6 +4269,8 @@ mod tests {
             Message::RenderCaps(RenderCaps {
                 is_gpu: false,
                 blur_available: true,
+                surface_w: 612.0,
+                surface_h: 720.0,
             }),
         );
         assert!(!ui.anim.is_gpu);
@@ -4184,7 +4320,7 @@ mod tests {
         for tab in Tab::ALL {
             let mut app = App::new();
             app.tab = tab;
-            let _rail = nav_rail(&app, tab_index(tab));
+            let _rail = nav_rail(&app, tab_index(tab), false);
         }
     }
 

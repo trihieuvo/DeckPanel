@@ -1,7 +1,9 @@
 mod anim;
+mod backdrop;
 mod cli;
 mod desktop;
 mod display;
+mod glass;
 mod i18n;
 mod icons;
 mod input;

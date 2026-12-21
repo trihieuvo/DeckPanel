@@ -695,6 +695,7 @@ where
     touch_tracker: TouchGestureTracker,
     is_gpu: bool,
     configured_layout_for_gpu: bool,
+    last_reported_size: Option<(u32, u32)>,
     init_failed: bool,
 }
 
@@ -742,18 +743,23 @@ where
                 .effects
                 .as_ref()
                 .is_some_and(WaylandEffects::blur_available);
-        if let Some(effects) = &mut self.effects
-            && (force || effects.last_reported_blur != Some(blur))
-        {
-            effects.last_reported_blur = Some(blur);
+        let logical = self.viewport.logical_size();
+        let size_key = (logical.width.round() as u32, logical.height.round() as u32);
+        let blur_changed = self
+            .effects
+            .as_ref()
+            .is_some_and(|e| e.last_reported_blur != Some(blur));
+        let size_changed = self.last_reported_size != Some(size_key);
+        if force || blur_changed || size_changed {
+            if let Some(effects) = &mut self.effects {
+                effects.last_reported_blur = Some(blur);
+            }
+            self.last_reported_size = Some(size_key);
             self.messages.push(crate::message::Message::RenderCaps(RenderCaps {
                 is_gpu: self.is_gpu,
                 blur_available: blur,
-            }));
-        } else if force {
-            self.messages.push(crate::message::Message::RenderCaps(RenderCaps {
-                is_gpu: self.is_gpu,
-                blur_available: blur,
+                surface_w: logical.width.max(1.0),
+                surface_h: logical.height.max(1.0),
             }));
         }
     }
@@ -867,6 +873,7 @@ where
             return;
         }
         let wl_surface = ls_win.get_wlsurface().clone();
+        let ls_wrapper = ls_win.gen_wrapper();
 
         if self.layer_id.is_none() {
             self.layer_id = Some(lid);
@@ -884,6 +891,8 @@ where
         }
 
         self.sync_viewport(width, height, scale, &wl_surface);
+        self.report_render_caps(false);
+        self.run_update(ev);
 
         let Some(comp) = self.compositor.as_mut() else {
             return;
@@ -892,9 +901,8 @@ where
             return;
         };
         if self.surface.is_none() {
-            let wrapper = ls_win.gen_wrapper();
             let physical = self.viewport.physical_size();
-            self.surface = Some(comp.create_surface(Arc::new(wrapper), physical.width, physical.height));
+            self.surface = Some(comp.create_surface(Arc::new(ls_wrapper), physical.width, physical.height));
             self.cached_surface_dims = Some((physical, self.viewport.scale_factor()));
         }
         let Some(surface) = self.surface.as_mut() else {
@@ -1562,6 +1570,7 @@ where
         touch_tracker: TouchGestureTracker::new(),
         is_gpu: prefers_gpu,
         configured_layout_for_gpu: prefers_gpu,
+        last_reported_size: None,
         init_failed: false,
     };
 
