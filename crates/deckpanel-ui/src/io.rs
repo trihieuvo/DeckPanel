@@ -819,6 +819,14 @@ impl WorkerState {
             } => self.call(|proxy| {
                 zbus::block_on(proxy.set_rgb(enabled, color, brightness, effect))
             }),
+            IoCommand::SetRgbBatteryLevels {
+                green_at,
+                blue_at,
+                yellow_at,
+            } => self.call(|proxy| {
+                zbus::block_on(proxy.set_rgb_battery_levels(green_at, blue_at, yellow_at))
+                    .map(|_| ())
+            }),
             IoCommand::SetFirmware(option, enabled) => self.call(|proxy| {
                 zbus::block_on(proxy.set_firmware_option(option.as_str(), enabled))
             }),

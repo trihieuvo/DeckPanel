@@ -25,8 +25,8 @@ DeckPanel is a fast, floating overlay panel designed for handheld gaming on Linu
   - **Quick:** 3-mode Controller switcher (`Xbox 360` / `Mouse + KB` / `Steam Deck`), Quick Actions (`Steam FPS (F10)` / `Virtual Keyboard` / `Screenshot`), Brightness, Volume (+ Mute), Wi-Fi, Bluetooth.
   - **Perf:** Power Presets (locked `Silent 10W`, `Performance 15W`, `Turbo 25W` + **Auto-Save** on `Custom` & user presets), TDP (`SPL / SPPT / FPPT`), Power Profile, CPU Boost, GPU Clock Lock, 8-point safety-enforced Fan Curve editor, Add/Delete custom presets, and Restore Defaults.
   - **Media:** Refresh Rate (`60 / 120 Hz`), VRR, built-in eDP Display Rotation (with 10-second confirmation & auto-revert), Panel Display target, Audio Output selector, Microphone mute.
-  - **RGB:** Direct `hidraw` joystick RGB ring control (`Static`, `Breathing`, `Rainbow`, and `Battery %` live indicator), preset colors, brightness.
-  - **Power:** Sleep / Reboot / Power Off (with double confirmation and `systemd` inhibitor awareness), Battery Charge Limit (`80% / 100%`), AC/Battery automatic preset switching.
+  - **RGB:** Direct `hidraw` joystick RGB ring control (`Static`, `Breathing`, `Rainbow`, and `Battery %` live indicator with 4 configurable color thresholds), preset colors, brightness.
+  - **Power:** Sleep / Reboot / Power Off (with double confirmation and `systemd` inhibitor awareness), Battery Charge Limit slider (`40–100%`), AC/Battery automatic preset switching (applied immediately, with retry and reconcile).
   - **System:** ASUS firmware toggles (`Boot sound`, `MCU power save`) and live hardware telemetry (`Power`, `Temp`, `Battery`, `Dual Fan RPM`).
 - **Handheld-First Navigation**
   - Unified `← / →` immediate switching on non-destructive settings, `LB / RB` tab switching, smooth inertial touch scrolling with slider touch-guard, and a dynamic context-aware footer showing exact controls for the focused card.
@@ -63,7 +63,7 @@ On KDE Desktop with Steam running in the background, Steam normally claims Input
 Instead of modifying game configs or requiring MangoHud, `deckpaneld` exposes a persistent virtual keyboard (`/dev/uinput`) restricted strictly to allowed keys (`f10`, Polkit-gated). Pressing **FPS (F10)** closes DeckPanel, waits 150 ms for the compositor to restore focus to your game, and taps `F10` to toggle Steam's built-in performance overlay.
 
 ### Direct HIDRAW Joystick RGB Rings
-`deckpaneld` writes ASUS Aura packets (`0b05:1abe`, report `0x5A`) directly to `/dev/hidraw*` rather than kernel LED sysfs (which clamps channels and fails to illuminate rings on ROG Ally). Supports `Static`, `Breathing`, `Rainbow`, and `Battery %` (Green `> 50%`, Yellow `21–50%`, Red `≤ 20%`, refreshed every minute).
+`deckpaneld` writes ASUS Aura packets (`0b05:1abe`, report `0x5A`) directly to `/dev/hidraw*` rather than kernel LED sysfs (which clamps channels and fails to illuminate rings on ROG Ally). Supports `Static`, `Breathing`, `Rainbow`, and `Battery %` with four configurable bands (defaults: Green `≥ 75%`, Blue `50–74%`, Yellow `25–49%`, Red `< 25%`), refreshed every 10 seconds.
 
 
 ### Optical Liquid Glass Shader (`wgpu` WGSL)
@@ -225,11 +225,12 @@ deckpanelctl rgb on
 deckpanelctl rgb effect battery      # static | breathing | rainbow | battery
 deckpanelctl rgb color white         # named color or RRGGBB hex
 deckpanelctl rgb brightness 60
+deckpanelctl rgb levels 75 50 25     # battery bands: green/blue/yellow thresholds
 deckpanelctl firmware boot-sound off
 deckpanelctl firmware mcu-powersave on
 
 # Battery & AC policy
-deckpanelctl charge 80               # 40-100 (80 / 100 in UI)
+deckpanelctl charge 80               # 40-100 (slider in UI)
 deckpanelctl ac on Turbo Custom      # auto-switch preset on AC / Battery
 ```
 

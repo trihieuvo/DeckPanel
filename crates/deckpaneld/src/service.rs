@@ -10,8 +10,9 @@ use std::{
 };
 
 use deckpanel_core::{
-    AcPolicyConfig, CHARGE_LIMIT_RANGE, Config, FanConfig, FanMode, FirmwareOption, Preset, Profile,
-    RGB_DEFAULT_BRIGHTNESS, RgbConfig, RgbEffect, Sysfs, battery_color, Watts, enforce_fan_safety,
+    AcPolicyConfig, BatteryLevels, CHARGE_LIMIT_RANGE, Config, FanConfig, FanMode, FirmwareOption,
+    Preset, Profile, RGB_DEFAULT_BRIGHTNESS, RgbConfig, RgbEffect, Sysfs, Watts, battery_color,
+    enforce_fan_safety,
 };
 use deckpanel_ipc::{
     AcPolicyDto, FanStateDto, FirmwareStateDto, InhibitorDto, InputMode, InputModeDto, LimitDto,
@@ -304,9 +305,7 @@ impl Service {
         let _hardware = self.hardware.lock().await;
         let mut inner = self.inner.lock().await;
         if !self.sysfs.has_fan_curve() {
-            return Err(ServiceError::InvalidInput(
-                "Fan curve not supported".into(),
-            ));
+            return Err(ServiceError::InvalidInput("Fan curve not supported".into()));
         }
         let mut config = inner.config.clone();
         match mode.points(config.fan.custom) {
@@ -336,16 +335,14 @@ impl Service {
         points: Vec<(u8, u8)>,
     ) -> Result<Vec<(u8, u8)>, ServiceError> {
         self.authorize(sender).await?;
-        let points: [(u8, u8); 8] = points
-            .try_into()
-            .map_err(|_| ServiceError::InvalidInput("exactly 8 fan curve points are required".into()))?;
+        let points: [(u8, u8); 8] = points.try_into().map_err(|_| {
+            ServiceError::InvalidInput("exactly 8 fan curve points are required".into())
+        })?;
         let safe = enforce_fan_safety(points);
         let _hardware = self.hardware.lock().await;
         let mut inner = self.inner.lock().await;
         if !self.sysfs.has_fan_curve() {
-            return Err(ServiceError::InvalidInput(
-                "Fan curve not supported".into(),
-            ));
+            return Err(ServiceError::InvalidInput("Fan curve not supported".into()));
         }
         self.sysfs.set_fan_curve(safe).map_err(io_error)?;
         let mut config = inner.config.clone();
@@ -420,38 +417,59 @@ impl Service {
         battery_preset: &str,
     ) -> Result<(), ServiceError> {
         self.authorize(sender).await?;
-        let _hardware = self.hardware.lock().await;
-        let mut inner = self.inner.lock().await;
-        let mut config = inner.config.clone();
-        let parse = |name: &str| -> Result<Option<String>, ServiceError> {
-            let name = name.trim();
-            if name.is_empty() {
-                Ok(None)
-            } else if config.preset(name).is_some() {
-                Ok(Some(name.to_owned()))
-            } else {
-                Err(ServiceError::InvalidInput(format!(
-                    "unknown preset: {name}"
-                )))
+        {
+            let _hardware = self.hardware.lock().await;
+            let mut inner = self.inner.lock().await;
+            let mut config = inner.config.clone();
+            let parse = |name: &str| -> Result<Option<String>, ServiceError> {
+                let name = name.trim();
+                if name.is_empty() {
+                    Ok(None)
+                } else if config.preset(name).is_some() {
+                    Ok(Some(name.to_owned()))
+                } else {
+                    Err(ServiceError::InvalidInput(format!(
+                        "unknown preset: {name}"
+                    )))
+                }
+            };
+            let ac = parse(ac_preset)?;
+            let battery = parse(battery_preset)?;
+            config.ac_policy = AcPolicyConfig {
+                enabled,
+                ac_preset: ac,
+                battery_preset: battery,
+            };
+            config.save(&self.config_path).map_err(io_error)?;
+            inner.config = config;
+            // Turning the policy off/on or changing its presets must not reuse a
+            // source state handled by an earlier configuration.
+            inner.last_on_ac = None;
+        }
+        // Apply the selected preset to the current source right away instead of
+        // waiting for the next plug/unplug event.
+        if enabled && let Some(on_ac) = self.on_ac() {
+            if let Err(err) = self.on_power_source_changed(on_ac).await {
+                eprintln!("deckpaneld: applying AC policy preset failed: {err}");
             }
-        };
-        let ac = parse(ac_preset)?;
-        let battery = parse(battery_preset)?;
-        config.ac_policy = AcPolicyConfig {
-            enabled,
-            ac_preset: ac,
-            battery_preset: battery,
-        };
-        config.save(&self.config_path).map_err(io_error)?;
-        inner.config = config;
-        // Turning the policy off/on or changing its presets must not reuse a
-        // source state handled by an earlier configuration.
-        inner.last_on_ac = None;
+        }
         Ok(())
     }
 
     pub fn on_ac(&self) -> Option<bool> {
         self.sysfs.on_ac()
+    }
+
+    /// Reconciles the live power source with the AC policy. Safe to call
+    /// periodically as a fallback when a UPower signal was missed.
+    pub async fn reconcile_power_source(&self) -> Result<(), ServiceError> {
+        if self.is_resuming() {
+            return Ok(());
+        }
+        let Some(on_ac) = self.on_ac() else {
+            return Ok(());
+        };
+        self.on_power_source_changed(on_ac).await
     }
 
     pub async fn get_tuning_state(&self) -> Result<TuningStateDto, ServiceError> {
@@ -536,6 +554,9 @@ impl Service {
         let _hardware = self.hardware.lock().await;
         let inner = self.inner.lock().await;
         let configured = inner.config.rgb.clone().map(|rgb| rgb.sanitize());
+        let levels = configured
+            .as_ref()
+            .map_or_else(BatteryLevels::default, |rgb| rgb.battery_levels);
         let available = self.sysfs.rgb_supported();
         Ok(RgbStateDto {
             available,
@@ -545,6 +566,9 @@ impl Service {
                 .map_or(RGB_DEFAULT_BRIGHTNESS, |rgb| rgb.brightness),
             color: configured.as_ref().map_or(0xFF_FF_FF, |rgb| rgb.color),
             effect: configured.as_ref().map_or(0, |rgb| rgb.effect.to_u8()),
+            battery_green_at: levels.green_at,
+            battery_blue_at: levels.blue_at,
+            battery_yellow_at: levels.yellow_at,
         })
     }
 
@@ -557,9 +581,8 @@ impl Service {
         effect: u8,
     ) -> Result<(), ServiceError> {
         self.authorize(sender).await?;
-        let effect = RgbEffect::from_u8(effect).ok_or_else(|| {
-            ServiceError::InvalidInput(format!("invalid RGB effect: {effect}"))
-        })?;
+        let effect = RgbEffect::from_u8(effect)
+            .ok_or_else(|| ServiceError::InvalidInput(format!("invalid RGB effect: {effect}")))?;
         if !(1..=100).contains(&brightness) {
             return Err(ServiceError::InvalidInput(
                 "RGB brightness must be in 1..=100".into(),
@@ -570,15 +593,22 @@ impl Service {
             return Err(ServiceError::InvalidInput("RGB LED not supported".into()));
         }
         let mut inner = self.inner.lock().await;
+        let levels = inner
+            .config
+            .rgb
+            .as_ref()
+            .map_or_else(BatteryLevels::default, |rgb| rgb.battery_levels);
         let rgb = RgbConfig {
             enabled,
             color: color & 0x00FF_FFFF,
             brightness,
             effect,
+            battery_levels: levels,
         }
         .sanitize();
         self.sysfs.set_rgb(&rgb).map_err(io_error)?;
-        inner.rgb_battery_color = self.rgb_battery_color();
+        inner.rgb_battery_color =
+            battery_color(self.sysfs.telemetry().battery_percent, &rgb.battery_levels);
         let mut config = inner.config.clone();
         config.rgb = Some(rgb);
         config.save(&self.config_path).map_err(io_error)?;
@@ -586,8 +616,44 @@ impl Service {
         Ok(())
     }
 
-    fn rgb_battery_color(&self) -> u32 {
-        battery_color(self.sysfs.telemetry().battery_percent)
+    pub async fn set_rgb_battery_levels(
+        &self,
+        sender: &str,
+        green_at: u8,
+        blue_at: u8,
+        yellow_at: u8,
+    ) -> Result<(u8, u8, u8), ServiceError> {
+        self.authorize(sender).await?;
+        let levels = BatteryLevels {
+            green_at,
+            blue_at,
+            yellow_at,
+        }
+        .sanitize();
+        let _hardware = self.hardware.lock().await;
+        if !self.sysfs.rgb_supported() {
+            return Err(ServiceError::InvalidInput("RGB LED not supported".into()));
+        }
+        let mut inner = self.inner.lock().await;
+        let mut config = inner.config.clone();
+        let rgb = config.rgb.get_or_insert_with(|| RgbConfig {
+            enabled: false,
+            ..RgbConfig::default()
+        });
+        rgb.battery_levels = levels;
+        let sanitized = rgb.clone().sanitize();
+        *rgb = sanitized.clone();
+        let send = sanitized.enabled && sanitized.effect == RgbEffect::Battery;
+        if send {
+            self.sysfs.set_rgb(&sanitized).map_err(io_error)?;
+            inner.rgb_battery_color = battery_color(
+                self.sysfs.telemetry().battery_percent,
+                &sanitized.battery_levels,
+            );
+        }
+        config.save(&self.config_path).map_err(io_error)?;
+        inner.config = config;
+        Ok((levels.green_at, levels.blue_at, levels.yellow_at))
     }
 
     /// Called periodically: recolors the rings when the battery effect is on and
@@ -601,7 +667,7 @@ impl Service {
         if !rgb.enabled || rgb.effect != RgbEffect::Battery || !self.sysfs.rgb_supported() {
             return Ok(());
         }
-        let color = self.rgb_battery_color();
+        let color = battery_color(self.sysfs.telemetry().battery_percent, &rgb.battery_levels);
         if inner.rgb_battery_color != color {
             self.sysfs.set_rgb(&rgb)?;
             inner.rgb_battery_color = color;
@@ -657,23 +723,32 @@ impl Service {
         if !inner.config.ac_policy.enabled || inner.last_on_ac == Some(on_ac) {
             return Ok(());
         }
-        inner.last_on_ac = Some(on_ac);
         let name = if on_ac {
             inner.config.ac_policy.ac_preset.clone()
         } else {
             inner.config.ac_policy.battery_preset.clone()
         };
         let Some(name) = name else {
+            inner.last_on_ac = Some(on_ac);
             return Ok(());
         };
         let Some(preset) = inner.config.preset(&name).cloned() else {
+            inner.last_on_ac = Some(on_ac);
             return Ok(());
         };
+        // Keep `last_on_ac` unchanged until the preset was actually applied so
+        // a transient PPD/sysfs failure is retried on the next event or reconcile.
         let applied = self.apply_preset_locked(&preset, &inner).await?;
-        inner.config.active = Some(preset.name);
+        inner.config.active = Some(preset.name.clone());
         inner.config.last_watts = Some(applied);
         inner.config.last_profile = Some(preset.profile);
         inner.config.save(&self.config_path).map_err(io_error)?;
+        inner.last_on_ac = Some(on_ac);
+        eprintln!(
+            "deckpaneld: AC policy applied preset '{}' ({})",
+            preset.name,
+            if on_ac { "AC" } else { "battery" }
+        );
         Ok(())
     }
 
@@ -927,7 +1002,10 @@ impl Service {
     }
 
     fn mouse_targets() -> Vec<String> {
-        MOUSE_TARGETS.iter().map(|name| (*name).to_owned()).collect()
+        MOUSE_TARGETS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect()
     }
 
     fn gamepad_targets() -> Vec<String> {
@@ -981,27 +1059,16 @@ impl Service {
             let _ = std::fs::remove_file(self.saved_state_path());
             // Roll back anything that may have changed.
             let mut rollback_errors = Vec::new();
-            if let Err(err) = self
-                .input_mode
-                .load_profile_path(&saved.profile_path)
-                .await
-            {
+            if let Err(err) = self.input_mode.load_profile_path(&saved.profile_path).await {
                 rollback_errors.push(format!("previous profile: {err}"));
             }
-            if let Err(err) = self
-                .input_mode
-                .set_target_devices(&saved.target_ids)
-                .await
-            {
+            if let Err(err) = self.input_mode.set_target_devices(&saved.target_ids).await {
                 rollback_errors.push(format!("previous targets: {err}"));
             }
             return Err(if rollback_errors.is_empty() {
                 error
             } else {
-                format!(
-                    "{error}; rollback failed: {}",
-                    rollback_errors.join(", ")
-                )
+                format!("{error}; rollback failed: {}", rollback_errors.join(", "))
             });
         }
         Ok(saved)
@@ -1054,10 +1121,7 @@ impl Service {
             return Err(if rollback_errors.is_empty() {
                 error
             } else {
-                format!(
-                    "{error}; rollback failed: {}",
-                    rollback_errors.join(", ")
-                )
+                format!("{error}; rollback failed: {}", rollback_errors.join(", "))
             });
         }
         let _ = std::fs::remove_file(self.saved_state_path());
@@ -1067,10 +1131,7 @@ impl Service {
 
     /// Restores the remembered previous InputPlumber target/profile. If the
     /// restore fails halfway, mouse mode is reapplied and the error returned.
-    async fn restore_saved_input_mode_locked(
-        &self,
-        inner: &mut Inner,
-    ) -> Result<(), String> {
+    async fn restore_saved_input_mode_locked(&self, inner: &mut Inner) -> Result<(), String> {
         let Some(saved) = inner.input_mode.clone() else {
             return Ok(());
         };
@@ -1085,11 +1146,7 @@ impl Service {
         if let Err(err) = self.input_mode.load_profile_path(restore_profile).await {
             errors.push(format!("previous profile: {err}"));
         }
-        if let Err(err) = self
-            .input_mode
-            .set_target_devices(&saved.target_ids)
-            .await
-        {
+        if let Err(err) = self.input_mode.set_target_devices(&saved.target_ids).await {
             errors.push(format!("previous targets: {err}"));
         }
         if errors.is_empty() {
@@ -1145,11 +1202,7 @@ impl Service {
             None => Self::gamepad_targets(),
         };
         let mut errors = Vec::new();
-        if let Err(err) = self
-            .input_mode
-            .load_profile_path(profile)
-            .await
-        {
+        if let Err(err) = self.input_mode.load_profile_path(profile).await {
             errors.push(format!("default profile: {err}"));
         }
         if let Err(err) = self.input_mode.set_target_devices(&targets).await {
@@ -1165,9 +1218,8 @@ impl Service {
 
     pub async fn set_input_mode(&self, sender: &str, mode: &str) -> Result<(), ServiceError> {
         self.authorize(sender).await?;
-        let target_mode = InputMode::parse(mode).ok_or_else(|| {
-            ServiceError::InvalidInput(format!("invalid input mode: {mode}"))
-        })?;
+        let target_mode = InputMode::parse(mode)
+            .ok_or_else(|| ServiceError::InvalidInput(format!("invalid input mode: {mode}")))?;
         let has_agent = !self.owners.lock().await.hotkey.is_empty();
         if target_mode == InputMode::Mouse && !has_agent {
             return Err(ServiceError::Failed(
@@ -1576,9 +1628,7 @@ impl Service {
         let (fan_result, input_result) = input_result;
         // Only reset the OD table when the GPU is actually in manual mode;
         // writing r/c while "auto" returns EINVAL on real amdgpu.
-        let gpu_result = if self.sysfs.gpu_supported()
-            && self.sysfs.gpu_manual().unwrap_or(false)
-        {
+        let gpu_result = if self.sysfs.gpu_supported() && self.sysfs.gpu_manual().unwrap_or(false) {
             self.sysfs.gpu_set_auto()
         } else {
             Ok(())
@@ -1683,7 +1733,11 @@ mod tests {
             write_file(root, &format!("{dir}/current_value"), "1\n");
         }
         let hid = "class/hidraw/hidraw2/device";
-        write_file(root, &format!("{hid}/uevent"), "HID_ID=0003:00000B05:00001ABE\n");
+        write_file(
+            root,
+            &format!("{hid}/uevent"),
+            "HID_ID=0003:00000B05:00001ABE\n",
+        );
         fs::create_dir_all(root.join(hid)).unwrap();
         fs::write(root.join(hid).join("report_descriptor"), [0x85, 0x5A]).unwrap();
         write_file(root, "dev/hidraw2", "");
@@ -1817,7 +1871,10 @@ mod tests {
             })
         }
 
-        fn set_target_devices<'a>(&'a self, devices: &'a [String]) -> BoxFuture<'a, io::Result<()>> {
+        fn set_target_devices<'a>(
+            &'a self,
+            devices: &'a [String],
+        ) -> BoxFuture<'a, io::Result<()>> {
             let calls = self.calls.clone();
             let state = self.state.clone();
             let fail_target = self.fail_target.clone();
@@ -2957,17 +3014,21 @@ mod tests {
             },
         ))
         .unwrap();
-        zbus::block_on(service.set_ac_policy(":1.1", true, "Test", "OnBattery")).unwrap();
         write_file(env._dir.path(), "class/power_supply/AC0/online", "1\n");
-        zbus::block_on(service.on_power_source_changed(true)).unwrap();
-        assert_eq!(env.profile_calls.lock().unwrap().len(), 1);
-
-        // Disable then re-enable with a changed preset; same live source must
-        // apply again because the old last_on_ac was cleared.
-        zbus::block_on(service.set_ac_policy(":1.1", false, "Test", "OnBattery")).unwrap();
-        zbus::block_on(service.set_ac_policy(":1.1", true, "OnBattery", "Test")).unwrap();
+        zbus::block_on(service.set_ac_policy(":1.1", true, "Test", "OnBattery")).unwrap();
+        assert_eq!(
+            env.profile_calls.lock().unwrap().as_slice(),
+            [Profile::Balanced]
+        );
         env.profile_calls.lock().unwrap().clear();
         zbus::block_on(service.on_power_source_changed(true)).unwrap();
+        assert!(env.profile_calls.lock().unwrap().is_empty());
+
+        // Disable then re-enable with a changed preset; the live source must
+        // apply immediately because the old last_on_ac was cleared.
+        zbus::block_on(service.set_ac_policy(":1.1", false, "Test", "OnBattery")).unwrap();
+        env.profile_calls.lock().unwrap().clear();
+        zbus::block_on(service.set_ac_policy(":1.1", true, "OnBattery", "Test")).unwrap();
         assert_eq!(
             env.profile_calls.lock().unwrap().as_slice(),
             [Profile::LowPower]
@@ -3115,6 +3176,7 @@ mod tests {
                 color: 0xFF_00_00,
                 brightness: 100,
                 effect: RgbEffect::Static,
+                ..RgbConfig::default()
             })
         );
 
@@ -3149,9 +3211,16 @@ mod tests {
         zbus::block_on(service.set_rgb(":1.1", true, 0x00_00_FF, 100, 3)).unwrap();
         assert_eq!(sent_color(&env), (3, [0, 255, 0]));
         fs::write(&device, "").unwrap();
-        fs::write(&capacity, "60\n").unwrap();
+        // Still in the green band (default green >= 75).
+        fs::write(&capacity, "76\n").unwrap();
         zbus::block_on(service.refresh_battery_rgb()).unwrap();
         assert!(fs::read(&device).unwrap().is_empty());
+
+        // Blue band (default blue >= 50).
+        fs::write(&capacity, "60\n").unwrap();
+        zbus::block_on(service.refresh_battery_rgb()).unwrap();
+        assert_eq!(sent_color(&env), (3, [0, 0, 255]));
+        fs::write(&device, "").unwrap();
 
         fs::write(&capacity, "15\n").unwrap();
         zbus::block_on(service.refresh_battery_rgb()).unwrap();
@@ -3161,10 +3230,77 @@ mod tests {
     }
 
     #[test]
+    fn rgb_battery_levels_are_saved_sanitized_and_applied() {
+        let env = Env::new();
+        let capacity = env._dir.path().join("class/power_supply/BAT0/capacity");
+        fs::create_dir_all(capacity.parent().unwrap()).unwrap();
+        fs::write(&capacity, "80\n").unwrap();
+        let service = env.service();
+        let device = env._dir.path().join("dev/hidraw2");
+
+        zbus::block_on(service.set_rgb(":1.1", true, 0x00_00_FF, 100, 3)).unwrap();
+        assert_eq!(sent_color(&env), (3, [0, 255, 0]));
+        let state = zbus::block_on(service.get_rgb_state()).unwrap();
+        assert_eq!(
+            (
+                state.battery_green_at,
+                state.battery_blue_at,
+                state.battery_yellow_at
+            ),
+            (75, 50, 25)
+        );
+
+        // Custom thresholds recolor immediately when the effect is active.
+        fs::write(&device, "").unwrap();
+        let applied = zbus::block_on(service.set_rgb_battery_levels(":1.1", 90, 70, 40)).unwrap();
+        assert_eq!(applied, (90, 70, 40));
+        assert_eq!(sent_color(&env), (3, [0, 0, 255]));
+
+        // Invalid ordering is sanitized to a valid strict descending order.
+        let applied = zbus::block_on(service.set_rgb_battery_levels(":1.1", 10, 200, 0)).unwrap();
+        assert_eq!(applied, (100, 99, 1));
+        let saved = Config::load(&env.config_path).unwrap().rgb.unwrap();
+        assert_eq!(
+            saved.battery_levels,
+            BatteryLevels {
+                green_at: 100,
+                blue_at: 99,
+                yellow_at: 1,
+            }
+        );
+
+        // Changing color/effect keeps the saved thresholds.
+        zbus::block_on(service.set_rgb(":1.1", true, 0xFF_00_00, 50, 0)).unwrap();
+        assert_eq!(
+            Config::load(&env.config_path)
+                .unwrap()
+                .rgb
+                .unwrap()
+                .battery_levels,
+            BatteryLevels {
+                green_at: 100,
+                blue_at: 99,
+                yellow_at: 1,
+            }
+        );
+
+        let mut env2 = Env::new();
+        env2.allow = false;
+        assert_eq!(
+            zbus::block_on(env2.service().set_rgb_battery_levels(":1.9", 75, 50, 25)).unwrap_err(),
+            ServiceError::Denied
+        );
+    }
+
+    #[test]
     fn restore_all_never_touches_rgb_when_never_configured() {
         let env = Env::new();
         zbus::block_on(env.service().restore_all()).unwrap();
-        assert!(fs::read(env._dir.path().join("dev/hidraw2")).unwrap().is_empty());
+        assert!(
+            fs::read(env._dir.path().join("dev/hidraw2"))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3224,7 +3360,10 @@ mod tests {
                 .trim(),
             "0"
         );
-        assert!(!env.config_path.exists(), "firmware choices must not be saved");
+        assert!(
+            !env.config_path.exists(),
+            "firmware choices must not be saved"
+        );
 
         // restore_all must not touch firmware options either.
         fs::write(base.join("boot_sound/current_value"), "1\n").unwrap();
@@ -3322,7 +3461,10 @@ mod tests {
             zbus::block_on(service.get_input_mode()).unwrap().mode,
             "mouse"
         );
-        assert!(!env.config_path.exists(), "input mode must not be persisted");
+        assert!(
+            !env.config_path.exists(),
+            "input mode must not be persisted"
+        );
 
         // Switching to deck explicitly loads DeckPanel's gamepad profile and deck-uhid.
         let gamepad_path = env.gamepad_profile_path().to_string_lossy().into_owned();
@@ -3437,7 +3579,10 @@ mod tests {
         drop(first); // crash: no shutdown
 
         zbus::block_on(env.service().reset_input_mode_on_startup()).unwrap();
-        assert_eq!(env.input_mode_state.lock().unwrap().target_ids, ["deck-uhid"]);
+        assert_eq!(
+            env.input_mode_state.lock().unwrap().target_ids,
+            ["deck-uhid"]
+        );
         assert!(!env.custom_profile_path().with_extension("saved").exists());
     }
 
@@ -3466,10 +3611,7 @@ mod tests {
         assert!(matches!(err, ServiceError::Failed(_)));
         let gamepad_path = env.gamepad_profile_path().to_string_lossy().into_owned();
         assert_eq!(
-            env.input_mode_state
-                .lock()
-                .unwrap()
-                .profile_path,
+            env.input_mode_state.lock().unwrap().profile_path,
             gamepad_path
         );
         assert_eq!(
@@ -3555,10 +3697,7 @@ mod tests {
         let env = Env::new();
         let custom_path = env.custom_profile_path().to_string_lossy().into_owned();
         *env.input_mode_state.lock().unwrap() = InputModeSnapshot {
-            target_ids: vec![
-                "mouse".into(),
-                "keyboard".into(),
-            ],
+            target_ids: vec!["mouse".into(), "keyboard".into()],
             profile_path: custom_path,
         };
         let service = env.service();
@@ -3591,10 +3730,7 @@ mod tests {
         );
         assert_eq!(
             env.input_mode_state.lock().unwrap().target_ids,
-            vec![
-                "mouse".to_owned(),
-                "keyboard".to_owned(),
-            ]
+            vec!["mouse".to_owned(), "keyboard".to_owned(),]
         );
         assert_eq!(
             zbus::block_on(service.get_input_mode()).unwrap().mode,
@@ -3616,7 +3752,10 @@ mod tests {
         let env = Env::new();
         let service = env.service();
         zbus::block_on(service.send_key(":1.1", "f10")).unwrap();
-        assert_eq!(env.key_taps.lock().unwrap().as_slice(), [crate::uinput::KEY_F10]);
+        assert_eq!(
+            env.key_taps.lock().unwrap().as_slice(),
+            [crate::uinput::KEY_F10]
+        );
 
         assert!(matches!(
             zbus::block_on(service.send_key(":1.1", "enter")),

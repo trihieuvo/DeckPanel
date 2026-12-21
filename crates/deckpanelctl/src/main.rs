@@ -4,11 +4,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use deckpanel_core::{
-    CHARGE_LIMIT_RANGE, FAN_TEMPS, FanMode, FirmwareOption, Profile, Sysfs, parse_rgb_preset, RgbEffect,
+    CHARGE_LIMIT_RANGE, FAN_TEMPS, FanMode, FirmwareOption, Profile, RgbEffect, Sysfs,
+    parse_rgb_preset,
 };
 use deckpanel_ipc::{
-    AcPolicyDto, DaemonProxy, FanStateDto, FirmwareStateDto, InputModeDto, PresetDto,
-    RgbStateDto, State, TuningStateDto,
+    AcPolicyDto, DaemonProxy, FanStateDto, FirmwareStateDto, InputModeDto, PresetDto, RgbStateDto,
+    State, TuningStateDto,
 };
 use zbus::Connection;
 
@@ -39,6 +40,7 @@ Commands:
   rgb color <name|RRGGBB>                         Set color (white, red, green, blue, purple, yellow; Vietnamese aliases supported)
   rgb effect <static|breathing|rainbow|battery>   Set effect (aliases: cycle, tinh, tho, cau-vong, pin)
   rgb brightness <1-100>                          Set RGB brightness (%)
+  rgb levels [green blue yellow]                  Show/set battery % color thresholds
   firmware                                        Show firmware toggles
   firmware <boot-sound|mcu-powersave> <on|off>    Enable/disable firmware option
   input-mode                                      Show controller mode (gamepad / mouse / deck)
@@ -97,6 +99,7 @@ enum RgbCommand {
     Color(u32),
     Effect(RgbEffect),
     Brightness(u8),
+    Levels(Option<(u8, u8, u8)>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,9 +133,8 @@ fn parse_u32(s: &str, what: &str) -> Result<u32, String> {
 }
 
 fn parse_profile(s: &str) -> Result<Profile, String> {
-    s.parse::<Profile>().map_err(|_| {
-        format!("invalid profile: {s} (use low-power, balanced, or performance)")
-    })
+    s.parse::<Profile>()
+        .map_err(|_| format!("invalid profile: {s} (use low-power, balanced, or performance)"))
 }
 
 fn parse_charge(s: &str) -> Result<u8, String> {
@@ -273,7 +275,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 Some("curve") => FanCommand::Curve(parse_fan_curve(&rest[2..])?),
                 Some(_) => {
                     return Err(
-                        "usage: fan [auto|quiet|cool|custom|curve <p1> ... <p8>]".to_owned(),
+                        "usage: fan [auto|quiet|cool|custom|curve <p1> ... <p8>]".to_owned()
                     );
                 }
             };
@@ -338,8 +340,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                         .ok_or_else(|| format!("invalid RGB effect: {value}"))?,
                 ),
                 [_, sub, value] if sub == "color" => RgbCommand::Color(
-                    parse_rgb_preset(value)
-                        .ok_or_else(|| format!("invalid RGB color: {value}"))?,
+                    parse_rgb_preset(value).ok_or_else(|| format!("invalid RGB color: {value}"))?,
                 ),
                 [_, sub, value] if sub == "brightness" => {
                     let percent = value.parse::<u8>().map_err(|_| {
@@ -350,9 +351,28 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                     }
                     RgbCommand::Brightness(percent)
                 }
+                [_, sub] if sub == "levels" => RgbCommand::Levels(None),
+                [_, sub, green, blue, yellow] if sub == "levels" => {
+                    let parse = |value: &str, name: &str| -> Result<u8, String> {
+                        let percent = value.parse::<u8>().map_err(|_| {
+                            format!("RGB {name} threshold must be an integer in 1..=100: {value}")
+                        })?;
+                        if !(1..=100).contains(&percent) {
+                            return Err(format!(
+                                "RGB {name} threshold must be in 1..=100: {value}"
+                            ));
+                        }
+                        Ok(percent)
+                    };
+                    RgbCommand::Levels(Some((
+                        parse(green, "green")?,
+                        parse(blue, "blue")?,
+                        parse(yellow, "yellow")?,
+                    )))
+                }
                 _ => {
                     return Err(
-                        "usage: rgb [on|off|color <name|RRGGBB>|effect <static|breathing|rainbow|battery>|brightness <1-100>]".to_owned(),
+                        "usage: rgb [on|off|color <name|RRGGBB>|effect <static|breathing|rainbow|battery>|brightness <1-100>|levels [green blue yellow]]".to_owned(),
                     );
                 }
             };
@@ -370,7 +390,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                         "off" => false,
                         _ => {
                             return Err(
-                                "usage: firmware [boot-sound|mcu-powersave on|off]".to_owned(),
+                                "usage: firmware [boot-sound|mcu-powersave on|off]".to_owned()
                             );
                         }
                     };
@@ -421,8 +441,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 "save" => {
                     if rest.len() != 7 {
                         return Err(
-                            "usage: preset save <name> <spl> <sppt> <fppt> <profile>"
-                                .to_owned(),
+                            "usage: preset save <name> <spl> <sppt> <fppt> <profile>".to_owned()
                         );
                     }
                     PresetCommand::Save {
@@ -533,11 +552,7 @@ fn print_fan_state(state: &FanStateDto) {
 }
 
 fn preset_or_default(name: &str) -> &str {
-    if name.is_empty() {
-        "unchanged"
-    } else {
-        name
-    }
+    if name.is_empty() { "unchanged" } else { name }
 }
 
 fn print_cpu_boost(state: &TuningStateDto) {
@@ -578,6 +593,13 @@ fn print_rgb_state(state: &RgbStateDto) {
         _ => "static",
     };
     println!("RGB effect: {effect}");
+    println!(
+        "RGB battery levels: green >= {}%, blue >= {}%, yellow >= {}% (red < {}%)",
+        state.battery_green_at,
+        state.battery_blue_at,
+        state.battery_yellow_at,
+        state.battery_yellow_at
+    );
 }
 
 fn print_firmware_state(state: &FirmwareStateDto) {
@@ -615,10 +637,7 @@ fn print_input_mode(mode: &InputModeDto) {
 fn print_ac_policy(policy: &AcPolicyDto) {
     println!("AC policy: {}", if policy.enabled { "on" } else { "off" });
     println!("On AC: {}", preset_or_default(&policy.ac_preset));
-    println!(
-        "On battery: {}",
-        preset_or_default(&policy.battery_preset)
-    );
+    println!("On battery: {}", preset_or_default(&policy.battery_preset));
     let source = match policy.on_ac {
         1 => "AC power",
         0 => "battery",
@@ -633,12 +652,9 @@ fn run_status_direct(cli: &Cli) -> Result<(), String> {
             .clone()
             .unwrap_or_else(|| PathBuf::from("/sys")),
     );
-    let limits = sysfs.power_limits().map_err(|e| {
-        format!(
-            "failed to read power limits from sysfs: {}",
-            one_line(e)
-        )
-    })?;
+    let limits = sysfs
+        .power_limits()
+        .map_err(|e| format!("failed to read power limits from sysfs: {}", one_line(e)))?;
     let profile = sysfs
         .profile()
         .map_err(|e| format!("failed to read profile from sysfs: {}", one_line(e)))?;
@@ -860,6 +876,28 @@ async fn run(cli: &Cli) -> Result<(), String> {
                     .await
                     .map_err(|e| format!("failed to set RGB brightness: {}", one_line(e)))?;
                 println!("RGB brightness: {percent}%");
+            }
+            RgbCommand::Levels(None) => {
+                let state = proxy
+                    .get_rgb_state()
+                    .await
+                    .map_err(|e| format!("failed to read RGB state: {}", one_line(e)))?;
+                println!(
+                    "RGB battery levels: green >= {}%, blue >= {}%, yellow >= {}% (red < {}%)",
+                    state.battery_green_at,
+                    state.battery_blue_at,
+                    state.battery_yellow_at,
+                    state.battery_yellow_at
+                );
+            }
+            RgbCommand::Levels(Some((green, blue, yellow))) => {
+                let (green, blue, yellow) = proxy
+                    .set_rgb_battery_levels(*green, *blue, *yellow)
+                    .await
+                    .map_err(|e| format!("failed to set RGB battery levels: {}", one_line(e)))?;
+                println!(
+                    "RGB battery levels: green >= {green}%, blue >= {blue}%, yellow >= {yellow}% (red < {yellow}%)"
+                );
             }
         },
         Command::Firmware(change) => match change {
@@ -1158,6 +1196,14 @@ mod tests {
             Command::Rgb(RgbCommand::Brightness(75))
         );
         assert_eq!(
+            ok(&["rgb", "levels"]).command,
+            Command::Rgb(RgbCommand::Levels(None))
+        );
+        assert_eq!(
+            ok(&["rgb", "levels", "75", "50", "25"]).command,
+            Command::Rgb(RgbCommand::Levels(Some((75, 50, 25))))
+        );
+        assert_eq!(
             ok(&["rgb", "effect", "pin"]).command,
             Command::Rgb(RgbCommand::Effect(RgbEffect::Battery))
         );
@@ -1182,6 +1228,8 @@ mod tests {
         assert!(parse(&["rgb", "color", "nope"]).is_err());
         assert!(parse(&["rgb", "brightness", "0"]).is_err());
         assert!(parse(&["rgb", "brightness", "101"]).is_err());
+        assert!(parse(&["rgb", "levels", "75", "50"]).is_err());
+        assert!(parse(&["rgb", "levels", "0", "50", "25"]).is_err());
         assert!(parse(&["rgb", "on", "extra"]).is_err());
     }
 
@@ -1273,8 +1321,19 @@ mod tests {
         assert!(parse(&["fan", "turbo"]).is_err());
         assert!(parse(&["fan", "curve", "10"]).is_err());
         assert!(parse(&["fan", "curve", "1", "2", "3", "4", "5", "6", "7", "101"]).is_err());
-        assert!(parse(&["fan", "curve", "9", "10", "20", "30", "40", "50", "60", "80"]).is_err());
-        assert!(parse(&["fan", "curve", "40:9", "45:10", "55:20", "65:30", "75:40", "80:50", "85:60", "90:80"]).is_err());
+        assert!(
+            parse(&[
+                "fan", "curve", "9", "10", "20", "30", "40", "50", "60", "80"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "fan", "curve", "40:9", "45:10", "55:20", "65:30", "75:40", "80:50", "85:60",
+                "90:80"
+            ])
+            .is_err()
+        );
         assert!(parse(&["ac", "maybe"]).is_err());
         assert!(parse(&["preset"]).is_err());
         assert!(parse(&["preset", "save", "X", "1", "2", "3"]).is_err());

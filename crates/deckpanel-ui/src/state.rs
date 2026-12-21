@@ -4,13 +4,13 @@
 use std::time::{Duration, Instant};
 
 use deckpanel_core::{
-    BatteryReading, BatteryStatus, FanMode, FirmwareOption, PowerLimit, Profile,
-    RGB_PRESET_COLORS, RgbEffect, Telemetry, Watts, default_fan_custom_points, enforce_fan_safety,
-    fan_safety_floor, is_builtin_preset, valid_battery_time_secs,
+    BatteryLevels, BatteryReading, BatteryStatus, CHARGE_LIMIT_RANGE, FanMode, FirmwareOption,
+    PowerLimit, Profile, RGB_PRESET_COLORS, RgbEffect, Telemetry, Watts, default_fan_custom_points,
+    enforce_fan_safety, fan_safety_floor, is_builtin_preset, valid_battery_time_secs,
 };
 use deckpanel_ipc::{
-    AcPolicyDto, FanStateDto, FirmwareStateDto, InhibitorDto, InputMode, InputModeDto,
-    PowerAction, PresetDto, RgbStateDto, State as DaemonState, TuningStateDto, is_update_inhibitor,
+    AcPolicyDto, FanStateDto, FirmwareStateDto, InhibitorDto, InputMode, InputModeDto, PowerAction,
+    PresetDto, RgbStateDto, State as DaemonState, TuningStateDto, is_update_inhibitor,
 };
 
 use crate::{
@@ -25,7 +25,10 @@ use crate::{
 
 pub const DEBOUNCE: Duration = Duration::from_millis(500);
 pub const MAX_PRESETS: usize = 8;
-pub const CHARGE_OPTIONS: [u8; 2] = [80, 100];
+pub const CHARGE_STEP: u8 = 5;
+/// How long the UI keeps refreshing daemon state after the power source flips,
+/// covering the daemon's AC debounce and profile settle window.
+pub const AC_SYNC_WINDOW: Duration = Duration::from_secs(3);
 /// Taps within this window after the inhibitor list arrives are ignored.
 pub const POWER_FIRST_PRESS_IGNORE: Duration = Duration::from_millis(400);
 /// A power confirmation expires after this long once its inhibitor list arrives.
@@ -56,6 +59,11 @@ pub enum IoCommand {
         color: u32,
         brightness: u8,
         effect: u8,
+    },
+    SetRgbBatteryLevels {
+        green_at: u8,
+        blue_at: u8,
+        yellow_at: u8,
     },
     SetFirmware(FirmwareOption, bool),
     SetInputMode(InputMode),
@@ -176,6 +184,9 @@ pub enum UiAction {
     SetRgbColor(u32),
     SetRgbEffect(u8),
     SetRgbBrightness(u8),
+    SetRgbBatteryGreen(u8),
+    SetRgbBatteryBlue(u8),
+    SetRgbBatteryYellow(u8),
     SetBootSound(bool),
     SetMcuPowersave(bool),
     SetInputMode(InputMode),
@@ -216,6 +227,9 @@ pub enum Row {
     RgbEffect,
     RgbColor,
     RgbBrightness,
+    RgbBatteryGreen,
+    RgbBatteryBlue,
+    RgbBatteryYellow,
     BootSound,
     McuPowersave,
     Charge,
@@ -268,6 +282,20 @@ struct PendingRgb {
     color: u32,
     brightness: u8,
     effect: u8,
+    deadline: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct PendingRgbLevels {
+    green_at: u8,
+    blue_at: u8,
+    yellow_at: u8,
+    deadline: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct PendingCharge {
+    percent: u8,
     deadline: Instant,
 }
 
@@ -369,7 +397,13 @@ pub struct App {
     pub rgb_color: u32,
     pub rgb_effect: u8,
     pub rgb_brightness: u8,
+    pub rgb_battery_green: u8,
+    pub rgb_battery_blue: u8,
+    pub rgb_battery_yellow: u8,
     pending_rgb: Option<PendingRgb>,
+    pending_rgb_levels: Option<PendingRgbLevels>,
+    pending_charge: Option<PendingCharge>,
+    ac_sync_until: Option<Instant>,
     pub boot_sound_supported: bool,
     pub boot_sound: bool,
     pub mcu_powersave_supported: bool,
@@ -468,7 +502,13 @@ impl App {
             rgb_color: 0xFF_FF_FF,
             rgb_effect: 0,
             rgb_brightness: 50,
+            rgb_battery_green: BatteryLevels::default().green_at,
+            rgb_battery_blue: BatteryLevels::default().blue_at,
+            rgb_battery_yellow: BatteryLevels::default().yellow_at,
             pending_rgb: None,
+            pending_rgb_levels: None,
+            pending_charge: None,
+            ac_sync_until: None,
             boot_sound_supported: false,
             boot_sound: false,
             mcu_powersave_supported: false,
@@ -535,6 +575,12 @@ impl App {
                     // Rainbow and battery pick their own colors.
                     if self.rgb_effect_uses_color() {
                         rows.push(Row::RgbColor);
+                    } else if self.rgb_effect_is_battery() {
+                        rows.extend([
+                            Row::RgbBatteryGreen,
+                            Row::RgbBatteryBlue,
+                            Row::RgbBatteryYellow,
+                        ]);
                     }
                     rows.push(Row::RgbBrightness);
                 }
@@ -577,11 +623,14 @@ impl App {
                 Row::CpuBoost | Row::BootSound | Row::McuPowersave => 72.0,
                 Row::GpuClock => 108.0,
                 Row::GpuClockValue => 104.0,
-                Row::FanMode => 160.0, // 2x2 grid
-                Row::FanCurve => 296.0, // graph (74) + 4x2 grid (98) + head + slider (44)
+                Row::FanMode => 160.0,   // 2x2 grid
+                Row::FanCurve => 296.0,  // graph (74) + 4x2 grid (98) + head + slider (44)
                 Row::RgbEffect => 160.0, // 2x2 grid
-                Row::RgbColor => 160.0, // 3x2 grid
-                Row::RgbBrightness => 108.0,
+                Row::RgbColor => 160.0,  // 3x2 grid
+                Row::RgbBrightness
+                | Row::RgbBatteryGreen
+                | Row::RgbBatteryBlue
+                | Row::RgbBatteryYellow => 108.0,
                 Row::AcPolicy => 72.0,
                 Row::AcPreset | Row::BatteryPreset => 96.0,
                 Row::PresetActions => 64.0,
@@ -726,7 +775,9 @@ impl App {
         if let Ok(profile) = state.profile.parse::<Profile>() {
             self.profile = profile;
         }
-        self.charge_limit = state.charge_limit;
+        if self.pending_charge.is_none() {
+            self.charge_limit = state.charge_limit;
+        }
 
         if self.pending.is_none() {
             self.watts = Watts {
@@ -752,9 +803,30 @@ impl App {
         self.power_busy = false;
     }
 
-    pub fn apply_telemetry(&mut self, telemetry: Telemetry) {
+    pub fn apply_telemetry(&mut self, telemetry: Telemetry) -> bool {
+        let previous = self.telemetry.on_ac;
+        let ac_changed =
+            matches!((previous, telemetry.on_ac), (Some(old), Some(new)) if old != new);
+        if ac_changed {
+            self.ac_sync_until = Some(Instant::now() + AC_SYNC_WINDOW);
+        }
         self.telemetry = telemetry;
         self.telemetry_seen = true;
+        ac_changed
+    }
+
+    /// True while the UI should keep pulling daemon state after a power-source
+    /// change so the auto-switched preset/profile shows up even if the panel
+    /// stayed open during the plug/unplug.
+    pub fn wants_ac_state_refresh(&mut self, now: Instant) -> bool {
+        match self.ac_sync_until {
+            Some(deadline) if now < deadline => true,
+            Some(_) => {
+                self.ac_sync_until = None;
+                false
+            }
+            None => false,
+        }
     }
 
     pub fn apply_upower_battery(&mut self, reading: Option<BatteryReading>) {
@@ -885,12 +957,26 @@ impl App {
         self.rgb_available = state.available;
         if !state.available {
             self.pending_rgb = None;
+            self.pending_rgb_levels = None;
             self.rgb_enabled = false;
-        } else if self.pending_rgb.is_none() {
-            self.rgb_enabled = state.enabled;
-            self.rgb_color = state.color & 0x00FF_FFFF;
-            self.rgb_effect = state.effect;
-            self.rgb_brightness = state.brightness.clamp(1, 100);
+        } else {
+            if self.pending_rgb.is_none() {
+                self.rgb_enabled = state.enabled;
+                self.rgb_color = state.color & 0x00FF_FFFF;
+                self.rgb_effect = state.effect;
+                self.rgb_brightness = state.brightness.clamp(1, 100);
+            }
+            if self.pending_rgb_levels.is_none() {
+                let levels = BatteryLevels {
+                    green_at: state.battery_green_at,
+                    blue_at: state.battery_blue_at,
+                    yellow_at: state.battery_yellow_at,
+                }
+                .sanitize();
+                self.rgb_battery_green = levels.green_at;
+                self.rgb_battery_blue = levels.blue_at;
+                self.rgb_battery_yellow = levels.yellow_at;
+            }
         }
         let rows = self.row_list().len();
         if rows > 0 && self.selected_row >= rows {
@@ -1298,6 +1384,19 @@ impl App {
         RgbEffect::from_u8(self.rgb_effect).is_none_or(RgbEffect::uses_color)
     }
 
+    pub fn rgb_effect_is_battery(&self) -> bool {
+        RgbEffect::from_u8(self.rgb_effect) == Some(RgbEffect::Battery)
+    }
+
+    pub fn rgb_battery_levels(&self) -> BatteryLevels {
+        BatteryLevels {
+            green_at: self.rgb_battery_green,
+            blue_at: self.rgb_battery_blue,
+            yellow_at: self.rgb_battery_yellow,
+        }
+        .sanitize()
+    }
+
     fn clamp_selected_row(&mut self) {
         let rows = self.row_list().len();
         if rows > 0 && self.selected_row >= rows {
@@ -1380,6 +1479,49 @@ impl App {
         self.set_rgb_brightness(value as u8, now)
     }
 
+    fn set_rgb_battery_channel(&mut self, channel: u8, value: u8, now: Instant) -> Vec<IoCommand> {
+        if !self.require_rgb() {
+            return Vec::new();
+        }
+        let levels = self.rgb_battery_levels();
+        let (lo, hi) = match channel {
+            0 => (levels.blue_at + 1, 100),
+            1 => (levels.yellow_at + 1, levels.green_at - 1),
+            _ => (1, levels.blue_at - 1),
+        };
+        let value = value.clamp(lo, hi);
+        let mut next = levels;
+        match channel {
+            0 => next.green_at = value,
+            1 => next.blue_at = value,
+            _ => next.yellow_at = value,
+        }
+        let next = next.sanitize();
+        if next == levels && self.pending_rgb_levels.is_none() {
+            return Vec::new();
+        }
+        self.rgb_battery_green = next.green_at;
+        self.rgb_battery_blue = next.blue_at;
+        self.rgb_battery_yellow = next.yellow_at;
+        self.pending_rgb_levels = Some(PendingRgbLevels {
+            green_at: next.green_at,
+            blue_at: next.blue_at,
+            yellow_at: next.yellow_at,
+            deadline: now + DEBOUNCE,
+        });
+        Vec::new()
+    }
+
+    fn nudge_rgb_battery(&mut self, channel: u8, delta: i32, now: Instant) -> Vec<IoCommand> {
+        let current = match channel {
+            0 => self.rgb_battery_green,
+            1 => self.rgb_battery_blue,
+            _ => self.rgb_battery_yellow,
+        };
+        let next = (i32::from(current) + delta).clamp(1, 100) as u8;
+        self.set_rgb_battery_channel(channel, next, now)
+    }
+
     fn set_boot_sound(&mut self, enabled: bool) -> Vec<IoCommand> {
         if !self.daemon_online {
             self.warn(self.lang.strings().warn_daemon_offline);
@@ -1409,7 +1551,10 @@ impl App {
             return Vec::new();
         }
         self.mcu_powersave = enabled;
-        vec![IoCommand::SetFirmware(FirmwareOption::McuPowersave, enabled)]
+        vec![IoCommand::SetFirmware(
+            FirmwareOption::McuPowersave,
+            enabled,
+        )]
     }
 
     fn set_input_mode(&mut self, mode: InputMode) -> Vec<IoCommand> {
@@ -1619,8 +1764,7 @@ impl App {
     }
 
     pub fn display_busy(&self, now: Instant) -> bool {
-        self.display_busy_until
-            .is_some_and(|until| now < until)
+        self.display_busy_until.is_some_and(|until| now < until)
     }
 
     fn set_refresh_rate(&mut self, hz: u32, now: Instant) -> Vec<IoCommand> {
@@ -1636,7 +1780,11 @@ impl App {
     }
 
     fn toggle_refresh_rate(&mut self, now: Instant) -> Vec<IoCommand> {
-        let target = if self.display.is_current_hz(60) { 120 } else { 60 };
+        let target = if self.display.is_current_hz(60) {
+            120
+        } else {
+            60
+        };
         self.set_refresh_rate(target, now)
     }
 
@@ -1824,7 +1972,7 @@ impl App {
                 Vec::new()
             }
             UiAction::SetProfile(profile) => self.set_profile(profile),
-            UiAction::SetCharge(percent) => self.set_charge(percent),
+            UiAction::SetCharge(percent) => self.set_charge(percent, now),
             UiAction::AddPreset => self.add_preset(),
             UiAction::DeletePreset => self.delete_selected_preset(),
             UiAction::ResetDefaultPresets => self.reset_default_presets(),
@@ -1860,6 +2008,9 @@ impl App {
             UiAction::SetRgbColor(color) => self.set_rgb_color(color),
             UiAction::SetRgbEffect(effect) => self.set_rgb_effect(effect),
             UiAction::SetRgbBrightness(brightness) => self.set_rgb_brightness(brightness, now),
+            UiAction::SetRgbBatteryGreen(value) => self.set_rgb_battery_channel(0, value, now),
+            UiAction::SetRgbBatteryBlue(value) => self.set_rgb_battery_channel(1, value, now),
+            UiAction::SetRgbBatteryYellow(value) => self.set_rgb_battery_channel(2, value, now),
             UiAction::SetBootSound(enabled) => self.set_boot_sound(enabled),
             UiAction::SetMcuPowersave(enabled) => self.set_mcu_powersave(enabled),
             UiAction::SetInputMode(mode) => self.set_input_mode(mode),
@@ -2006,6 +2157,26 @@ impl App {
                 effect: pending.effect,
             });
         }
+        if self
+            .pending_rgb_levels
+            .as_ref()
+            .is_some_and(|pending| now >= pending.deadline)
+            && let Some(pending) = self.pending_rgb_levels.take()
+        {
+            commands.push(IoCommand::SetRgbBatteryLevels {
+                green_at: pending.green_at,
+                blue_at: pending.blue_at,
+                yellow_at: pending.yellow_at,
+            });
+        }
+        if self
+            .pending_charge
+            .as_ref()
+            .is_some_and(|pending| now >= pending.deadline)
+            && let Some(pending) = self.pending_charge.take()
+        {
+            commands.push(IoCommand::SetChargeLimit(pending.percent));
+        }
         commands
     }
 
@@ -2039,6 +2210,16 @@ impl App {
                 effect: pending.effect,
             });
         }
+        if let Some(pending) = self.pending_rgb_levels.take() {
+            commands.push(IoCommand::SetRgbBatteryLevels {
+                green_at: pending.green_at,
+                blue_at: pending.blue_at,
+                yellow_at: pending.yellow_at,
+            });
+        }
+        if let Some(pending) = self.pending_charge.take() {
+            commands.push(IoCommand::SetChargeLimit(pending.percent));
+        }
         commands
     }
 
@@ -2047,6 +2228,8 @@ impl App {
             || self.pending_fan.is_some()
             || self.pending_gpu.is_some()
             || self.pending_rgb.is_some()
+            || self.pending_rgb_levels.is_some()
+            || self.pending_charge.is_some()
     }
 
     fn set_profile(&mut self, profile: Profile) -> Vec<IoCommand> {
@@ -2079,8 +2262,8 @@ impl App {
         self.set_profile(next)
     }
 
-    fn set_charge(&mut self, percent: u8) -> Vec<IoCommand> {
-        if !CHARGE_OPTIONS.contains(&percent) {
+    fn set_charge(&mut self, percent: u8, now: Instant) -> Vec<IoCommand> {
+        if !CHARGE_LIMIT_RANGE.contains(&percent) {
             return Vec::new();
         }
         if !self.daemon_online {
@@ -2091,11 +2274,15 @@ impl App {
             self.warn(self.lang.strings().warn_charge_unsupported);
             return Vec::new();
         }
-        if self.charge_limit == percent {
+        if self.charge_limit == percent && self.pending_charge.is_none() {
             return Vec::new();
         }
         self.charge_limit = percent;
-        vec![IoCommand::SetChargeLimit(percent)]
+        self.pending_charge = Some(PendingCharge {
+            percent,
+            deadline: now + DEBOUNCE,
+        });
+        Vec::new()
     }
 
     fn next_preset_name(&self) -> String {
@@ -2340,13 +2527,25 @@ impl App {
                 }
             }
             Row::Charge => {
-                let percent = if delta < 0 { 80 } else { 100 };
-                self.set_charge(percent)
+                let step = if delta < 0 {
+                    -i32::from(CHARGE_STEP)
+                } else {
+                    i32::from(CHARGE_STEP)
+                };
+                let current = i32::from(self.charge_limit);
+                let next = (current + step).clamp(
+                    i32::from(*CHARGE_LIMIT_RANGE.start()),
+                    i32::from(*CHARGE_LIMIT_RANGE.end()),
+                ) as u8;
+                self.set_charge(next, now)
             }
             Row::Rgb => self.set_rgb_enabled(delta > 0),
             Row::RgbEffect => self.cycle_rgb_effect(delta),
             Row::RgbColor => self.cycle_rgb_color(delta),
             Row::RgbBrightness => self.nudge_rgb_brightness(delta * 5, now),
+            Row::RgbBatteryGreen => self.nudge_rgb_battery(0, delta * 5, now),
+            Row::RgbBatteryBlue => self.nudge_rgb_battery(1, delta * 5, now),
+            Row::RgbBatteryYellow => self.nudge_rgb_battery(2, delta * 5, now),
             Row::BootSound => self.set_boot_sound(delta > 0),
             Row::McuPowersave => self.set_mcu_powersave(delta > 0),
             Row::AcPolicy => self.set_ac_enabled(delta > 0),
@@ -2415,14 +2614,12 @@ impl App {
                 }
                 Vec::new()
             }
-            Row::Charge => {
-                let next = if self.charge_limit == 80 { 100 } else { 80 };
-                self.set_charge(next)
-            }
+            Row::Charge => Vec::new(),
             Row::Rgb => self.set_rgb_enabled(!self.rgb_enabled),
             Row::RgbEffect => self.cycle_rgb_effect(1),
             Row::RgbColor => self.cycle_rgb_color(1),
             Row::RgbBrightness => Vec::new(),
+            Row::RgbBatteryGreen | Row::RgbBatteryBlue | Row::RgbBatteryYellow => Vec::new(),
             Row::BootSound => self.set_boot_sound(!self.boot_sound),
             Row::McuPowersave => self.set_mcu_powersave(!self.mcu_powersave),
             Row::AcPolicy => self.set_ac_enabled(!self.ac_enabled),
@@ -2528,7 +2725,11 @@ mod tests {
             limits: vec![limit(15, 5, 30), limit(18, 6, 35), limit(25, 8, 45)],
             profile: "balanced".to_owned(),
             charge_limit: 80,
-            presets: vec![preset("Silent", 10), preset("Turbo", 25), preset("Custom", 18)],
+            presets: vec![
+                preset("Silent", 10),
+                preset("Turbo", 25),
+                preset("Custom", 18),
+            ],
             active_preset: "Custom".to_owned(),
         }
     }
@@ -2796,16 +2997,46 @@ mod tests {
     }
 
     #[test]
-    fn charge_limit_only_supports_80_and_100() {
+    fn charge_limit_slider_accepts_range_and_debounces() {
         let mut app = online();
         let now = Instant::now();
-        assert_eq!(
-            app.handle_ui(UiAction::SetCharge(100), now),
-            vec![IoCommand::SetChargeLimit(100)]
-        );
-        assert_eq!(app.charge_limit, 100);
-        assert!(app.handle_ui(UiAction::SetCharge(100), now).is_empty());
+        assert_eq!(app.charge_limit, 80);
+
+        // Any value inside 40..=100 is accepted and debounced.
         assert!(app.handle_ui(UiAction::SetCharge(70), now).is_empty());
+        assert_eq!(app.charge_limit, 70);
+        assert!(app.pending_debounce());
+        assert!(app.tick(now + Duration::from_millis(100)).is_empty());
+        // A refresh while pending keeps the optimistic value.
+        app.apply_daemon_state(DaemonState {
+            charge_limit: 80,
+            ..daemon_state()
+        });
+        assert_eq!(app.charge_limit, 70);
+        assert_eq!(
+            app.tick(now + DEBOUNCE),
+            vec![IoCommand::SetChargeLimit(70)]
+        );
+        assert!(!app.pending_debounce());
+
+        // Dragging updates the pending value; only the last one is written.
+        app.handle_ui(UiAction::SetCharge(45), now);
+        app.handle_ui(UiAction::SetCharge(40), now);
+        assert_eq!(
+            app.tick(now + DEBOUNCE),
+            vec![IoCommand::SetChargeLimit(40)]
+        );
+        // Same value emits nothing; out-of-range values are ignored.
+        assert!(app.handle_ui(UiAction::SetCharge(40), now).is_empty());
+        assert!(!app.pending_debounce());
+        assert!(app.handle_ui(UiAction::SetCharge(39), now).is_empty());
+        assert!(app.handle_ui(UiAction::SetCharge(101), now).is_empty());
+        assert_eq!(app.charge_limit, 40);
+
+        // Closing flushes a pending value instead of losing it.
+        app.handle_ui(UiAction::SetCharge(85), now);
+        let cmds = app.request_close();
+        assert!(cmds.contains(&IoCommand::SetChargeLimit(85)));
 
         let mut unsupported = online();
         unsupported.apply_daemon_state(DaemonState {
@@ -2998,14 +3229,103 @@ mod tests {
         assert_eq!(cmds[0], IoCommand::SetProfile(Profile::Performance));
         assert!(matches!(cmds.get(1), Some(IoCommand::SavePreset(_))));
         assert_eq!(app.profile, Profile::Performance);
-        // The Power tab has Power then Charge; Charge toggles between 80 and 100.
+        // The Power tab has Power then Charge; Enter does nothing and Right nudges 5 %.
         app.handle_ui(UiAction::SelectTab(Tab::Power), now);
         assert_eq!(app.tab, Tab::Power);
         app.handle_nav(NavAction::Down, false, now);
         assert_eq!(app.current_row(), Row::Charge);
+        assert!(app.handle_nav(NavAction::Enter, false, now).is_empty());
+        assert!(app.handle_nav(NavAction::Right, false, now).is_empty());
+        assert_eq!(app.charge_limit, 85);
         assert_eq!(
-            app.handle_nav(NavAction::Enter, false, now),
-            vec![IoCommand::SetChargeLimit(100)]
+            app.tick(now + DEBOUNCE),
+            vec![IoCommand::SetChargeLimit(85)]
+        );
+    }
+
+    #[test]
+    fn rgb_battery_levels_show_rows_and_clamp_thresholds() {
+        let mut app = online();
+        let now = Instant::now();
+        app.apply_rgb_state(RgbStateDto {
+            available: true,
+            enabled: true,
+            brightness: 50,
+            color: 0xFF_FF_FF,
+            effect: 3,
+            battery_green_at: 75,
+            battery_blue_at: 50,
+            battery_yellow_at: 25,
+        });
+        app.tab = Tab::Rgb;
+        assert_eq!(
+            app.row_list(),
+            vec![
+                Row::Rgb,
+                Row::RgbEffect,
+                Row::RgbBatteryGreen,
+                Row::RgbBatteryBlue,
+                Row::RgbBatteryYellow,
+                Row::RgbBrightness,
+            ]
+        );
+
+        // Moving green below blue + 1 clamps at 51.
+        assert!(
+            app.handle_ui(UiAction::SetRgbBatteryGreen(30), now)
+                .is_empty()
+        );
+        assert_eq!(app.rgb_battery_green, 51);
+        assert!(app.pending_debounce());
+        assert!(app.tick(now + Duration::from_millis(100)).is_empty());
+        // A refresh while pending does not clobber the edited value.
+        app.apply_rgb_state(RgbStateDto {
+            available: true,
+            enabled: true,
+            brightness: 50,
+            color: 0xFF_FF_FF,
+            effect: 3,
+            battery_green_at: 75,
+            battery_blue_at: 50,
+            battery_yellow_at: 25,
+        });
+        assert_eq!(app.rgb_battery_green, 51);
+        assert_eq!(
+            app.tick(now + DEBOUNCE),
+            vec![IoCommand::SetRgbBatteryLevels {
+                green_at: 51,
+                blue_at: 50,
+                yellow_at: 25,
+            }]
+        );
+
+        // Yellow cannot reach blue or above.
+        app.handle_ui(UiAction::SetRgbBatteryYellow(90), now);
+        assert_eq!(app.rgb_battery_yellow, 49);
+        assert_eq!(
+            app.tick(now + DEBOUNCE),
+            vec![IoCommand::SetRgbBatteryLevels {
+                green_at: 51,
+                blue_at: 50,
+                yellow_at: 49,
+            }]
+        );
+
+        // D-pad right nudges the selected threshold by 5 %.
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::RgbBatteryGreen)
+            .unwrap();
+        assert!(app.handle_nav(NavAction::Right, false, now).is_empty());
+        assert_eq!(app.rgb_battery_green, 56);
+        assert_eq!(
+            app.tick(now + DEBOUNCE),
+            vec![IoCommand::SetRgbBatteryLevels {
+                green_at: 56,
+                blue_at: 50,
+                yellow_at: 49,
+            }]
         );
     }
 
@@ -3208,6 +3528,9 @@ mod tests {
             brightness: 50,
             color: 0xFF_00_00,
             effect: 1,
+            battery_green_at: 75,
+            battery_blue_at: 50,
+            battery_yellow_at: 25,
         });
         app.tab = Tab::Rgb;
         assert!(app.row_list().contains(&Row::RgbColor));
@@ -3233,8 +3556,14 @@ mod tests {
         app.tab = Tab::Rgb;
         assert!(!app.rgb_available);
         assert!(app.handle_ui(UiAction::SetRgbEnabled(true), now).is_empty());
-        assert!(app.handle_ui(UiAction::SetRgbColor(0xFF_00_00), now).is_empty());
-        assert!(app.handle_ui(UiAction::SetRgbBrightness(60), now).is_empty());
+        assert!(
+            app.handle_ui(UiAction::SetRgbColor(0xFF_00_00), now)
+                .is_empty()
+        );
+        assert!(
+            app.handle_ui(UiAction::SetRgbBrightness(60), now)
+                .is_empty()
+        );
         assert!(app.notice.is_some());
 
         // When RGB is off, child rows are hidden to keep the RGB tab tidy.
@@ -3244,6 +3573,9 @@ mod tests {
             brightness: 50,
             effect: 0,
             color: 0xFF_FF_FF,
+            battery_green_at: 75,
+            battery_blue_at: 50,
+            battery_yellow_at: 25,
         });
         assert_eq!(app.row_list(), vec![Row::Rgb]);
 
@@ -3267,7 +3599,10 @@ mod tests {
                 effect: 0,
             }]
         );
-        assert!(app.handle_ui(UiAction::SetRgbBrightness(70), now).is_empty());
+        assert!(
+            app.handle_ui(UiAction::SetRgbBrightness(70), now)
+                .is_empty()
+        );
         // A stale daemon state does not clobber the slider while debouncing.
         app.apply_rgb_state(RgbStateDto {
             available: true,
@@ -3275,6 +3610,9 @@ mod tests {
             brightness: 50,
             effect: 0,
             color: 0xFF_00_00,
+            battery_green_at: 75,
+            battery_blue_at: 50,
+            battery_yellow_at: 25,
         });
         assert_eq!(app.rgb_brightness, 70);
         assert!(app.tick(now + Duration::from_millis(100)).is_empty());
@@ -3298,7 +3636,11 @@ mod tests {
             .unwrap();
         app.handle_nav(NavAction::Right, false, now);
         assert_eq!(app.rgb_brightness, 75);
-        app.selected_row = app.row_list().iter().position(|row| *row == Row::Rgb).unwrap();
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::Rgb)
+            .unwrap();
         assert_eq!(
             app.handle_nav(NavAction::Left, false, now),
             vec![IoCommand::SetRgb {
@@ -3318,6 +3660,9 @@ mod tests {
             brightness: 50,
             effect: 0,
             color: 0xFF_FF_FF,
+            battery_green_at: 75,
+            battery_blue_at: 50,
+            battery_yellow_at: 25,
         });
         assert!(!app.row_list().contains(&Row::RgbColor));
         assert!(app.handle_ui(UiAction::SetRgbEnabled(true), now).is_empty());
@@ -3329,7 +3674,10 @@ mod tests {
         let mut app = online();
         let now = Instant::now();
         assert!(app.handle_ui(UiAction::SetBootSound(true), now).is_empty());
-        assert!(app.handle_ui(UiAction::SetMcuPowersave(false), now).is_empty());
+        assert!(
+            app.handle_ui(UiAction::SetMcuPowersave(false), now)
+                .is_empty()
+        );
         assert!(app.notice.is_some());
 
         app.apply_firmware_state(FirmwareStateDto {
@@ -3344,7 +3692,10 @@ mod tests {
             app.handle_ui(UiAction::SetBootSound(false), now),
             vec![IoCommand::SetFirmware(FirmwareOption::BootSound, false)]
         );
-        assert!(app.handle_ui(UiAction::SetMcuPowersave(true), now).is_empty());
+        assert!(
+            app.handle_ui(UiAction::SetMcuPowersave(true), now)
+                .is_empty()
+        );
 
         app.apply_firmware_state(FirmwareStateDto {
             boot_sound_supported: true,
@@ -3806,10 +4157,7 @@ mod tests {
         // The backend now reports the requested mode; the lock still blocks.
         app.apply_quick_state(snapshot_with_display(display_state(120.0)), now);
         assert!(app.handle_nav(NavAction::Left, false, now).is_empty());
-        assert!(
-            app.handle_ui(UiAction::SetRefreshRate(60), now)
-                .is_empty()
-        );
+        assert!(app.handle_ui(UiAction::SetRefreshRate(60), now).is_empty());
         let after_lock = now + DISPLAY_TRANSITION;
         assert_eq!(
             app.handle_ui(UiAction::SetRefreshRate(60), after_lock),
@@ -3883,9 +4231,10 @@ mod tests {
         assert!(app.display.rotation_pending);
         assert!(app.row_list().contains(&Row::RotationConfirm));
         // Lock blocks a second rotation during the modeset transition.
-        assert!(app
-            .handle_ui(UiAction::SetRotation(Rotation::Right), now)
-            .is_empty());
+        assert!(
+            app.handle_ui(UiAction::SetRotation(Rotation::Right), now)
+                .is_empty()
+        );
         let after = now + DISPLAY_TRANSITION;
         assert_eq!(
             app.handle_ui(UiAction::ConfirmRotation, after),
@@ -3916,9 +4265,10 @@ mod tests {
         external.rotation = None;
         app.apply_quick_state(snapshot_with_display(external), after + DISPLAY_TRANSITION);
         let later = after + DISPLAY_TRANSITION * 2;
-        assert!(app
-            .handle_ui(UiAction::SetRotation(Rotation::Left), later)
-            .is_empty());
+        assert!(
+            app.handle_ui(UiAction::SetRotation(Rotation::Left), later)
+                .is_empty()
+        );
         assert!(app.notice.is_some());
     }
 
@@ -4016,7 +4366,10 @@ mod tests {
         assert_eq!(app.tool_selected, 1);
         let commands = app.handle_nav(NavAction::Enter, false, now);
         assert!(commands.contains(&IoCommand::Shutdown));
-        assert_eq!(app.post_close_action, Some(PostCloseAction::VirtualKeyboard));
+        assert_eq!(
+            app.post_close_action,
+            Some(PostCloseAction::VirtualKeyboard)
+        );
         assert!(app.closing);
 
         let mut app = quick_ready();
@@ -5062,7 +5415,10 @@ mod tests {
             ]
         );
         assert!(app.pending_debounce());
-        assert!(app.tick(t0 + DEBOUNCE + Duration::from_millis(50)).is_empty());
+        assert!(
+            app.tick(t0 + DEBOUNCE + Duration::from_millis(50))
+                .is_empty()
+        );
         let cmds = app.tick(t0 + Duration::from_millis(600));
         assert_eq!(
             cmds,
@@ -5083,7 +5439,11 @@ mod tests {
             app.handle_ui(UiAction::SetFanMode(FanMode::Quiet), now)
                 .is_empty()
         );
-        assert!(app.notice.as_deref().is_some_and(|n| n.to_ascii_lowercase().contains("fan")));
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.to_ascii_lowercase().contains("fan"))
+        );
         assert_eq!(app.fan_mode, FanMode::Auto);
     }
 
@@ -5179,7 +5539,10 @@ mod tests {
         assert!(app.handle_ui(UiAction::SetFlat(22), now).is_empty());
         assert_eq!(app.watts.spl, 15);
         assert!(app.handle_ui(UiAction::SetLimit(0, 20), now).is_empty());
-        assert!(app.handle_ui(UiAction::SetProfile(Profile::LowPower), now).is_empty());
+        assert!(
+            app.handle_ui(UiAction::SetProfile(Profile::LowPower), now)
+                .is_empty()
+        );
         assert!(app.auto_save_target_name().is_none());
         assert!(app.handle_ui(UiAction::DeletePreset, now).is_empty());
         assert!(app.confirm_delete.is_none());

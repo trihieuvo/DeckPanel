@@ -119,6 +119,10 @@ pub struct RgbStateDto {
     pub color: u32,
     /// Index of the effect: static, breathing, rainbow, battery.
     pub effect: u8,
+    /// Battery color thresholds (inclusive), green > blue > yellow.
+    pub battery_green_at: u8,
+    pub battery_blue_at: u8,
+    pub battery_yellow_at: u8,
 }
 
 /// InputPlumber input mode (Xbox 360 gamepad, mouse + keyboard, or Steam Deck).
@@ -278,6 +282,13 @@ pub trait Daemon {
     fn get_rgb_state(&self) -> zbus::Result<RgbStateDto>;
     /// `color` is 0xRRGGBB, `brightness` is 1..=100 %.
     fn set_rgb(&self, enabled: bool, color: u32, brightness: u8, effect: u8) -> zbus::Result<()>;
+    /// Battery color thresholds; returns the clamped `(green_at, blue_at, yellow_at)`.
+    fn set_rgb_battery_levels(
+        &self,
+        green_at: u8,
+        blue_at: u8,
+        yellow_at: u8,
+    ) -> zbus::Result<(u8, u8, u8)>;
 
     fn get_firmware_state(&self) -> zbus::Result<FirmwareStateDto>;
     /// `option` is `boot_sound` or `mcu_powersave`.

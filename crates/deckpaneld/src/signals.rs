@@ -207,11 +207,11 @@ const INPUTPLUMBER_SETTLE: Duration = Duration::from_secs(2);
 const RESUME_SETTLE: Duration = Duration::from_millis(1500);
 
 /// Re-applies settings when systemd-logind reports resume.
-/// Keeps the battery light effect current. A minute is fine for a charge level,
-/// and the call does nothing unless that effect is selected.
+/// Keeps the battery light effect current. Recolors when the charge crosses a
+/// threshold; the call does nothing unless that effect is selected.
 pub async fn watch_battery_rgb(service: Arc<Service>) {
     loop {
-        sleep(Duration::from_secs(60)).await;
+        sleep(Duration::from_secs(10)).await;
         if service.is_resuming() {
             continue;
         }
@@ -268,6 +268,7 @@ async fn watch_prepare_for_sleep_once(service: &Service, conn: &Connection) -> z
 }
 
 const AC_DEBOUNCE: Duration = Duration::from_millis(500);
+const AC_RECONCILE: Duration = Duration::from_secs(3);
 const UPOWER_BUS: &str = "org.freedesktop.UPower";
 const UPOWER_PATH: &str = "/org/freedesktop/UPower";
 const PPD_BUS: &str = "org.freedesktop.UPower.PowerProfiles";
@@ -307,7 +308,9 @@ pub async fn watch_upower(service: Arc<Service>, conn: Connection) {
 
 async fn watch_upower_once(service: &Service, conn: &Connection) -> zbus::Result<()> {
     if !name_has_owner(conn, UPOWER_BUS).await.unwrap_or(false) {
-        eprintln!("deckpaneld: UPower is not running; automatic AC/battery preset switching is disabled");
+        eprintln!(
+            "deckpaneld: UPower is not running; automatic AC/battery preset switching is disabled"
+        );
     }
     let rule = MatchRule::builder()
         .msg_type(MessageType::Signal)
@@ -317,42 +320,63 @@ async fn watch_upower_once(service: &Service, conn: &Connection) -> zbus::Result
         .path(UPOWER_PATH)
         .build()?;
     let mut stream = MessageStream::for_match_rule(rule, conn, None).await?;
-    while let Some(message) = stream.next().await {
-        let message = message?;
-        if !properties_changed_relevant(&message, UPOWER_BUS, "OnBattery") {
-            continue;
-        }
-        // USB-C PD can flicker while negotiating. Wait once per burst and
-        // swallow every further OnBattery signal that arrives in that window
-        // instead of sleeping again for each queued signal.
-        let debounce = sleep(AC_DEBOUNCE);
-        pin_mut!(debounce);
-        loop {
-            match select(stream.next(), debounce.as_mut()).await {
-                Either::Left((Some(Ok(next)), _)) => {
-                    if properties_changed_relevant(&next, UPOWER_BUS, "OnBattery") {
-                        continue;
+    // Catch a power-source change that happened between startup/resume and
+    // subscribing to the signal stream.
+    if let Err(err) = service.reconcile_power_source().await {
+        eprintln!("deckpaneld: applying AC policy preset failed: {err}");
+    }
+    loop {
+        let reconcile = sleep(AC_RECONCILE);
+        pin_mut!(reconcile);
+        match select(stream.next(), reconcile).await {
+            Either::Left((Some(Ok(message)), _)) => {
+                if !properties_changed_relevant(&message, UPOWER_BUS, "OnBattery") {
+                    continue;
+                }
+                // USB-C PD can flicker while negotiating. Wait until the burst
+                // has been quiet for AC_DEBOUNCE, swallowing queued OnBattery
+                // signals in that window instead of sleeping again for each one.
+                let mut deadline = Instant::now() + AC_DEBOUNCE;
+                loop {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let debounce = sleep(remaining);
+                    pin_mut!(debounce);
+                    match select(stream.next(), debounce).await {
+                        Either::Left((Some(Ok(next)), _)) => {
+                            if properties_changed_relevant(&next, UPOWER_BUS, "OnBattery") {
+                                deadline = Instant::now() + AC_DEBOUNCE;
+                            }
+                        }
+                        Either::Left((Some(Err(err)), _)) => return Err(err),
+                        Either::Left((None, _)) => return Ok(()),
+                        Either::Right(((), _)) => break,
                     }
                 }
-                Either::Left((Some(Err(err)), _)) => return Err(err),
-                Either::Left((None, _)) => return Ok(()),
-                Either::Right(((), _)) => break,
+                if service.is_resuming() {
+                    continue;
+                }
+                let Some(on_ac) = confirm_on_ac(service, conn).await else {
+                    continue;
+                };
+                if service.is_resuming() {
+                    continue;
+                }
+                if let Err(err) = service.on_power_source_changed(on_ac).await {
+                    eprintln!("deckpaneld: applying AC policy preset failed: {err}");
+                }
+            }
+            Either::Left((Some(Err(err)), _)) => return Err(err),
+            Either::Left((None, _)) => return Ok(()),
+            Either::Right(((), _)) => {
+                if let Err(err) = service.reconcile_power_source().await {
+                    eprintln!("deckpaneld: applying AC policy preset failed: {err}");
+                }
             }
         }
-        if service.is_resuming() {
-            continue;
-        }
-        let Some(on_ac) = confirm_on_ac(service, conn).await else {
-            continue;
-        };
-        if service.is_resuming() {
-            continue;
-        }
-        if let Err(err) = service.on_power_source_changed(on_ac).await {
-            eprintln!("deckpaneld: applying AC policy preset failed: {err}");
-        }
     }
-    Ok(())
 }
 
 async fn confirm_on_ac(service: &Service, conn: &Connection) -> Option<bool> {

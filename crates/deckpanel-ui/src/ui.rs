@@ -4,7 +4,8 @@
 use std::{sync::Arc, time::Instant};
 
 use deckpanel_core::{
-    BatteryStatus, FAN_MIN_PCT, FanMode, Profile, RGB_PRESET_COLORS, is_builtin_preset,
+    BatteryStatus, CHARGE_LIMIT_RANGE, FAN_MIN_PCT, FanMode, Profile, RGB_BATTERY_BLUE,
+    RGB_BATTERY_GREEN, RGB_BATTERY_YELLOW, RGB_PRESET_COLORS, is_builtin_preset,
 };
 use deckpanel_ipc::{InputMode, PowerAction};
 use iced::{
@@ -29,7 +30,8 @@ use crate::{
     runtime,
     screen::ScreenPref,
     state::{
-        App, GamepadStatus, IoCommand, MAX_PRESETS, NavAction, Row as StateRow, Tab, UiAction,
+        App, CHARGE_STEP, GamepadStatus, IoCommand, MAX_PRESETS, NavAction, Row as StateRow, Tab,
+        UiAction,
     },
     theme::{self, BannerKind, ButtonKind},
 };
@@ -68,10 +70,7 @@ fn switch_index(icon: Icon) -> Option<usize> {
 }
 
 fn tab_index(tab: Tab) -> f32 {
-    Tab::ALL
-        .iter()
-        .position(|t| *t == tab)
-        .unwrap_or(0) as f32
+    Tab::ALL.iter().position(|t| *t == tab).unwrap_or(0) as f32
 }
 
 #[derive(Clone, Copy)]
@@ -187,7 +186,9 @@ impl UiAnim {
     fn step(&mut self, now: Instant) -> bool {
         let dt = self
             .last_frame
-            .map_or(1.0 / 60.0, |prev| now.saturating_duration_since(prev).as_secs_f32())
+            .map_or(1.0 / 60.0, |prev| {
+                now.saturating_duration_since(prev).as_secs_f32()
+            })
             .clamp(0.0, 0.05);
         self.last_frame = Some(now);
 
@@ -467,7 +468,9 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
                 width: bounds.width,
                 height: bounds.height,
             });
-            ui.anim.scroll.sync_viewport(offset.y, content, bounds.height);
+            ui.anim
+                .scroll
+                .sync_viewport(offset.y, content, bounds.height);
             Task::none()
         }
         Message::WheelScroll(dy) => {
@@ -586,7 +589,11 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
         }
         Message::Telemetry(telemetry) => {
             ui.app.apply_telemetry(telemetry);
-            Task::none()
+            if ui.app.wants_ac_state_refresh(now) {
+                apply_commands(ui, vec![IoCommand::RefreshState])
+            } else {
+                Task::none()
+            }
         }
         Message::UPowerBattery(reading) => {
             ui.app.apply_upower_battery(reading);
@@ -760,7 +767,12 @@ type El<'a> = Element<'a, Message>;
 // Reusable UI primitives (Style 1: Optical Liquid Glass)
 // ---------------------------------------------------------------------------
 
-fn card_head<'a>(kind: Icon, icon_color: Color, title: &'a str, trailing: Option<El<'a>>) -> El<'a> {
+fn card_head<'a>(
+    kind: Icon,
+    icon_color: Color,
+    title: &'a str,
+    trailing: Option<El<'a>>,
+) -> El<'a> {
     let mut r = row![
         icons::icon(kind, theme::CARD_ICON_SIZE, icon_color),
         text(title)
@@ -803,11 +815,7 @@ fn segmented_track<'a>(content: impl Into<El<'a>>) -> El<'a> {
 }
 
 fn segmented_row<'a>(buttons: Vec<El<'a>>) -> El<'a> {
-    segmented_track(
-        row(buttons)
-            .spacing(theme::SEG_GAP)
-            .width(Length::Fill),
-    )
+    segmented_track(row(buttons).spacing(theme::SEG_GAP).width(Length::Fill))
 }
 
 fn segmented_two_col<'a>(mut items: Vec<El<'a>>) -> El<'a> {
@@ -824,11 +832,7 @@ fn segmented_two_col<'a>(mut items: Vec<El<'a>>) -> El<'a> {
                 .into(),
         );
     }
-    segmented_track(
-        column(rows)
-            .spacing(theme::SEG_GAP)
-            .width(Length::Fill),
-    )
+    segmented_track(column(rows).spacing(theme::SEG_GAP).width(Length::Fill))
 }
 
 fn segmented_three_col<'a>(items: Vec<El<'a>>) -> El<'a> {
@@ -848,11 +852,7 @@ fn segmented_three_col<'a>(items: Vec<El<'a>>) -> El<'a> {
                 .into(),
         );
     }
-    segmented_track(
-        column(rows)
-            .spacing(theme::SEG_GAP)
-            .width(Length::Fill),
-    )
+    segmented_track(column(rows).spacing(theme::SEG_GAP).width(Length::Fill))
 }
 
 fn card_padded<'a>(content: impl Into<El<'a>>, focused: bool, pad: Padding) -> El<'a> {
@@ -871,9 +871,7 @@ fn card_padded<'a>(content: impl Into<El<'a>>, focused: bool, pad: Padding) -> E
         .width(Length::Fill)
         .into()
     } else {
-        stack![base, card_dim_veil()]
-            .width(Length::Fill)
-            .into()
+        stack![base, card_dim_veil()].width(Length::Fill).into()
     }
 }
 
@@ -903,9 +901,7 @@ fn card_button_padded<'a>(
         .width(Length::Fill)
         .into()
     } else {
-        stack![base, card_dim_veil()]
-            .width(Length::Fill)
-            .into()
+        stack![base, card_dim_veil()].width(Length::Fill).into()
     }
 }
 
@@ -949,7 +945,16 @@ fn pill_button<'a>(
     enabled: bool,
     width: Length,
 ) -> iced::widget::Button<'a, Message> {
-    pill_button_sized(label, message, kind, enabled, false, width, 13.0, [6.0, 10.0])
+    pill_button_sized(
+        label,
+        message,
+        kind,
+        enabled,
+        false,
+        width,
+        13.0,
+        [6.0, 10.0],
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -983,7 +988,11 @@ fn m3_switch<'a>(t: f32, enabled: bool) -> El<'a> {
     let track_border = if !enabled {
         theme::rgba(255, 255, 255, 0.08)
     } else {
-        lerp_color(theme::rgba(255, 255, 255, 0.16), theme::rgba(255, 255, 255, 0.96), t)
+        lerp_color(
+            theme::rgba(255, 255, 255, 0.16),
+            theme::rgba(255, 255, 255, 0.96),
+            t,
+        )
     };
     let knob_color = if !enabled {
         theme::rgba(255, 255, 255, 0.42)
@@ -1003,14 +1012,12 @@ fn m3_switch<'a>(t: f32, enabled: bool) -> El<'a> {
             shadow: iced::Shadow::default(),
             ..container::Style::default()
         });
-    let track = container(
-        container(knob).padding(Padding {
-            top: knob_top,
-            right: 0.0,
-            bottom: 0.0,
-            left: knob_left,
-        }),
-    )
+    let track = container(container(knob).padding(Padding {
+        top: knob_top,
+        right: 0.0,
+        bottom: 0.0,
+        left: knob_left,
+    }))
     .width(Length::Fixed(theme::SWITCH_TRACK_W))
     .height(Length::Fixed(theme::SWITCH_TRACK_H))
     .style(move |_theme| container::Style {
@@ -1512,7 +1519,9 @@ fn nav_rail(app: &App, tab_indicator_pos: f32, shader_active: bool) -> El<'_> {
     })
     .into();
     let tab_stack = stack![
-        column(tab_buttons).spacing(theme::RAIL_GAP).width(Length::Fill),
+        column(tab_buttons)
+            .spacing(theme::RAIL_GAP)
+            .width(Length::Fill),
     ]
     .push_under(indicator_layer);
 
@@ -1873,7 +1882,12 @@ fn toggle_card(spec: ToggleCard<'_>) -> El<'_> {
         m3_switch(
             match switch_index(spec.icon) {
                 Some(idx) => current_fx().switches[idx],
-                None => if spec.toggled { 1.0 } else { 0.0 },
+                None =>
+                    if spec.toggled {
+                        1.0
+                    } else {
+                        0.0
+                    },
             },
             spec.enabled,
         ),
@@ -2286,7 +2300,10 @@ fn preset_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
     let focused = app.current_row() == StateRow::Preset;
     let body: El<'_> = if app.presets.is_empty() {
-        text(s.no_presets).size(13).color(theme::TEXT_SECONDARY).into()
+        text(s.no_presets)
+            .size(13)
+            .color(theme::TEXT_SECONDARY)
+            .into()
     } else {
         let items: Vec<El<'_>> = app
             .presets
@@ -2956,30 +2973,23 @@ fn charge_section(app: &App) -> El<'_> {
     let focused = app.current_row() == StateRow::Charge;
     let supported = app.charge_limit != 0;
     let enabled = app.daemon_online && supported;
+    let percent = app
+        .charge_limit
+        .clamp(*CHARGE_LIMIT_RANGE.start(), *CHARGE_LIMIT_RANGE.end());
     let body: El<'_> = if !supported && app.daemon_online {
         text(s.charge_unsupported)
             .size(12.5)
             .color(theme::TEXT_SECONDARY)
             .into()
     } else {
-        let buttons: Vec<El<'_>> = crate::state::CHARGE_OPTIONS
-            .into_iter()
-            .map(|percent| {
-                pill_button(
-                    format!("{percent}%"),
-                    Message::Ui(UiAction::SetCharge(percent)),
-                    if app.charge_limit == percent {
-                        ButtonKind::Selected
-                    } else {
-                        ButtonKind::Segment
-                    },
-                    enabled,
-                    Length::Fill,
-                )
-                .into()
-            })
-            .collect();
-        segmented_row(buttons)
+        liquid_slider_u8(
+            *CHARGE_LIMIT_RANGE.start(),
+            *CHARGE_LIMIT_RANGE.end(),
+            percent,
+            CHARGE_STEP,
+            enabled,
+            |value| Message::Ui(UiAction::SetCharge(value)),
+        )
     };
     let trailing = if supported {
         format!("{}%", app.charge_limit)
@@ -3232,12 +3242,16 @@ fn rgb_effect_section(app: &App) -> El<'_> {
         segmented_two_col(buttons),
     ]
     .spacing(9);
-    if app.rgb_effect == 3 {
+    if app.rgb_effect_is_battery() {
+        let levels = app.rgb_battery_levels();
         content = content.push(
-            text(s.rgb_battery_hint)
-                .size(12)
-                .color(theme::TEXT_SECONDARY)
-                .wrapping(iced::widget::text::Wrapping::Word),
+            text(
+                app.lang
+                    .rgb_battery_summary(levels.green_at, levels.blue_at, levels.yellow_at),
+            )
+            .size(12)
+            .color(theme::TEXT_SECONDARY)
+            .wrapping(iced::widget::text::Wrapping::Word),
         );
     }
     card(content, focused)
@@ -3299,6 +3313,76 @@ fn rgb_color_section(app: &App) -> El<'_> {
     )
 }
 
+fn rgb_battery_level_section(app: &App, channel: u8) -> El<'_> {
+    let s = app.lang.strings();
+    let levels = app.rgb_battery_levels();
+    let enabled = app.daemon_online && app.rgb_available;
+    let (row, color_label, color, value, min, max, action): (
+        StateRow,
+        &str,
+        u32,
+        u8,
+        u8,
+        u8,
+        fn(u8) -> UiAction,
+    ) = match channel {
+        0 => (
+            StateRow::RgbBatteryGreen,
+            s.rgb_color_green,
+            RGB_BATTERY_GREEN,
+            levels.green_at,
+            levels.blue_at + 1,
+            100,
+            UiAction::SetRgbBatteryGreen,
+        ),
+        1 => (
+            StateRow::RgbBatteryBlue,
+            s.rgb_color_blue,
+            RGB_BATTERY_BLUE,
+            levels.blue_at,
+            levels.yellow_at + 1,
+            levels.green_at - 1,
+            UiAction::SetRgbBatteryBlue,
+        ),
+        _ => (
+            StateRow::RgbBatteryYellow,
+            s.rgb_color_yellow,
+            RGB_BATTERY_YELLOW,
+            levels.yellow_at,
+            1,
+            levels.blue_at - 1,
+            UiAction::SetRgbBatteryYellow,
+        ),
+    };
+    let focused = app.current_row() == row;
+    card(
+        column![
+            row![
+                row![
+                    container(space())
+                        .width(Length::Fixed(12.0))
+                        .height(Length::Fixed(12.0))
+                        .style(theme::swatch_style(u32_to_color(color))),
+                    text(color_label)
+                        .size(14)
+                        .font(FONT_BOLD)
+                        .color(theme::TEXT_PRIMARY),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                space().width(Length::Fill),
+                value_text(format!("≥ {value}%"), 15.0, theme::TEXT_PRIMARY),
+            ]
+            .align_y(Alignment::Center),
+            liquid_slider_u8(min, max, value, 1, enabled, move |next| {
+                Message::Ui(action(next))
+            }),
+        ]
+        .spacing(10),
+        focused,
+    )
+}
+
 fn rgb_brightness_section(app: &App) -> El<'_> {
     let s = app.lang.strings();
     let focused = app.current_row() == StateRow::RgbBrightness;
@@ -3314,9 +3398,14 @@ fn rgb_brightness_section(app: &App) -> El<'_> {
                 value_text(format!("{percent}%"), 15.0, theme::TEXT_PRIMARY),
             ]
             .align_y(Alignment::Center),
-            liquid_slider_u8(1, 100, percent, 1, app.daemon_online && app.rgb_available, |value| {
-                Message::Ui(UiAction::SetRgbBrightness(value))
-            }),
+            liquid_slider_u8(
+                1,
+                100,
+                percent,
+                1,
+                app.daemon_online && app.rgb_available,
+                |value| { Message::Ui(UiAction::SetRgbBrightness(value)) }
+            ),
         ]
         .spacing(10),
         focused,
@@ -3435,7 +3524,10 @@ fn power_section(app: &App) -> El<'_> {
         segmented_row(buttons),
     ];
     if let Some(error) = &app.power_error {
-        body.push(status_banner(app.lang.power_error(error), BannerKind::Danger));
+        body.push(status_banner(
+            app.lang.power_error(error),
+            BannerKind::Danger,
+        ));
     }
     if let Some(action) = app.power_confirmation(now) {
         let mut warn_lines: Vec<El<'_>> = vec![
@@ -3622,7 +3714,12 @@ fn footer_gamepad_status(lang: Lang, status: &GamepadStatus) -> (String, Color) 
 fn dynamic_footer_hint(app: &App) -> &'static str {
     let s = app.lang.strings();
     match app.current_row() {
-        StateRow::Brightness | StateRow::RgbBrightness => s.hint_slider_pct,
+        StateRow::Brightness
+        | StateRow::RgbBrightness
+        | StateRow::RgbBatteryGreen
+        | StateRow::RgbBatteryBlue
+        | StateRow::RgbBatteryYellow
+        | StateRow::Charge => s.hint_slider_pct,
         StateRow::Volume => s.hint_volume,
         StateRow::Tdp => {
             if app.is_active_preset_locked() {
@@ -3661,7 +3758,6 @@ fn dynamic_footer_hint(app: &App) -> &'static str {
         | StateRow::AudioOutput
         | StateRow::GpuClock
         | StateRow::FanMode
-        | StateRow::Charge
         | StateRow::RgbEffect
         | StateRow::RgbColor
         | StateRow::AcPreset
@@ -3745,7 +3841,10 @@ pub fn view(ui: &Ui) -> El<'_> {
             BannerKind::Danger,
         ));
     } else if !app.daemon_online {
-        items.push(status_banner(s.daemon_connecting.to_owned(), BannerKind::Warn));
+        items.push(status_banner(
+            s.daemon_connecting.to_owned(),
+            BannerKind::Warn,
+        ));
     }
     if let Some(notice) = &app.notice {
         items.push(status_banner(notice.clone(), BannerKind::Warn));
@@ -3797,6 +3896,10 @@ pub fn view(ui: &Ui) -> El<'_> {
                 items.push(rgb_effect_section(app));
                 if app.rgb_effect_uses_color() {
                     items.push(rgb_color_section(app));
+                } else if app.rgb_effect_is_battery() {
+                    items.push(rgb_battery_level_section(app, 0));
+                    items.push(rgb_battery_level_section(app, 1));
+                    items.push(rgb_battery_level_section(app, 2));
                 }
                 items.push(rgb_brightness_section(app));
             }
@@ -3873,7 +3976,10 @@ pub fn view(ui: &Ui) -> El<'_> {
                 .into(),
             );
         }
-        stack(layers).width(Length::Fill).height(Length::Fill).into()
+        stack(layers)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     };
 
     let sheet_inner = container(
@@ -4347,8 +4453,10 @@ mod tests {
     fn danger_button_active_ring_uses_strong_fill_and_bright_2px_border() {
         use iced::widget::button::Status;
         let dark = Theme::Dark;
-        let inactive = theme::pill_button_style(ButtonKind::Danger, true, false)(&dark, Status::Active);
-        let active = theme::pill_button_style(ButtonKind::Danger, true, true)(&dark, Status::Active);
+        let inactive =
+            theme::pill_button_style(ButtonKind::Danger, true, false)(&dark, Status::Active);
+        let active =
+            theme::pill_button_style(ButtonKind::Danger, true, true)(&dark, Status::Active);
         assert_eq!(active.background, Some(theme::DANGER_SOFT_ACTIVE.into()));
         assert_eq!(active.border.width, 2.0);
         assert_eq!(active.border.color, theme::DANGER_BORDER_ACTIVE);

@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use deckpanel_ipc::{
-    AcPolicyDto, FanStateDto, FirmwareStateDto, InhibitorDto, InputModeDto, PresetDto,
-    RgbStateDto, State, TuningStateDto,
+    AcPolicyDto, FanStateDto, FirmwareStateDto, InhibitorDto, InputModeDto, PresetDto, RgbStateDto,
+    State, TuningStateDto,
 };
 use zbus::message::Header;
 
@@ -211,6 +211,20 @@ impl DaemonInterface {
         Ok(self
             .service
             .set_rgb(&sender, enabled, color, brightness, effect)
+            .await?)
+    }
+
+    async fn set_rgb_battery_levels(
+        &self,
+        green_at: u8,
+        blue_at: u8,
+        yellow_at: u8,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<(u8, u8, u8)> {
+        let sender = sender_of(&header)?;
+        Ok(self
+            .service
+            .set_rgb_battery_levels(&sender, green_at, blue_at, yellow_at)
             .await?)
     }
 

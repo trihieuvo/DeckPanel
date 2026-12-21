@@ -32,6 +32,14 @@ pub const RGB_PRESET_COLORS: [u32; 6] = [
 ];
 pub const RGB_DEFAULT_COLOR: u32 = 0xFF_FF_FF;
 pub const RGB_DEFAULT_BRIGHTNESS: u8 = 50;
+pub const RGB_BATTERY_GREEN: u32 = 0x00_FF_00;
+pub const RGB_BATTERY_BLUE: u32 = 0x00_00_FF;
+/// 0xFF8000 shows as yellow on these LEDs.
+pub const RGB_BATTERY_YELLOW: u32 = 0xFF_80_00;
+pub const RGB_BATTERY_RED: u32 = 0xFF_00_00;
+pub const RGB_BATTERY_DEFAULT_GREEN_AT: u8 = 75;
+pub const RGB_BATTERY_DEFAULT_BLUE_AT: u8 = 50;
+pub const RGB_BATTERY_DEFAULT_YELLOW_AT: u8 = 25;
 
 /// What the rings do. The number is the D-Bus value.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,13 +80,68 @@ impl RgbEffect {
     }
 }
 
-/// Green above 50 %, yellow from 21 %, red at 20 % and below. An unknown charge
-/// counts as full. 0xFF8000 shows as yellow on these LEDs.
-pub fn battery_color(percent: Option<u8>) -> u32 {
-    match percent {
-        Some(0..=20) => 0xFF_00_00,
-        Some(21..=50) => 0xFF_80_00,
-        _ => 0x00_FF_00,
+/// Thresholds (inclusive) for the four battery colors, from high to low:
+/// green at `green_at` and above, blue from `blue_at`, yellow from `yellow_at`,
+/// and red below `yellow_at`. An unknown charge counts as full (green).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatteryLevels {
+    #[serde(default = "default_battery_green_at")]
+    pub green_at: u8,
+    #[serde(default = "default_battery_blue_at")]
+    pub blue_at: u8,
+    #[serde(default = "default_battery_yellow_at")]
+    pub yellow_at: u8,
+}
+
+fn default_battery_green_at() -> u8 {
+    RGB_BATTERY_DEFAULT_GREEN_AT
+}
+
+fn default_battery_blue_at() -> u8 {
+    RGB_BATTERY_DEFAULT_BLUE_AT
+}
+
+fn default_battery_yellow_at() -> u8 {
+    RGB_BATTERY_DEFAULT_YELLOW_AT
+}
+
+impl Default for BatteryLevels {
+    fn default() -> Self {
+        Self {
+            green_at: RGB_BATTERY_DEFAULT_GREEN_AT,
+            blue_at: RGB_BATTERY_DEFAULT_BLUE_AT,
+            yellow_at: RGB_BATTERY_DEFAULT_YELLOW_AT,
+        }
+    }
+}
+
+impl BatteryLevels {
+    /// Keeps the three boundaries strictly ordered inside 1..=100 so every
+    /// band stays reachable even after hand-editing config.toml.
+    pub fn sanitize(&self) -> Self {
+        let yellow_at = self.yellow_at.clamp(1, 98);
+        let blue_at = self.blue_at.clamp(yellow_at + 1, 99);
+        let green_at = self.green_at.clamp(blue_at + 1, 100);
+        Self {
+            green_at,
+            blue_at,
+            yellow_at,
+        }
+    }
+}
+
+/// Picks one of the four battery colors using the saved thresholds.
+pub fn battery_color(percent: Option<u8>, levels: &BatteryLevels) -> u32 {
+    let levels = levels.sanitize();
+    let percent = percent.unwrap_or(100);
+    if percent >= levels.green_at {
+        RGB_BATTERY_GREEN
+    } else if percent >= levels.blue_at {
+        RGB_BATTERY_BLUE
+    } else if percent >= levels.yellow_at {
+        RGB_BATTERY_YELLOW
+    } else {
+        RGB_BATTERY_RED
     }
 }
 
@@ -94,6 +157,8 @@ pub struct RgbConfig {
     pub brightness: u8,
     #[serde(default)]
     pub effect: RgbEffect,
+    #[serde(default)]
+    pub battery_levels: BatteryLevels,
 }
 
 fn default_enabled() -> bool {
@@ -115,6 +180,7 @@ impl Default for RgbConfig {
             color: RGB_DEFAULT_COLOR,
             brightness: RGB_DEFAULT_BRIGHTNESS,
             effect: RgbEffect::Static,
+            battery_levels: BatteryLevels::default(),
         }
     }
 }
@@ -126,6 +192,7 @@ impl RgbConfig {
             color: self.color & 0x00FF_FFFF,
             brightness: self.brightness.clamp(1, 100),
             effect: self.effect,
+            battery_levels: self.battery_levels.sanitize(),
         }
     }
 }
@@ -140,13 +207,12 @@ pub fn rgb_packets(config: &RgbConfig, battery: Option<u8>) -> [[u8; RGB_PACKET_
         (true, RgbEffect::Static) => (3, config.color, 0),
         (true, RgbEffect::Breathing) => (3, config.color, 1),
         (true, RgbEffect::Cycle) => (1 + (config.brightness - 1) / 34, config.color, 2),
-        (true, RgbEffect::Battery) => (3, battery_color(battery), 0),
+        (true, RgbEffect::Battery) => (3, battery_color(battery, &config.battery_levels), 0),
     };
     // Medium speed; a solid color takes none.
     let speed = if mode == 0 { 0 } else { 0xEB };
-    let scale = |shift: u32| {
-        (((color >> shift) & 0xFF) * u32::from(config.brightness) + 50) as u16 / 100
-    };
+    let scale =
+        |shift: u32| (((color >> shift) & 0xFF) * u32::from(config.brightness) + 50) as u16 / 100;
     let packet = |bytes: &[u8]| {
         let mut full = [0u8; RGB_PACKET_LEN];
         full[..bytes.len()].copy_from_slice(bytes);
@@ -280,6 +346,7 @@ mod tests {
                 color: 0xFF_80_00,
                 brightness: 50,
                 effect: RgbEffect::Static,
+                ..RgbConfig::default()
             })
             .unwrap();
         let sent = fs::read(root.join("dev/hidraw2")).unwrap();
@@ -295,12 +362,16 @@ mod tests {
 
     #[test]
     fn off_sends_black_and_missing_controller_is_an_error() {
-        let off = rgb_packets(&RgbConfig {
-            enabled: false,
-            color: 0xFF_FF_FF,
-            brightness: 100,
-            effect: RgbEffect::Cycle,
-        }, None);
+        let off = rgb_packets(
+            &RgbConfig {
+                enabled: false,
+                color: 0xFF_FF_FF,
+                brightness: 100,
+                effect: RgbEffect::Cycle,
+                ..RgbConfig::default()
+            },
+            None,
+        );
         assert_eq!(off[1][4], 0);
         assert_eq!(&off[2][4..7], &[0, 0, 0]);
         let root = temp("missing");
@@ -321,24 +392,96 @@ mod tests {
                 color: 0x00_00_FF,
                 brightness,
                 effect,
+                ..RgbConfig::default()
             };
             let packets = rgb_packets(&config, battery);
             let color = packets[2];
-            (packets[1][4], color[3], [color[4], color[5], color[6]], color[7])
+            (
+                packets[1][4],
+                color[3],
+                [color[4], color[5], color[6]],
+                color[7],
+            )
         };
-        assert_eq!(of(RgbEffect::Breathing, 100, None), (3, 1, [0, 0, 255], 0xEB));
+        assert_eq!(
+            of(RgbEffect::Breathing, 100, None),
+            (3, 1, [0, 0, 255], 0xEB)
+        );
         for (percent, level) in [(1, 1), (34, 1), (35, 2), (68, 2), (69, 3), (100, 3)] {
             assert_eq!(of(RgbEffect::Cycle, percent, None).0, level, "{percent}%");
         }
         assert_eq!(of(RgbEffect::Cycle, 100, None).1, 2);
+        // Defaults: green >= 75, blue 50..=74, yellow 25..=49, red < 25.
         for (charge, color) in [
-            (20, [255, 0, 0]),
-            (21, [255, 128, 0]),
-            (50, [255, 128, 0]),
-            (51, [0, 255, 0]),
+            (0, [255, 0, 0]),
+            (24, [255, 0, 0]),
+            (25, [255, 128, 0]),
+            (49, [255, 128, 0]),
+            (50, [0, 0, 255]),
+            (74, [0, 0, 255]),
+            (75, [0, 255, 0]),
+            (100, [0, 255, 0]),
         ] {
             assert_eq!(of(RgbEffect::Battery, 100, Some(charge)), (3, 0, color, 0));
         }
+        // Unknown charge counts as full (green).
+        assert_eq!(of(RgbEffect::Battery, 100, None), (3, 0, [0, 255, 0], 0));
+
+        let custom = RgbConfig {
+            enabled: true,
+            color: 0x00_00_FF,
+            brightness: 100,
+            effect: RgbEffect::Battery,
+            battery_levels: BatteryLevels {
+                green_at: 90,
+                blue_at: 70,
+                yellow_at: 40,
+            },
+        };
+        assert_eq!(
+            battery_color(Some(90), &custom.battery_levels),
+            RGB_BATTERY_GREEN
+        );
+        assert_eq!(
+            battery_color(Some(89), &custom.battery_levels),
+            RGB_BATTERY_BLUE
+        );
+        assert_eq!(
+            battery_color(Some(70), &custom.battery_levels),
+            RGB_BATTERY_BLUE
+        );
+        assert_eq!(
+            battery_color(Some(69), &custom.battery_levels),
+            RGB_BATTERY_YELLOW
+        );
+        assert_eq!(
+            battery_color(Some(40), &custom.battery_levels),
+            RGB_BATTERY_YELLOW
+        );
+        assert_eq!(
+            battery_color(Some(39), &custom.battery_levels),
+            RGB_BATTERY_RED
+        );
+
+        let repaired = BatteryLevels {
+            green_at: 10,
+            blue_at: 200,
+            yellow_at: 0,
+        }
+        .sanitize();
+        assert_eq!(
+            repaired,
+            BatteryLevels {
+                green_at: 99,
+                blue_at: 99,
+                yellow_at: 1,
+            }
+            .sanitize()
+        );
+        assert!(repaired.green_at > repaired.blue_at);
+        assert!(repaired.blue_at > repaired.yellow_at);
+        assert!(repaired.yellow_at >= 1);
+        assert!(repaired.green_at <= 100);
         for effect in RgbEffect::ALL {
             assert_eq!(RgbEffect::from_u8(effect.to_u8()), Some(effect));
         }

@@ -86,6 +86,21 @@ impl Lang {
         }
     }
 
+    pub fn rgb_battery_summary(self, green_at: u8, blue_at: u8, yellow_at: u8) -> String {
+        let s = self.strings();
+        format!(
+            "{} ≥{}% • {} ≥{}% • {} ≥{}% • {} <{}%",
+            s.rgb_color_green,
+            green_at,
+            s.rgb_color_blue,
+            blue_at,
+            s.rgb_color_yellow,
+            yellow_at,
+            s.rgb_color_red,
+            yellow_at
+        )
+    }
+
     pub fn preset_locked_edit_hint(self, name: &str) -> String {
         match self {
             Self::En => format!("Locked by {name} • Select Custom to edit"),
@@ -333,7 +348,6 @@ pub struct Strings {
     pub rgb_missing: &'static str,
     pub rgb_effect_title: &'static str,
     pub rgb_effects: [&'static str; 4],
-    pub rgb_battery_hint: &'static str,
     pub rgb_color_title: &'static str,
     pub rgb_color_white: &'static str,
     pub rgb_color_red: &'static str,
@@ -530,7 +544,6 @@ const EN: Strings = Strings {
     rgb_missing: "No RGB LED",
     rgb_effect_title: "LED effect",
     rgb_effects: ["Static", "Breathing", "Rainbow", "Battery %"],
-    rgb_battery_hint: "Green > 50% • Yellow 21–50% • Red ≤ 20%",
     rgb_color_title: "RGB color",
     rgb_color_white: "White",
     rgb_color_red: "Red",
@@ -725,7 +738,6 @@ const VI: Strings = Strings {
     rgb_missing: "Không có LED RGB",
     rgb_effect_title: "Hiệu ứng đèn",
     rgb_effects: ["Tĩnh", "Thở", "Cầu vồng", "Theo % pin"],
-    rgb_battery_hint: "Xanh trên 50% • Vàng 21–50% • Đỏ từ 20%",
     rgb_color_title: "Màu RGB",
     rgb_color_white: "Trắng",
     rgb_color_red: "Đỏ",
