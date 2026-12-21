@@ -358,7 +358,11 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     let p0 = s.rect.xy - vec2<f32>(pad, pad);
     let p1 = s.rect.xy + s.rect.zw + vec2<f32>(pad, pad);
     let sp = mix(p0, p1, c);
-    let ndc = vec2<f32>(sp.x / globals.size.x * 2.0 - 1.0, 1.0 - sp.y / globals.size.y * 2.0);
+    // Iced sets the wgpu viewport to this custom primitive's widget bounds,
+    // not the full surface. Convert surface-space coordinates into the
+    // widget's local viewport so shapes stay 1:1 with the Iced layout.
+    let viewport_pos = (sp - globals.reserved.xy) / max(globals.reserved.zw, vec2<f32>(1.0, 1.0));
+    let ndc = vec2<f32>(viewport_pos.x * 2.0 - 1.0, 1.0 - viewport_pos.y * 2.0);
     var out: VSOut;
     out.position = vec4<f32>(ndc, 0.0, 1.0);
     out.surface_pos = sp;
@@ -741,21 +745,30 @@ impl Primitive for GlassPrimitive {
         pipeline: &mut Self::Pipeline,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        _bounds: &Rectangle,
+        bounds: &Rectangle,
         viewport: &iced::widget::shader::Viewport,
     ) {
         let scene = &self.scene;
-        let logical = viewport.logical_size();
         let physical = viewport.physical_size();
         let globals = Globals {
-            size: [scene.width.max(logical.width), scene.height.max(logical.height), physical.width as f32, physical.height as f32],
+            size: [
+                scene.width.max(1.0),
+                scene.height.max(1.0),
+                physical.width as f32,
+                physical.height as f32,
+            ],
             env: [
                 if scene.backdrop.is_some() { 1.0 } else { 0.0 },
                 scene.shapes.len() as f32,
                 viewport.scale_factor(),
                 0.0,
             ],
-            reserved: [0.0; 4],
+            reserved: [
+                bounds.x,
+                bounds.y,
+                bounds.width.max(1.0),
+                bounds.height.max(1.0),
+            ],
         };
         queue.write_buffer(&pipeline.globals_buf, 0, bytemuck::bytes_of(&globals));
 
