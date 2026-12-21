@@ -108,6 +108,9 @@ pub struct GlassShape {
     pub shadow_offset: f32,
     pub bevel: f32,
     pub light: f32,
+    /// Extra neutral smoked darkening applied dynamically over bright backdrops
+    /// (`has_backdrop = true`), preserving full translucency over dark scenes.
+    pub adaptive_dark: f32,
 }
 
 #[allow(dead_code)]
@@ -127,22 +130,23 @@ impl GlassShape {
             tint_b: 1.0,
             cover: 0.10,
             refract: h * 0.20,
-            dispersion: 0.12,
+            dispersion: 0.28,
             magnification: 0.02,
             frost: 0.04,
             blur_center: 0.35,
             blur_edge: 1.8,
-            rim: 0.75,
-            top_refl: 0.30,
-            inner: 0.18,
-            caustic: 0.04,
-            saturation: 1.08,
-            edge_clear: 0.20,
+            rim: 0.90,
+            top_refl: 0.32,
+            inner: 0.14,
+            caustic: 0.06,
+            saturation: 1.14,
+            edge_clear: 0.28,
             shadow: 0.16,
             shadow_softness: 10.0,
             shadow_offset: 4.0,
             bevel,
             light: 1.0,
+            adaptive_dark: 0.0,
         }
     }
 
@@ -242,6 +246,12 @@ impl GlassShape {
         self.light = light;
         self
     }
+
+    /// Adaptive smoked veil strength applied only over bright backdrops (`0.0..=1.0`).
+    pub fn adaptive_dark(mut self, adaptive_dark: f32) -> Self {
+        self.adaptive_dark = adaptive_dark;
+        self
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -296,7 +306,7 @@ impl From<&GlassShape> for GpuShape {
             g2: [s.inner, s.caustic, s.saturation, s.edge_clear],
             g3: [s.shadow, s.shadow_softness, s.shadow_offset, 0.0],
             g4: [s.blur_center, s.blur_edge, s.light, 0.0],
-            g5: [0.0; 4],
+            g5: [s.adaptive_dark, 0.0, 0.0, 0.0],
         }
     }
 }
@@ -402,6 +412,17 @@ fn sample_backdrop(uv: vec2<f32>, lod: f32) -> vec3<f32> {
     return textureSampleLevel(backdrop_tex, backdrop_sampler, clamped, max(lod, 0.0)).rgb;
 }
 
+fn sample_backdrop_soft(uv: vec2<f32>, lod: f32, inv: vec2<f32>) -> vec3<f32> {
+    let clamped_lod = max(lod, 0.0);
+    let r = max(pow(2.0, clamped_lod) * 0.72, 0.5) * inv;
+    let c0 = sample_backdrop(uv, clamped_lod) * 0.36;
+    let c1 = sample_backdrop(uv + vec2<f32>( r.x,  r.y), clamped_lod) * 0.16;
+    let c2 = sample_backdrop(uv + vec2<f32>(-r.x,  r.y), clamped_lod) * 0.16;
+    let c3 = sample_backdrop(uv + vec2<f32>( r.x, -r.y), clamped_lod) * 0.16;
+    let c4 = sample_backdrop(uv + vec2<f32>(-r.x, -r.y), clamped_lod) * 0.16;
+    return c0 + c1 + c2 + c3 + c4;
+}
+
 @fragment
 fn fs_main(input: VSOut) -> @location(0) vec4<f32> {
     let s = shapes[input.idx];
@@ -443,33 +464,40 @@ fn fs_main(input: VSOut) -> @location(0) vec4<f32> {
     let left = clamp(-dir.x, 0.0, 1.0);
     let light = s.g4.z;
 
-    // Top sheen / reflection.
-    let top = ((1.0 - ss(-0.05, 0.75, ny)) * (1.0 - nx * 0.12) * s.g1.w * 0.6 + 0.02) * light;
-    let top_dim = pow(clamp(vec3<f32>(1.0) - vec3<f32>(1.0, 1.0, 0.72) * top, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+    // Diagonal pure-white optical sheen (crisp & restrained so glass stays clear).
+    let sheen_axis = ny * 0.82 + nx * 0.36;
+    let sheen_grad = pow(1.0 - ss(-0.45, 0.90, sheen_axis), 2.4);
+    let top_lip = (1.0 - smoothstep(0.0, max(bevel * 0.72, 3.5), -d)) * clamp(-dir.y * 0.85 + 0.15, 0.0, 1.0);
+    let sheen = (sheen_grad * s.g1.w * 0.10 + top_lip * s.g1.w * 0.11) * light;
 
-    // Inner shading: wide left band + deep ring + thin inner ring.
+    // Restrained inner glass shading (sculpts lower/side meniscus without muddying top).
     let inner = s.g2.x * light;
-    let inner_band = ss(bevel * -0.19, bevel * -0.024, d);
-    let deep_band = ss(bevel * -0.73, bevel * -0.13, d);
-    let ring_x = (d + bevel * 0.45) / max(bevel * 0.26, 0.5);
+    let inner_band = ss(bevel * -0.20, bevel * -0.02, d);
+    let ring_x = (d + bevel * 0.40) / max(bevel * 0.25, 0.5);
     let ring = exp(-ring_x * ring_x);
     var atten = 1.0;
-    let ib = clamp(inner_band * (up + left * 0.6 + right * 0.3 + down * 0.15) * inner * 2.2, 0.0, 0.95);
+    let ib = clamp(inner_band * (down * 0.70 + left * 0.40 + right * 0.32 + up * 0.12) * inner * 0.95, 0.0, 0.65);
     atten *= pow(1.0 - ib, 0.4545);
-    let db = clamp(deep_band * left * inner * 2.0, 0.0, 0.92);
-    atten *= pow(1.0 - db, 0.4545);
-    let rb = clamp(ring * (right * 0.9 + up * 0.5 + left * 0.4 + down * 0.3) * inner * 1.5, 0.0, 0.9);
+    let rb = clamp(ring * (down * 0.50 + right * 0.40 + left * 0.32 + up * 0.16) * inner * 0.55, 0.0, 0.50);
     atten *= pow(1.0 - rb, 0.4545);
 
-    // Rim light / Fresnel.
-    let rim_w = 1.15;
-    let rim_line = 1.0 - smoothstep(0.0, rim_w * 1.6, abs(d + rim_w * 1.8));
-    let fall = exp(-pow(local.y / max(30.0 * unit, 6.0), 2.0));
-    let studio = right * right * fall * 0.9 + down * down * 0.2 + left * left * 0.55;
-    let fresnel = pow(clamp(1.0 - normal.z, 0.0, 1.0), 4.0);
+    // Dual Fresnel specular rim light (top-left key light + bottom-right bounce).
+    let rim_w = 0.95;
+    let rim_line = 1.0 - smoothstep(0.0, rim_w * 1.45, abs(d + rim_w * 1.15));
+    let diag_tl = clamp((-dir.y * 0.78 - dir.x * 0.62) * 0.85 + 0.20, 0.0, 1.0);
+    let diag_br = clamp(( dir.y * 0.72 + dir.x * 0.68) * 0.80 + 0.12, 0.0, 1.0);
+    let side_glint = (left * left * 0.40 + right * right * 0.40) * exp(-pow(local.y / max(34.0 * unit, 8.0), 2.0));
+    let studio = diag_tl * diag_tl * 0.96 + diag_br * diag_br * 0.62 + side_glint;
+    let fresnel = pow(clamp(1.0 - normal.z, 0.0, 1.0), 3.4);
     let rim_strength = s.g1.z * light;
-    let rim_light = vec3<f32>(1.0) * (rim_line * studio * rim_strength + fresnel * (right * 0.55 + up * 0.85) * 0.25 * rim_strength);
-    let caustic = vec3<f32>(1.0, 0.92, 0.86) * ss(0.72, 0.98, depth) * down * s.g2.y * light;
+    let rim_light = vec3<f32>(1.0) * (
+        rim_line * studio * rim_strength * 0.82
+        + fresnel * (diag_tl * 0.58 + diag_br * 0.38 + 0.10) * 0.34 * rim_strength
+    );
+    // Subtle optical prism fringe along the curved bevel lip when dispersion > 0.
+    let prism_band = (1.0 - smoothstep(0.0, rim_w * 2.5, abs(d + rim_w * 1.55))) * s.g0.w * 0.26 * light;
+    let prism_tint = vec3<f32>(diag_tl * 0.92, (diag_tl + diag_br) * 0.42, diag_br * 0.96) * prism_band;
+    let caustic = vec3<f32>(0.97, 0.98, 1.0) * ss(0.68, 0.98, depth) * (down * 0.75 + right * 0.25) * s.g2.y * light;
 
     let has_backdrop = globals.env.x > 0.5;
     let tint_srgb = clamp(s.tint.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -477,47 +505,62 @@ fn fs_main(input: VSOut) -> @location(0) vec4<f32> {
     var out_a = 1.0;
 
     if (has_backdrop) {
-        // Refraction with chromatic dispersion.
+        // Refraction with smooth 5-tap Gaussian blur and chromatic dispersion.
         let magnified = local / (1.0 + s.g1.y * hgt);
         let bend = -dir * s.g0.z * pow(edge, 1.6);
         let center = s.rect.xy + half;
         let lod = mix(s.g4.x, s.g4.y, pow(edge, 1.3)) + log2(max(1.0 + s.g1.y * hgt, 0.5)) * 0.35;
-        let split = s.g0.w * 0.35;
+        let split = s.g0.w * 0.65;
         let at_g = center + magnified + bend;
         let at_r = center + magnified + bend * (1.0 + split);
         let at_b = center + magnified + bend * (1.0 - split);
         let inv = vec2<f32>(1.0) / globals.size.xy;
-        let tg = sample_backdrop(at_g * inv, lod);
-        let tr = sample_backdrop(at_r * inv, lod);
-        let tb = sample_backdrop(at_b * inv, lod);
+        let tg = sample_backdrop_soft(at_g * inv, lod, inv);
+        let tr = sample_backdrop_soft(at_r * inv, lod, inv);
+        let tb = sample_backdrop_soft(at_b * inv, lod, inv);
         var glass = vec3<f32>(tr.r, tg.g, tb.b);
 
         // Saturation / vibrancy.
         let luma = dot(glass, vec3<f32>(0.2126, 0.7152, 0.0722));
         glass = max(mix(vec3<f32>(luma), glass, s.g2.z), vec3<f32>(0.0));
 
-        // Top reflection darkening.
-        glass *= top_dim;
+        // Subtle pure-white diagonal optical sheen (before adaptive darkening so
+        // bright wallpapers never wash out white text).
+        glass = clamp(glass + vec3<f32>(sheen) * (vec3<f32>(1.0) - glass * 0.45), vec3<f32>(0.0), vec3<f32>(1.0));
 
-        // Tint cover fades at the rim (edge_clear), frost further veils.
-        let cover = clamp(s.tint.a * (1.0 - edge * s.g2.w), 0.0, 1.0);
+        // Tint cover fades at the rim (edge_clear), keeping bevel crystal clear.
+        let edge_fade = 1.0 - edge * s.g2.w;
+        let cover = clamp(s.tint.a * edge_fade, 0.0, 1.0);
         glass = mix(glass, tint_srgb, cover);
+
+        // Adaptive neutral smoked veil over bright backdrops only (threshold shifted
+        // to 0.32..0.92 so dark, mid-tone, sky, and sunset scenes stay crystal clear).
+        if (s.g5.x > 0.001) {
+            let bg_avg = sample_backdrop((center + local) * inv, max(lod, 5.0));
+            let bg_luma = dot(bg_avg, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let dark_veil = clamp(s.g5.x * ss(0.32, 0.92, bg_luma) * (1.0 - edge * s.g2.w * 0.85), 0.0, 0.80);
+            glass = mix(glass, vec3<f32>(0.036, 0.040, 0.046), dark_veil);
+        }
+
+        // Frost further veils toward tint.
         glass = mix(glass, tint_srgb, clamp(s.g1.x, 0.0, 1.0));
 
-        // Inner shading, specular rim, caustic (all in sRGB like the reference).
+        // Inner shading, dual Fresnel specular rim, prism fringe, caustic.
         glass *= atten;
         glass += rim_light;
+        glass += prism_tint;
         glass += caustic;
         out_srgb = clamp(glass, vec3<f32>(0.0), vec3<f32>(1.0));
         out_a = 1.0;
     } else {
         // No backdrop texture: translucent compositing over the compositor blur.
         let alpha_base = clamp(s.tint.a, 0.0, 1.0);
-        let shaded = tint_srgb * (top_dim * atten);
-        let rim_luma = dot(rim_light, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let shaded = clamp(tint_srgb * atten + vec3<f32>(sheen) * 0.65, vec3<f32>(0.0), vec3<f32>(1.0));
+        let spec = rim_light + prism_tint * 0.7;
+        let spec_luma = dot(spec, vec3<f32>(0.2126, 0.7152, 0.0722));
         let caus_luma = dot(caustic, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let a = clamp(alpha_base * atten + rim_luma * 0.65 + caus_luma * alpha_base * 0.8, 0.0, 1.0);
-        let premul_srgb = shaded * alpha_base + rim_light * 0.7 + caustic * alpha_base * 0.8;
+        let a = clamp(alpha_base * atten + spec_luma * 0.68 + caus_luma * alpha_base * 0.8 + sheen * 0.25, 0.0, 1.0);
+        let premul_srgb = shaded * alpha_base + spec * 0.72 + caustic * alpha_base * 0.8;
         out_srgb = clamp(premul_srgb / max(a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0));
         out_a = a;
     }
@@ -953,12 +996,14 @@ mod tests {
     fn shape_sizes_and_tint_roundtrip_to_gpu() {
         let shape = GlassShape::new(10.0, 20.0, 100.0, 48.0, 8.0)
             .tint(0.5, 0.6, 0.7, 0.25)
-            .refract_ratio(0.2);
+            .refract_ratio(0.2)
+            .adaptive_dark(0.58);
         assert!((shape.refract - 9.6).abs() < 1e-4);
         assert!(shape.bevel >= 4.0 && shape.bevel <= 48.0 * 0.48 + 1e-3);
         let gpu = GpuShape::from(&shape);
         assert_eq!(&gpu.rect[..], &[10.0, 20.0, 100.0, 48.0]);
         assert_eq!(gpu.tint, [0.5, 0.6, 0.7, 0.25]);
         assert_eq!(gpu.g0[2], shape.refract);
+        assert_eq!(gpu.g5[0], 0.58);
     }
 }

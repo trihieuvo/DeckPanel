@@ -789,16 +789,15 @@ fn card_head<'a>(
     r.into()
 }
 
-/// Mode C (Hybrid Depth): subtle smoked veil over unfocused cards (~76% visual
-/// luminance) so the focused card stands out naturally with zero color bias,
-/// while unfocused cards remain clear and immediately tappable.
+/// Mode C (Hybrid Depth): soft smoked veil over unfocused cards so the focused
+/// card lifts cleanly while unfocused wells keep their airy Liquid Glass clarity.
 fn card_dim_veil<'a>() -> El<'a> {
     PassiveOverlay::new(
         container(space())
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_theme| container::Style {
-                background: Some(theme::rgba(6, 8, 14, 0.24).into()),
+                background: Some(theme::rgba(6, 8, 14, 0.05).into()),
                 border: iced::border::rounded(theme::RADIUS_CARD),
                 ..container::Style::default()
             }),
@@ -1396,7 +1395,9 @@ fn bumper_hint<'a>(label: &'static str) -> El<'a> {
             .color(theme::TEXT_MUTED)
             .wrapping(iced::widget::text::Wrapping::None),
     )
-    .padding([2.0, 8.0])
+    .height(Length::Fixed(theme::BUMPER_HINT_H))
+    .padding([0.0, 8.0])
+    .align_y(Alignment::Center)
     .style(theme::bumper_hint_style)
     .into()
 }
@@ -1518,12 +1519,21 @@ fn nav_rail(app: &App, tab_indicator_pos: f32, shader_active: bool) -> El<'_> {
         left: 0.0,
     })
     .into();
-    let tab_stack = stack![
-        column(tab_buttons)
-            .spacing(theme::RAIL_GAP)
-            .width(Length::Fill),
-    ]
-    .push_under(indicator_layer);
+    let tab_stack = if shader_active {
+        // Active tab bead is painted optically inside `build_glass_scene`.
+        stack![
+            column(tab_buttons)
+                .spacing(theme::RAIL_GAP)
+                .width(Length::Fill),
+        ]
+    } else {
+        stack![
+            column(tab_buttons)
+                .spacing(theme::RAIL_GAP)
+                .width(Length::Fill),
+        ]
+        .push_under(indicator_layer)
+    };
 
     let refresh_btn = button(
         container(icons::icon(Icon::Refresh, 17.0, theme::TEXT_SECONDARY))
@@ -4087,7 +4097,7 @@ fn build_glass_scene(ui: &Ui, shader_active: bool) -> Arc<GlassScene> {
     let rail_f = |v: i32| v as f32;
     let sheet_f = |v: i32| v as f32;
 
-    // Detached vertical navigation rail: tall clear smoked glass.
+    // Detached vertical navigation rail: Clear Balanced Liquid Glass v2.1.
     let rail_shape = GlassShape::new(
         rail_f(rail.x),
         rail_f(rail.y),
@@ -4095,23 +4105,66 @@ fn build_glass_scene(ui: &Ui, shader_active: bool) -> Arc<GlassScene> {
         rail_f(rail.h).max(1.0),
         theme::RADIUS_RAIL,
     )
-    .tint(15.0 / 255.0, 18.0 / 255.0, 26.0 / 255.0, if has_backdrop { 0.58 } else if blur_active { 0.57 } else { 0.86 })
-    .refract(if has_backdrop { 15.0 } else { 0.0 })
-    .dispersion(0.14)
-    .magnify(0.012)
-    .frost(if has_backdrop { 0.06 } else { 0.08 })
-    .blur(if has_backdrop { 1.6 } else { 0.35 }, 2.6)
-    .rim(if has_backdrop { 0.86 } else { 0.70 })
-    .top_refl(0.32)
-    .inner(if blur_active || has_backdrop { 0.28 } else { 0.20 })
-    .caustic(0.05)
-    .saturation(1.14)
-    .edge_clear(0.30)
+    .tint(
+        16.0 / 255.0,
+        18.0 / 255.0,
+        21.0 / 255.0,
+        if has_backdrop { 0.07 } else if blur_active { 0.47 } else { 0.86 },
+    )
+    .adaptive_dark(if has_backdrop { 0.50 } else { 0.0 })
+    .refract(if has_backdrop { 20.0 } else { 0.0 })
+    .dispersion(0.36)
+    .magnify(0.018)
+    .frost(if has_backdrop { 0.0 } else { 0.04 })
+    .blur(if has_backdrop { 0.50 } else { 0.35 }, 1.65)
+    .rim(if has_backdrop { 1.14 } else { 0.80 })
+    .top_refl(0.36)
+    .inner(if blur_active || has_backdrop { 0.12 } else { 0.16 })
+    .caustic(0.085)
+    .saturation(1.24)
+    .edge_clear(0.46)
     .shadow(0.0, 22.0, 8.0)
     .light(1.0);
     scene.push(rail_shape);
 
-    // Main settings blade: the largest pane of glass.
+    // Floating liquid-glass bead behind the active rail tab (follows `tab_indicator` spring).
+    let max_tab = (Tab::ALL.len().saturating_sub(1)) as f32;
+    let bead_y = rail_f(rail.y)
+        + theme::RAIL_PAD_V
+        + theme::BUMPER_HINT_H
+        + theme::RAIL_GAP
+        + ui.anim.tab_indicator.value.clamp(0.0, max_tab)
+            * (theme::RAIL_TAB_HEIGHT + theme::RAIL_GAP);
+    let bead_shape = GlassShape::new(
+        rail_f(rail.x) + theme::RAIL_PAD_H,
+        bead_y,
+        (rail_f(rail.w) - theme::RAIL_PAD_H * 2.0).max(1.0),
+        theme::RAIL_TAB_HEIGHT,
+        theme::RADIUS_RAIL_TAB,
+    )
+    .tint(
+        if has_backdrop { 0.18 } else { 1.0 },
+        if has_backdrop { 0.19 } else { 1.0 },
+        if has_backdrop { 0.21 } else { 1.0 },
+        if has_backdrop { 0.14 } else { 0.18 },
+    )
+    .adaptive_dark(if has_backdrop { 0.48 } else { 0.0 })
+    .refract(if has_backdrop { 14.0 } else { 0.0 })
+    .dispersion(0.38)
+    .magnify(0.028)
+    .frost(if has_backdrop { 0.01 } else { 0.06 })
+    .blur(if has_backdrop { 0.40 } else { 0.30 }, 1.45)
+    .rim(1.56)
+    .top_refl(0.50)
+    .inner(0.08)
+    .caustic(0.095)
+    .saturation(1.26)
+    .edge_clear(0.44)
+    .shadow(0.18, 10.0, 3.0)
+    .light(1.10);
+    scene.push(bead_shape);
+
+    // Main settings blade: Clear Balanced Liquid Glass v2.1.
     let sheet_shape = GlassShape::new(
         sheet_f(sheet.x),
         sheet_f(sheet.y),
@@ -4119,18 +4172,24 @@ fn build_glass_scene(ui: &Ui, shader_active: bool) -> Arc<GlassScene> {
         sheet_f(sheet.h).max(1.0),
         theme::RADIUS_SHEET,
     )
-    .tint(12.0 / 255.0, 14.0 / 255.0, 20.0 / 255.0, if has_backdrop { 0.62 } else if blur_active { 0.60 } else { 0.88 })
-    .refract(if has_backdrop { 26.0 } else { 0.0 })
-    .dispersion(0.14)
-    .magnify(0.010)
-    .frost(if has_backdrop { 0.06 } else { 0.07 })
-    .blur(if has_backdrop { 1.8 } else { 0.35 }, 2.8)
-    .rim(if has_backdrop { 0.92 } else { 0.74 })
-    .top_refl(0.34)
-    .inner(if blur_active || has_backdrop { 0.30 } else { 0.22 })
-    .caustic(0.055)
-    .saturation(1.14)
-    .edge_clear(0.30)
+    .tint(
+        14.0 / 255.0,
+        15.0 / 255.0,
+        18.0 / 255.0,
+        if has_backdrop { 0.08 } else if blur_active { 0.48 } else { 0.88 },
+    )
+    .adaptive_dark(if has_backdrop { 0.54 } else { 0.0 })
+    .refract(if has_backdrop { 28.0 } else { 0.0 })
+    .dispersion(0.36)
+    .magnify(0.015)
+    .frost(if has_backdrop { 0.0 } else { 0.04 })
+    .blur(if has_backdrop { 0.55 } else { 0.35 }, 1.75)
+    .rim(if has_backdrop { 1.18 } else { 0.84 })
+    .top_refl(0.38)
+    .inner(if blur_active || has_backdrop { 0.13 } else { 0.16 })
+    .caustic(0.095)
+    .saturation(1.24)
+    .edge_clear(0.46)
     .shadow(0.0, 22.0, 8.0)
     .light(1.0);
     scene.push(sheet_shape);

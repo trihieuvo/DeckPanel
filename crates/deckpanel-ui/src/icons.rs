@@ -315,11 +315,12 @@ impl canvas::Program<Message> for LiquidFillProgram {
         let w = bounds.width.max(1.0);
         let h = bounds.height.max(1.0);
 
-        let thumb_r = 8.0_f32;
+        let thumb_hw = 11.0_f32;
+        let thumb_hh = 7.0_f32;
         let rail_h = 6.0_f32;
         let rail_r = rail_h * 0.5;
-        let rail_x = thumb_r;
-        let rail_w = (w - thumb_r * 2.0).max(1.0);
+        let rail_x = thumb_hw;
+        let rail_w = (w - thumb_hw * 2.0).max(1.0);
         let rail_y = (h - rail_h) * 0.5;
 
         // Recessed smoked optical track
@@ -346,7 +347,7 @@ impl canvas::Program<Message> for LiquidFillProgram {
                 border::Radius::new(fr),
             );
             let (left_color, right_color) = if self.enabled {
-                (theme::rgba(255, 255, 255, 0.46), theme::rgba(255, 255, 255, 0.90))
+                (theme::rgba(255, 255, 255, 0.52), theme::rgba(255, 255, 255, 0.94))
             } else {
                 (theme::rgba(165, 178, 200, 0.22), theme::rgba(165, 178, 200, 0.36))
             };
@@ -356,27 +357,54 @@ impl canvas::Program<Message> for LiquidFillProgram {
             frame.fill(&fill_path, grad);
         }
 
-        // Crisp circular optical glass thumb
+        // Translucent liquid-glass droplet pill thumb
         let cx = rail_x + fill_w;
         let cy = h * 0.5;
-        let halo = Path::circle(Point::new(cx, cy), thumb_r + 1.25);
-        frame.fill(&halo, theme::rgba(0, 0, 0, if self.enabled { 0.34 } else { 0.22 }));
-
-        let thumb = Path::circle(Point::new(cx, cy), thumb_r);
-        frame.fill(
-            &thumb,
-            if self.enabled {
-                Color::from_rgba8(255, 255, 255, 0.98)
-            } else {
-                Color::from_rgba8(200, 210, 225, 0.55)
-            },
+        let halo = Path::rounded_rectangle(
+            Point::new(cx - thumb_hw - 1.2, cy - thumb_hh - 0.5),
+            Size::new((thumb_hw + 1.2) * 2.0, (thumb_hh + 1.2) * 2.0),
+            border::Radius::new(thumb_hh + 1.2),
         );
+        frame.fill(&halo, theme::rgba(0, 0, 0, if self.enabled { 0.30 } else { 0.18 }));
+
+        let thumb = Path::rounded_rectangle(
+            Point::new(cx - thumb_hw, cy - thumb_hh),
+            Size::new(thumb_hw * 2.0, thumb_hh * 2.0),
+            border::Radius::new(thumb_hh),
+        );
+        let thumb_grad = Linear::new(Point::new(cx, cy - thumb_hh), Point::new(cx, cy + thumb_hh))
+            .add_stop(
+                0.0,
+                theme::rgba(255, 255, 255, if self.enabled { 0.98 } else { 0.58 }),
+            )
+            .add_stop(
+                0.55,
+                theme::rgba(236, 240, 246, if self.enabled { 0.86 } else { 0.48 }),
+            )
+            .add_stop(
+                1.0,
+                theme::rgba(255, 255, 255, if self.enabled { 0.92 } else { 0.52 }),
+            );
+        frame.fill(&thumb, thumb_grad);
         frame.stroke(
             &thumb,
             Stroke::default()
-                .with_color(theme::rgba(255, 255, 255, if self.enabled { 0.9 } else { 0.35 }))
-                .with_width(0.8),
+                .with_color(theme::rgba(255, 255, 255, if self.enabled { 0.95 } else { 0.40 }))
+                .with_width(1.0),
         );
+        if self.enabled {
+            let spec_line = Path::line(
+                Point::new(cx - thumb_hw * 0.48, cy - thumb_hh + 2.0),
+                Point::new(cx + thumb_hw * 0.48, cy - thumb_hh + 2.0),
+            );
+            frame.stroke(
+                &spec_line,
+                Stroke::default()
+                    .with_color(theme::rgba(255, 255, 255, 0.95))
+                    .with_width(1.2)
+                    .with_line_cap(LineCap::Round),
+            );
+        }
 
         vec![frame.into_geometry()]
     }

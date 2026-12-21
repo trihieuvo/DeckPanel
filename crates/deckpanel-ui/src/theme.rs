@@ -47,6 +47,7 @@ pub const LAYER_SURFACE_WIDTH: u32 = (PANEL_WIDTH + SHADOW_PAD_LEFT + SHADOW_PAD
 pub const RAIL_PAD_V: f32 = 10.0;
 pub const RAIL_PAD_H: f32 = 6.0;
 pub const RAIL_GAP: f32 = 5.0;
+pub const BUMPER_HINT_H: f32 = 18.0;
 pub const RAIL_TAB_HEIGHT: f32 = 54.0;
 pub const RAIL_ICON_BTN_SIZE: f32 = 38.0;
 
@@ -104,18 +105,18 @@ pub const RAIL_ICON_SIZE: f32 = 18.0;
 // Concentric corner radii (restrained optical geometry)
 // ---------------------------------------------------------------------------
 
-pub const RADIUS_RAIL: f32 = 14.0;
-pub const RADIUS_SHEET: f32 = 16.0;
-pub const RADIUS_CARD: f32 = 11.0;
-pub const RADIUS_SUB_CARD: f32 = 9.0;
-pub const RADIUS_TRACK: f32 = 9.0;
-pub const RADIUS_PILL: f32 = 7.0;
-pub const RADIUS_RAIL_TAB: f32 = 9.0;
-pub const RADIUS_RAIL_ICON_BTN: f32 = 9.0;
-pub const RADIUS_BUMPER: f32 = 5.0;
-pub const RADIUS_METRIC_TILE: f32 = 9.0;
-pub const RADIUS_FAN_CHIP: f32 = 7.0;
-pub const RADIUS_BANNER: f32 = 9.0;
+pub const RADIUS_RAIL: f32 = 22.0;
+pub const RADIUS_SHEET: f32 = 26.0;
+pub const RADIUS_CARD: f32 = 16.0;
+pub const RADIUS_SUB_CARD: f32 = 13.0;
+pub const RADIUS_TRACK: f32 = 14.0;
+pub const RADIUS_PILL: f32 = 999.0;
+pub const RADIUS_RAIL_TAB: f32 = 16.0;
+pub const RADIUS_RAIL_ICON_BTN: f32 = 999.0;
+pub const RADIUS_BUMPER: f32 = 6.0;
+pub const RADIUS_METRIC_TILE: f32 = 12.0;
+pub const RADIUS_FAN_CHIP: f32 = 10.0;
+pub const RADIUS_BANNER: f32 = 12.0;
 pub const RADIUS_FULL: f32 = 999.0;
 
 // ---------------------------------------------------------------------------
@@ -142,26 +143,25 @@ pub const RAIL_TOP: Color = rgba(24, 27, 36, 0.86);
 pub const RAIL_BOT: Color = rgba(12, 14, 20, 0.90);
 
 // Glass surfaces when standard Wayland compositor blur (`ext_background_effect_v1`) is active.
-// Translucent smoked obsidian (0.55–0.62) lets KWin/Wayland blur refract color & light
-// while preserving crisp white-text readability even over bright daylight wallpapers.
-pub const SHELL_BLUR_TOP: Color = rgba(15, 18, 26, 0.55);
-pub const SHELL_BLUR_MID: Color = rgba(10, 12, 18, 0.62);
-pub const SHELL_BLUR_BOT: Color = rgba(14, 17, 25, 0.57);
+// Balanced Liquid Glass v2: airy smoked obsidian (0.48–0.54) lets Wayland blur
+// shine through; GPU shader mode uses lower base cover + adaptive_dark.
+pub const SHELL_BLUR_TOP: Color = rgba(15, 18, 26, 0.45);
+pub const SHELL_BLUR_MID: Color = rgba(10, 12, 18, 0.49);
+pub const SHELL_BLUR_BOT: Color = rgba(14, 17, 25, 0.46);
 
-pub const RAIL_BLUR_TOP: Color = rgba(15, 18, 26, 0.57);
-pub const RAIL_BLUR_BOT: Color = rgba(10, 12, 18, 0.62);
+pub const RAIL_BLUR_TOP: Color = rgba(15, 18, 26, 0.46);
+pub const RAIL_BLUR_BOT: Color = rgba(10, 12, 18, 0.49);
 
 // Focus Mode C (Hybrid Depth + Specular Prism Rim):
-// Unfocused cards recede gently as calm dark wells; focused card rises with a
-// subtle luminous top wash + pure white directional specular prism bevel.
-pub const CARD_TOP: Color = rgba(6, 8, 14, 0.30);
-pub const CARD_BOT: Color = rgba(5, 7, 12, 0.24);
-pub const CARD_FOCUS_TOP: Color = rgba(255, 255, 255, 0.11);
-pub const CARD_FOCUS_BOT: Color = rgba(12, 15, 24, 0.38);
+// Airy frosted white glass wells replace muddy stacked black boxes.
+pub const CARD_TOP: Color = rgba(255, 255, 255, 0.065);
+pub const CARD_BOT: Color = rgba(255, 255, 255, 0.02);
+pub const CARD_FOCUS_TOP: Color = rgba(255, 255, 255, 0.14);
+pub const CARD_FOCUS_BOT: Color = rgba(255, 255, 255, 0.05);
 
-pub const SUB_CARD_BG: Color = rgba(0, 0, 0, 0.32);
-pub const TRACK_BG: Color = rgba(0, 0, 0, 0.38);
-pub const GRAPH_BG: Color = rgba(0, 0, 0, 0.34);
+pub const SUB_CARD_BG: Color = rgba(255, 255, 255, 0.04);
+pub const TRACK_BG: Color = rgba(0, 0, 0, 0.18);
+pub const GRAPH_BG: Color = rgba(0, 0, 0, 0.14);
 
 // Tactile glass keys & segments (pure achromatic frosted glass lenses)
 pub const GLASS_KEY_TOP: Color = rgba(255, 255, 255, 0.11);
@@ -180,17 +180,17 @@ pub const GLASS_PILL_DISABLED: Color = rgba(255, 255, 255, 0.03);
 pub const GLASS_TRACK: Color = rgba(0, 0, 0, 0.36);
 
 // Hairline borders & dividers (outer & focused prism rims are drawn by `icons`)
-pub const RIM_CARD: Color = rgba(255, 255, 255, 0.075);
-pub const RIM_CARD_FOCUS: Color = rgba(255, 255, 255, 0.48);
-pub const RIM_TRACK: Color = rgba(255, 255, 255, 0.085);
-pub const RIM_KEY: Color = rgba(255, 255, 255, 0.16);
-pub const RIM_LENS: Color = rgba(255, 255, 255, 0.44);
-pub const DIVIDER: Color = rgba(255, 255, 255, 0.09);
+pub const RIM_CARD: Color = rgba(255, 255, 255, 0.125);
+pub const RIM_CARD_FOCUS: Color = rgba(255, 255, 255, 0.54);
+pub const RIM_TRACK: Color = rgba(255, 255, 255, 0.12);
+pub const RIM_KEY: Color = rgba(255, 255, 255, 0.18);
+pub const RIM_LENS: Color = rgba(255, 255, 255, 0.48);
+pub const DIVIDER: Color = rgba(255, 255, 255, 0.11);
 
 // Text hierarchy (high alpha preserved for crisp contrast over bright scenes)
 pub const TEXT_PRIMARY: Color = rgba(252, 253, 255, 0.98);
-pub const TEXT_SECONDARY: Color = rgba(220, 226, 236, 0.90);
-pub const TEXT_MUTED: Color = rgba(190, 198, 214, 0.82);
+pub const TEXT_SECONDARY: Color = rgba(228, 232, 240, 0.92);
+pub const TEXT_MUTED: Color = rgba(208, 214, 224, 0.88);
 
 // Focus Mode C: subtle receding luminance for unfocused cards (~76% contrast)
 pub const TEXT_DIM_PRIMARY: Color = rgba(214, 220, 230, 0.76);
