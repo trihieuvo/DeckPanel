@@ -18,6 +18,16 @@ use futures_util::Stream;
 use zbus::OwnedVariant;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static OUTPUT_NAME: Mutex<Option<String>> = Mutex::new(None);
+
+/// Name of the output the layer surface was placed on (e.g. `eDP-1`). Without
+/// it the capture shows the *active* screen, which on a multi-monitor setup is
+/// often not the one the overlay sits on.
+pub fn set_output_name(name: &str) {
+    if let Ok(mut slot) = OUTPUT_NAME.lock() {
+        *slot = Some(name.to_owned());
+    }
+}
 
 /// Which edge/region of the output the layer surface occupies.
 /// KWin's screenshot API works in output coordinates; our layer surfaces span
@@ -32,20 +42,34 @@ pub enum SurfaceAnchor {
 }
 
 /// Captured backdrop, already cropped to the layer surface and RGBA8 (sRGB).
-/// `mip_levels[0]` is level 0; further levels are box-downsampled copies used
-/// by the shader's `textureSampleLevel` frost/edge blur.
+/// `mip_levels[0]` is level 0; further levels are downsampled *and blurred*
+/// copies, so the shader gets a smooth frost from a single trilinear fetch.
 #[derive(Debug, Clone)]
 pub struct BackdropImage {
     pub id: u64,
     pub width: u32,
+    #[allow(dead_code)]
     pub height: u32,
     pub mip_levels: Vec<Vec<u8>>,
     pub mip_dims: Vec<(u32, u32)>,
+    /// Mean sRGB luma of the region behind the surface, 0..=1.
+    pub mean_luma: f32,
 }
 
 impl BackdropImage {
     fn new(levels: Vec<Vec<u8>>, dims: Vec<(u32, u32)>) -> Self {
+        let mean_luma = levels.first().map_or(0.0, |base| {
+            let (mut sum, mut count) = (0.0f64, 0u64);
+            for px in base.as_chunks::<4>().0.iter().step_by(31) {
+                sum += 0.2126 * f64::from(px[0])
+                    + 0.7152 * f64::from(px[1])
+                    + 0.0722 * f64::from(px[2]);
+                count += 1;
+            }
+            (sum / count.max(1) as f64 / 255.0) as f32
+        });
         Self {
+            mean_luma,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             width: dims.first().map(|d| d.0).unwrap_or(1),
             height: dims.first().map(|d| d.1).unwrap_or(1),
@@ -146,24 +170,36 @@ async fn capture_async(
 
     let conn = zbus::Connection::session().await.ok()?;
     let fd = zbus::wire::Fd::Owned(writer.into());
-    let options: HashMap<String, OwnedVariant> = HashMap::new();
-    let body = (options, fd);
-    let reply = conn
-        .call_method(
-            Some("org.kde.KWin.ScreenShot2"),
-            "/org/kde/KWin/ScreenShot2",
-            Some("org.kde.KWin.ScreenShot2"),
-            "CaptureActiveScreen",
-            &body,
-        )
-        .await;
-    let reply = match reply {
-        Ok(r) => r,
-        Err(_) => return None,
+    let options = HashMap::from([(
+        "native-resolution".to_owned(),
+        OwnedVariant::from(true),
+    )]);
+    let output = OUTPUT_NAME.lock().ok().and_then(|slot| slot.clone());
+    // The bodies own our copy of the pipe's write end; dropping them lets the
+    // reader thread see EOF once KWin's writer finishes.
+    let reply = match output {
+        Some(name) => {
+            conn.call_method(
+                Some("org.kde.KWin.ScreenShot2"),
+                "/org/kde/KWin/ScreenShot2",
+                Some("org.kde.KWin.ScreenShot2"),
+                "CaptureScreen",
+                &(name, options, fd),
+            )
+            .await
+        }
+        None => {
+            conn.call_method(
+                Some("org.kde.KWin.ScreenShot2"),
+                "/org/kde/KWin/ScreenShot2",
+                Some("org.kde.KWin.ScreenShot2"),
+                "CaptureActiveScreen",
+                &(options, fd),
+            )
+            .await
+        }
     };
-    // Close our copy of the pipe's write end so the reader thread sees EOF
-    // once KWin's writer finishes; the reply metadata is already in hand.
-    drop(body);
+    let reply = reply.ok()?;
     let results: HashMap<String, OwnedVariant> = match reply.body().deserialize() {
         Ok(r) => r,
         Err(_) => return None,
@@ -195,14 +231,14 @@ async fn capture_async(
                     rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
                 }
             }
-            // QImage::Format_RGBA8888 — byte-ordered R,G,B,A.
-            17 => {
+            // QImage::Format_RGBA8888(_Premultiplied) — byte-ordered R,G,B,A.
+            17 | 18 => {
                 for px in row.chunks_exact(4) {
                     rgba.extend_from_slice(&[px[0], px[1], px[2], px[3]]);
                 }
             }
-            // QImage::Format_RGB32 / ARGB32 — memory B,G,R,A/x on little endian.
-            4 | 5 => {
+            // QImage::Format_RGB32 / ARGB32(_Premultiplied) — memory B,G,R,A/x.
+            4..=6 => {
                 for px in row.chunks_exact(4) {
                     rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
                 }
@@ -217,19 +253,18 @@ async fn capture_async(
         }
     }
 
-    // KWin's ScreenShot2 without `native-resolution` returns one pixel per
-    // logical output pixel. Layer surfaces are docked to the bottom/right of
-    // the output (and may be inset by a panel strut), so crop the surface
-    // strip from the bottom-right corner in logical pixels.
+    // Layer surfaces are docked to the bottom/right of the output (and may be
+    // inset by a panel strut), so crop the surface strip from the bottom-right
+    // corner, converting the logical surface size to captured pixels.
+    let scale = results
+        .get("scale")
+        .and_then(|v| f64::try_from(v).ok())
+        .filter(|s| *s >= 0.5)
+        .unwrap_or(1.0) as f32;
     let (crop_x, crop_y, crop_w, crop_h) = match anchor {
-        SurfaceAnchor::BottomFullWidth => {
-            let w_target = (surface_w.round() as u32).clamp(1, width);
-            let h_target = (surface_h.round() as u32).clamp(1, height);
-            (width - w_target, height - h_target, w_target, h_target)
-        }
-        SurfaceAnchor::RightFullHeight => {
-            let w_target = (surface_w.round() as u32).clamp(1, width);
-            let h_target = (surface_h.round() as u32).clamp(1, height);
+        SurfaceAnchor::BottomFullWidth | SurfaceAnchor::RightFullHeight => {
+            let w_target = ((surface_w * scale).round() as u32).clamp(1, width);
+            let h_target = ((surface_h * scale).round() as u32).clamp(1, height);
             (width - w_target, height - h_target, w_target, h_target)
         }
     };
@@ -285,11 +320,33 @@ fn build_mips(mut level: Vec<u8>, mut width: u32, mut height: u32) -> BackdropIm
                 next[o + 3] = (a / n) as u8;
             }
         }
-        level = next;
+        level = soften(&next, nw as usize, nh as usize);
         width = nw;
         height = nh;
     }
     BackdropImage::new(levels, dims)
+}
+
+/// A 3×3 binomial blur, so upscaled mip levels read as frost instead of blocks.
+fn soften(src: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let pass = |src: &[u8], dx: usize, dy: usize| {
+        let mut out = vec![0u8; src.len()];
+        for y in 0..height {
+            for x in 0..width {
+                let before = (y.saturating_sub(dy) * width + x.saturating_sub(dx)) * 4;
+                let after = ((y + dy).min(height - 1) * width + (x + dx).min(width - 1)) * 4;
+                let at = (y * width + x) * 4;
+                for c in 0..4 {
+                    let sum = u32::from(src[before + c])
+                        + 2 * u32::from(src[at + c])
+                        + u32::from(src[after + c]);
+                    out[at + c] = ((sum + 2) / 4) as u8;
+                }
+            }
+        }
+        out
+    };
+    pass(&pass(src, 1, 0), 0, 1)
 }
 
 #[cfg(test)]

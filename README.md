@@ -19,7 +19,7 @@ DeckPanel is a fast, floating overlay panel designed for handheld gaming on Linu
 ## Highlights
 
 - **Pure Achromatic Optical Liquid Glass UI**
-  - Detached floating navigation rail + main glass blade with tight concentric radii (`16 / 14 / 11 / 9 / 7 px`), directional `1.25 px` specular bevel rims, and **Focus Mode C** (subtle depth dimming on unfocused cards + pure-white directional prism highlight on the focused card—zero neon clutter).
+  - Detached floating navigation rail + main glass blade with concentric radii. Cards and buttons are clear glass; the gamepad cursor is a ringed droplet that flows from card to button to tab. Without the GPU backend, focus is shown by dimming unfocused cards and highlighting the focused one.
   - **Portable across DEs, WMs, and VMs:** Uses standard Wayland protocols (`wlr-layer-shell` + `ext_background_effect_manager_v1` background blur) and 2D vector canvas rendering (`wgpu` GPU first, with automatic `tiny-skia` CPU fallback and high-contrast obsidian glass tint when compositor blur is unavailable). Automatically falls back to a standard floating window on GNOME, X11, or VMs.
 - **Ergonomic 6-Tab Layout & Unified Controls**
   - **Quick:** 3-mode Controller switcher (`Xbox 360` / `Mouse + KB` / `Steam Deck`), Quick Actions (`Steam FPS (F10)` / `Virtual Keyboard` / `Screenshot`), Brightness, Volume (+ Mute), Wi-Fi, Bluetooth.
@@ -68,13 +68,14 @@ Instead of modifying game configs or requiring MangoHud, `deckpaneld` exposes a 
 
 ### Optical Liquid Glass Shader (`wgpu` WGSL)
 
-On the GPU (`wgpu`) layer-shell backend every glass surface is painted by one instanced fragment shader ([`crates/deckpanel-ui/src/glass.rs`](crates/deckpanel-ui/src/glass.rs)) adapted from the MIT-licensed optical model of [bilalgursen/liquid-glass](https://github.com/bilalgursen/liquid-glass):
+On the GPU (`wgpu`) layer-shell backend every glass surface is painted by one fragment shader ([`crates/deckpanel-ui/src/glass.rs`](crates/deckpanel-ui/src/glass.rs)), with optics adapted from the MIT-licensed [bilalgursen/liquid-glass](https://github.com/bilalgursen/liquid-glass). `glass.rs`, `surface.rs` and `backdrop.rs` are identical in GlassKey and DeckPanel.
 
-- rounded-rect SDF → bevel height field → backdrop refraction with chromatic dispersion and magnification → mip-mapped frost/edge blur → top reflection → inner shading → Fresnel specular rim → caustic → drop shadow, drawn in a single instanced draw call (no extra redraw loop; Iced stays event-driven).
-- **Real backdrop capture on KDE Plasma/KWin:** once per open, the layer behind the overlay is captured through KWin's `org.kde.KWin.ScreenShot2.CaptureActiveScreen` D-Bus service (async, off the UI thread; KWin hides the caller's own windows so the overlay is never in its own backdrop) and uploaded as mip-mapped `uBack` texture so keys/blades truly refract what is behind them.
-- **Automatic fallback:** if capture is unavailable/timed out (GNOME, X11, VMs, gamescope, `DECKPANEL_NO_CAPTURE=1`), the shader composites translucent tint + bevel/rim/caustic/shadow over the compositor's `ext_background_effect_v1` blur. On CPU `tiny-skia` the original Iced gradient theme remains untouched.
-- Glass spring motion: focused-key pulse and layer-switch swell use damped springs (`Spring` in `glass.rs`); DeckPanel keeps its existing `Spring`-driven tab indicator/entrance animations.
-- Disable backdrop capture with `DECKPANEL_NO_CAPTURE=1` if you prefer pure compositor-blur glass or want zero capture work.
+- **Clear but readable:** instead of laying a milky tint over the backdrop, each material remaps its brightness into a narrow range and keeps (boosts) its colour. The tone follows what is behind: bright wallpaper gives light glass with dark ink, dark wallpaper gives dark glass with white ink.
+- **Edge optics:** rounded bezel refraction with a little dispersion, a rim lit from the upper left, frost that sharpens towards the edge, and a soft shadow.
+- **Press and focus motion:** cards, pills and rail tabs swell and light up when pressed; the gamepad cursor is a water droplet that stretches towards the next target, necks, and pulls its tail in ([`surface.rs`](crates/deckpanel-ui/src/surface.rs)). Frames are only drawn while something moves.
+- **Real backdrop capture on KDE Plasma/KWin:** once per open, the screen hosting the overlay is captured through `org.kde.KWin.ScreenShot2` (async, off the UI thread; KWin hides the caller's own windows). The picture is not live: what changes behind an open overlay is not reflected.
+- **Automatic fallback:** without capture (GNOME, X11, VMs, gamescope, `DECKPANEL_NO_CAPTURE=1`) the glass is a translucent tint over the compositor's blur. On CPU `tiny-skia` the plain Iced theme is used.
+- Tuning: `GLASS_TONE=light|dark` forces the tone; `GLASS_SLOWMO=8` slows every glass animation down 8×.
 
 ---
 

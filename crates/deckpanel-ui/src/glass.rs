@@ -1,18 +1,22 @@
-//! Optical Liquid Glass background renderer for Iced 0.14 + `wgpu`.
+//! Liquid Glass renderer for Iced 0.14 + `wgpu`, shared verbatim by GlassKey and DeckPanel.
 //!
-//! A single instanced WGSL shader draws every glass surface in one draw call:
-//! rounded-rect SDF → bevel height field → backdrop refraction + chromatic
-//! dispersion → frost/edge blur → top sheen → inner shading → Fresnel rim light
-//! → caustic → drop shadow. When a real screen backdrop is available
-//! (`BackdropImage`, captured once from the desktop behind the overlay) the
-//! glass refracts it; otherwise the shader composites translucent tint + specular
-//! optics over the compositor's `ext_background_effect_v1` blur.
+//! Every glass surface is one instance of a single WGSL shader:
+//! rounded-rect SDF (optionally melted into a second "droplet" box) → bezel
+//! refraction → frost → luminance remap ("vibrancy") → tint → rim light →
+//! press light → drop shadow.
 //!
-//! Ported/adapted from the optical model of bilalgursen/liquid-glass (MIT,
-//! Copyright (c) 2026 Bilal Abdullah Gürşen) to WGSL/Iced with explicit
-//! attribution. The look constants are kept close to the reference.
+//! Legibility comes from the luminance remap, not from an opaque veil: whatever
+//! lies behind keeps its colour and shape, but its brightness is squeezed into
+//! a range that always contrasts with the ink of the current [`Tone`].
+//!
+//! The bezel bend, rim light, press light and squash/bridge motion follow the
+//! optics of bilalgursen/liquid-glass (MIT, Copyright (c) 2026 Bilal Abdullah
+//! Gürşen) and its Glisse/Glass-HQ sources, rewritten in WGSL.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU32, Ordering},
+};
 
 use bytemuck::{Pod, Zeroable};
 use iced::{
@@ -23,8 +27,47 @@ use iced_renderer::wgpu::wgpu;
 
 use crate::backdrop::BackdropImage;
 
+// ---------------------------------------------------------------------------
+// Tone
+// ---------------------------------------------------------------------------
 
-/// Lightweight damped spring used to animate glass swell/focus pulses.
+/// Which way the glass leans: dark glass with white ink, or light glass with dark ink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Dark,
+    Light,
+}
+
+/// Backdrops brighter than this (mean sRGB luma) get light glass.
+const LIGHT_ABOVE: f32 = 0.62;
+
+static LIGHT_TONE: AtomicBool = AtomicBool::new(false);
+
+pub fn tone() -> Tone {
+    if LIGHT_TONE.load(Ordering::Relaxed) {
+        Tone::Light
+    } else {
+        Tone::Dark
+    }
+}
+
+/// Picks the tone for a backdrop. `GLASS_TONE=light|dark` overrides the choice.
+pub fn adapt_tone(mean_luma: f32) -> Tone {
+    let tone = match std::env::var("GLASS_TONE").as_deref() {
+        Ok("light") => Tone::Light,
+        Ok("dark") => Tone::Dark,
+        _ if mean_luma > LIGHT_ABOVE => Tone::Light,
+        _ => Tone::Dark,
+    };
+    LIGHT_TONE.store(tone == Tone::Light, Ordering::Relaxed);
+    tone
+}
+
+// ---------------------------------------------------------------------------
+// Motion
+// ---------------------------------------------------------------------------
+
+/// Lightweight damped spring.
 #[derive(Debug, Clone, Copy)]
 pub struct Spring {
     pub value: f32,
@@ -78,217 +121,579 @@ impl Spring {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GlassShape {
+/// `GLASS_SLOWMO=8` plays every glass animation eight times slower (for tuning).
+pub fn motion_dt(dt: f32) -> f32 {
+    static SLOW: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    let slow = *SLOW.get_or_init(|| {
+        std::env::var("GLASS_SLOWMO")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| *v >= 1.0)
+            .unwrap_or(1.0)
+    });
+    dt / slow
+}
+
+/// Axis-aligned box in logical px.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Area {
     pub x: f32,
     pub y: f32,
     pub w: f32,
     pub h: f32,
+}
+
+impl Area {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn center(self) -> (f32, f32) {
+        (self.x + self.w * 0.5, self.y + self.h * 0.5)
+    }
+
+    pub fn grow(self, dx: f32, dy: f32) -> Self {
+        Self::new(self.x - dx, self.y - dy, self.w + dx * 2.0, self.h + dy * 2.0)
+    }
+
+    /// Fraction of `other` covered by `self`, 0..=1.
+    #[allow(dead_code)]
+    pub fn cover_of(self, other: Area) -> f32 {
+        let w = (self.x + self.w).min(other.x + other.w) - self.x.max(other.x);
+        let h = (self.y + self.h).min(other.y + other.h) - self.y.max(other.y);
+        if w <= 0.0 || h <= 0.0 || other.w <= 0.0 || other.h <= 0.0 {
+            0.0
+        } else {
+            ((w * h) / (other.w * other.h)).min(1.0)
+        }
+    }
+}
+
+/// The trailing part of a droplet, melted into the head by `smooth` px with a
+/// bridge of radius `neck` between the two centres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Blob {
+    pub area: Area,
     pub radius: f32,
-    /// sRGB tint colour and cover alpha.
-    pub tint_r: f32,
-    pub tint_g: f32,
-    pub tint_b: f32,
-    pub cover: f32,
-    /// Rim refraction pull in logical px.
-    pub refract: f32,
-    pub dispersion: f32,
-    pub magnification: f32,
-    pub frost: f32,
-    pub blur_center: f32,
-    pub blur_edge: f32,
-    pub rim: f32,
-    pub top_refl: f32,
-    pub inner: f32,
-    pub caustic: f32,
+    pub smooth: f32,
+    pub neck: f32,
+}
+
+/// What a [`Droplet`] looks like this frame.
+#[derive(Debug, Clone, Copy)]
+pub struct DropFrame {
+    pub head: Area,
+    pub tail: Option<Blob>,
+    /// 1 = resting on its target, 0 = a clear lens in flight.
+    pub solid: f32,
+}
+
+/// A liquid highlight that moves between targets like a water drop: the head
+/// springs ahead, the tail follows late, and a bridge between them thins out
+/// until the tail is swallowed.
+#[derive(Debug, Clone, Copy)]
+pub struct Droplet {
+    head: [Spring; 4],
+    tail: [Spring; 4],
+    target: Option<Area>,
+}
+
+impl Default for Droplet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Droplet {
+    pub const fn new() -> Self {
+        Self {
+            // Centre x/y and size; the head overshoots a little, the tail does not.
+            head: [
+                Spring::new(0.0, 23.0, 0.70),
+                Spring::new(0.0, 23.0, 0.70),
+                Spring::new(0.0, 19.0, 0.62),
+                Spring::new(0.0, 16.0, 0.55),
+            ],
+            tail: [
+                Spring::new(0.0, 9.5, 0.95),
+                Spring::new(0.0, 9.5, 0.95),
+                Spring::new(0.0, 12.0, 0.95),
+                Spring::new(0.0, 12.0, 0.95),
+            ],
+            target: None,
+        }
+    }
+
+    /// Forget the target; the next one is taken without motion.
+    pub fn clear(&mut self) {
+        self.target = None;
+    }
+
+    /// Sends the drop to `area`. Returns true when the target changed.
+    pub fn retarget(&mut self, area: Area) -> bool {
+        if self.target == Some(area) {
+            return false;
+        }
+        let (cx, cy) = area.center();
+        let goal = [cx, cy, area.w, area.h];
+        if self.target.is_none() {
+            for ((head, tail), v) in self.head.iter_mut().zip(&mut self.tail).zip(goal) {
+                head.snap_to(v);
+                tail.snap_to(v);
+            }
+        } else {
+            // A very long hop (wrap-around) would drag a thread across the whole
+            // surface: start close to the destination instead and pop in.
+            let (dx, dy) = (cx - self.head[0].value, cy - self.head[1].value);
+            let reach = (area.h * 4.5).max(area.w * 2.6);
+            let dist = dx.hypot(dy);
+            if dist > reach {
+                let keep = area.h * 0.9 / dist;
+                for (i, d) in [dx, dy].into_iter().enumerate() {
+                    let from = goal[i] - d * keep;
+                    self.head[i].snap_to(from);
+                    self.tail[i].snap_to(from);
+                }
+                for (i, size) in [area.w, area.h].into_iter().enumerate() {
+                    self.head[i + 2].snap_to(size * 0.72);
+                    self.tail[i + 2].snap_to(size * 0.72);
+                }
+            }
+            for ((head, tail), v) in self.head.iter_mut().zip(&mut self.tail).zip(goal) {
+                head.set_target(v);
+                tail.set_target(v);
+            }
+        }
+        self.target = Some(area);
+        true
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.target.is_some() && self.head.iter().chain(&self.tail).any(|s| !s.is_settled())
+    }
+
+    pub fn step(&mut self, dt: f32) -> bool {
+        let mut moving = false;
+        for spring in self.head.iter_mut().chain(&mut self.tail) {
+            moving |= spring.step(dt);
+        }
+        moving
+    }
+
+    pub fn frame(&self) -> Option<DropFrame> {
+        let target = self.target?;
+        let [cx, cy, mut w, mut h] = self.head.map(|s| s.value);
+        let [tx, ty, tw, th] = self.tail.map(|s| s.value);
+        let travel = (tx - cx).hypot(ty - cy);
+        let size = target.h.min(target.w).max(8.0);
+        let apart = (travel / size).min(1.0);
+        // Water is conserved: what is left behind comes out of the head.
+        w *= 1.0 - 0.16 * apart;
+        h *= 1.0 - 0.10 * apart;
+        // Squash and stretch along the velocity.
+        let stretch_x = (self.head[0].velocity.abs() * 0.010).min(w * 0.18);
+        let stretch_y = (self.head[1].velocity.abs() * 0.010).min(h * 0.22);
+        w += stretch_x - stretch_y * 0.45;
+        h += stretch_y - stretch_x * 0.22;
+        let head = Area::new(cx - w * 0.5, cy - h * 0.5, w.max(4.0), h.max(4.0));
+
+        let tail = (travel > 1.5).then(|| {
+            // The drop left behind is round and drains as the head pulls away.
+            let round = tw.min(th);
+            let side = round * (0.92 - 0.40 * (travel / (size * 2.2)).min(1.0));
+            let (tw, th) = (side + (tw - round) * (1.0 - apart) * 0.6, side);
+            Blob {
+                area: Area::new(tx - tw * 0.5, ty - th * 0.5, tw.max(4.0), th.max(4.0)),
+                radius: tw.min(th) * 0.5,
+                smooth: size * 0.36,
+                neck: size * 0.22 * (1.0 - travel / (size * 3.6)).max(0.0),
+            }
+        });
+        let (gx, gy) = target.center();
+        let off = (cx - gx).hypot(cy - gy) + travel;
+        let solid = 1.0 - (off / (size * 0.75)).clamp(0.0, 1.0);
+        Some(DropFrame { head, tail, solid })
+    }
+}
+
+/// Press feedback: the glass swells with width and height out of phase (a
+/// jelly wobble) and lights up from the point that was pressed.
+#[derive(Debug, Clone, Copy)]
+pub struct Pulse {
+    swell_x: Spring,
+    swell_y: Spring,
+    age: f32,
+}
+
+/// The glass stays swollen this long after a tap before it springs back.
+const PULSE_HOLD: f32 = 0.11;
+const LIGHT_RISE: f32 = 0.07;
+const LIGHT_FADE: f32 = 0.42;
+
+impl Default for Pulse {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Pulse {
+    pub fn new() -> Self {
+        let mut swell_x = Spring::new(0.0, 24.0, 0.40);
+        let mut swell_y = Spring::new(0.0, 18.0, 0.34);
+        swell_x.set_target(1.0);
+        swell_y.set_target(1.0);
+        Self { swell_x, swell_y, age: 0.0 }
+    }
+
+    /// Returns true while still visible.
+    pub fn step(&mut self, dt: f32) -> bool {
+        self.age += dt.clamp(0.0, 0.05);
+        if self.age > PULSE_HOLD {
+            self.swell_x.set_target(0.0);
+            self.swell_y.set_target(0.0);
+        }
+        let x = self.swell_x.step(dt);
+        let y = self.swell_y.step(dt);
+        x || y || self.age < PULSE_HOLD + LIGHT_FADE
+    }
+
+    /// Extra half-width and half-height in logical px.
+    pub fn grow(&self) -> (f32, f32) {
+        (self.swell_x.value * 3.2, self.swell_y.value * 2.8)
+    }
+
+    /// Press light strength, 0..=1.
+    pub fn light(&self) -> f32 {
+        if self.age < LIGHT_RISE {
+            self.age / LIGHT_RISE
+        } else {
+            (1.0 - (self.age - LIGHT_RISE) / LIGHT_FADE).max(0.0)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Materials
+// ---------------------------------------------------------------------------
+
+/// Optical recipe of a glass surface. Lengths are logical px; colours sRGB.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Material {
+    /// Brightness range what lies behind is remapped into (black → `lo`, white → `hi`).
+    pub lo: f32,
+    pub hi: f32,
     pub saturation: f32,
-    pub edge_clear: f32,
-    pub shadow: f32,
-    pub shadow_softness: f32,
-    pub shadow_offset: f32,
+    /// Gaussian-like frost radius.
+    pub blur: f32,
+    pub tint: [f32; 4],
+    /// Bezel width; it bends what is behind by the same distance at the very edge.
     pub bevel: f32,
-    pub light: f32,
-    /// Extra neutral smoked darkening applied dynamically over bright backdrops
-    /// (`has_backdrop = true`), preserving full translucency over dark scenes.
-    pub adaptive_dark: f32,
+    pub bend: f32,
+    pub dispersion: f32,
+    pub magnify: f32,
+    /// Rim light strength.
+    pub rim: f32,
+    pub shadow: f32,
+    pub shadow_soft: f32,
+    pub shadow_dy: f32,
+    pub opacity: f32,
+    /// Opacity when there is no backdrop picture (compositor blur or plain window).
+    pub fallback_alpha: f32,
+    /// Strength of the focus ring, a crisp outline in the tone's ink.
+    pub ring: f32,
 }
 
-#[allow(dead_code)]
+const fn material(lo: f32, hi: f32) -> Material {
+    Material {
+        lo,
+        hi,
+        saturation: 1.55,
+        blur: 4.5,
+        tint: [1.0, 1.0, 1.0, 0.0],
+        bevel: 12.0,
+        bend: 12.0,
+        dispersion: 0.14,
+        magnify: 0.0,
+        rim: 0.55,
+        shadow: 0.16,
+        shadow_soft: 8.0,
+        shadow_dy: 3.0,
+        opacity: 1.0,
+        fallback_alpha: 0.5,
+        ring: 0.0,
+    }
+}
+
+impl Material {
+    /// The large sheet everything else floats on.
+    pub fn panel(tone: Tone) -> Self {
+        let base = match tone {
+            Tone::Dark => Material {
+                tint: [0.06, 0.07, 0.09, 0.08],
+                rim: 0.60,
+                fallback_alpha: 0.66,
+                ..material(0.05, 0.36)
+            },
+            Tone::Light => Material {
+                tint: [1.0, 1.0, 1.0, 0.06],
+                rim: 0.95,
+                saturation: 1.25,
+                fallback_alpha: 0.70,
+                ..material(0.56, 0.90)
+            },
+        };
+        Material { blur: 7.0, bevel: 30.0, bend: 30.0, shadow: 0.0, ..base }
+    }
+
+    /// A clear key or button.
+    pub fn key(tone: Tone) -> Self {
+        match tone {
+            Tone::Dark => Material {
+                tint: [1.0, 1.0, 1.0, 0.035],
+                rim: 0.52,
+                fallback_alpha: 0.16,
+                ..material(0.13, 0.46)
+            },
+            Tone::Light => Material {
+                tint: [1.0, 1.0, 1.0, 0.22],
+                rim: 1.0,
+                saturation: 1.18,
+                shadow: 0.13,
+                fallback_alpha: 0.55,
+                ..material(0.72, 0.97)
+            },
+        }
+    }
+
+    /// A recessed, quieter key (modifiers, navigation).
+    pub fn key_quiet(tone: Tone) -> Self {
+        match tone {
+            Tone::Dark => Material {
+                tint: [0.0, 0.0, 0.0, 0.12],
+                rim: 0.34,
+                fallback_alpha: 0.30,
+                ..material(0.08, 0.36)
+            },
+            Tone::Light => Material {
+                tint: [0.55, 0.58, 0.64, 0.16],
+                rim: 0.75,
+                shadow: 0.11,
+                saturation: 1.18,
+                fallback_alpha: 0.45,
+                ..material(0.66, 0.90)
+            },
+        }
+    }
+
+    /// Solid "crystal": the resting highlight. Its ink is the opposite of the tone's.
+    pub fn crystal(tone: Tone) -> Self {
+        match tone {
+            Tone::Dark => Material {
+                tint: [1.0, 1.0, 1.0, 0.55],
+                rim: 1.0,
+                saturation: 1.1,
+                shadow: 0.32,
+                shadow_soft: 13.0,
+                shadow_dy: 5.0,
+                fallback_alpha: 0.95,
+                ..material(0.80, 1.0)
+            },
+            Tone::Light => Material {
+                tint: [0.06, 0.07, 0.09, 0.30],
+                rim: 0.85,
+                saturation: 1.2,
+                shadow: 0.30,
+                shadow_soft: 13.0,
+                shadow_dy: 5.0,
+                fallback_alpha: 0.94,
+                ..material(0.14, 0.36)
+            },
+        }
+    }
+
+    /// A card or toolbar pill resting on a panel.
+    pub fn card(tone: Tone) -> Self {
+        match tone {
+            Tone::Dark => Material {
+                tint: [1.0, 1.0, 1.0, 0.02],
+                rim: 0.42,
+                shadow: 0.14,
+                fallback_alpha: 0.12,
+                ..material(0.10, 0.41)
+            },
+            Tone::Light => Material {
+                tint: [1.0, 1.0, 1.0, 0.16],
+                rim: 0.90,
+                saturation: 1.18,
+                shadow: 0.10,
+                fallback_alpha: 0.42,
+                ..material(0.66, 0.94)
+            },
+        }
+    }
+
+    /// The chosen option: brighter glass that keeps the tone's own ink.
+    pub fn selected(tone: Tone) -> Self {
+        match tone {
+            Tone::Dark => Material {
+                tint: [1.0, 1.0, 1.0, 0.07],
+                rim: 1.0,
+                shadow: 0.28,
+                shadow_soft: 10.0,
+                fallback_alpha: 0.24,
+                ..material(0.27, 0.54)
+            },
+            Tone::Light => Material {
+                tint: [1.0, 1.0, 1.0, 0.55],
+                rim: 1.0,
+                saturation: 1.2,
+                shadow: 0.24,
+                shadow_soft: 10.0,
+                fallback_alpha: 0.85,
+                ..material(0.86, 1.0)
+            },
+        }
+    }
+
+    /// The droplet resting on the card the gamepad is on.
+    #[allow(dead_code)]
+    pub fn halo(tone: Tone) -> Self {
+        match tone {
+            Tone::Dark => Material {
+                tint: [1.0, 1.0, 1.0, 0.05],
+                rim: 1.55,
+                ring: 0.80,
+                shadow: 0.36,
+                shadow_soft: 14.0,
+                shadow_dy: 5.0,
+                fallback_alpha: 0.22,
+                ..material(0.17, 0.50)
+            },
+            Tone::Light => Material {
+                tint: [1.0, 1.0, 1.0, 0.42],
+                rim: 1.2,
+                ring: 0.78,
+                saturation: 1.2,
+                shadow: 0.30,
+                shadow_soft: 14.0,
+                shadow_dy: 5.0,
+                fallback_alpha: 0.80,
+                ..material(0.82, 1.0)
+            },
+        }
+    }
+
+    /// The droplet in flight: barely frosted, strongly bending, see-through.
+    pub fn lens(tone: Tone) -> Self {
+        let base = match tone {
+            Tone::Dark => material(0.14, 0.78),
+            Tone::Light => material(0.42, 0.98),
+        };
+        Material {
+            saturation: 1.9,
+            blur: 0.8,
+            tint: [1.0, 1.0, 1.0, 0.05],
+            bevel: 22.0,
+            bend: 22.0,
+            dispersion: 0.30,
+            magnify: 0.14,
+            rim: 1.0,
+            shadow: 0.30,
+            shadow_soft: 14.0,
+            shadow_dy: 6.0,
+            opacity: 0.86,
+            fallback_alpha: 0.30,
+            ..base
+        }
+    }
+
+    pub fn lerp(self, to: Material, t: f32) -> Material {
+        let t = t.clamp(0.0, 1.0);
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        Material {
+            lo: mix(self.lo, to.lo),
+            hi: mix(self.hi, to.hi),
+            saturation: mix(self.saturation, to.saturation),
+            blur: mix(self.blur, to.blur),
+            tint: std::array::from_fn(|i| mix(self.tint[i], to.tint[i])),
+            bevel: mix(self.bevel, to.bevel),
+            bend: mix(self.bend, to.bend),
+            dispersion: mix(self.dispersion, to.dispersion),
+            magnify: mix(self.magnify, to.magnify),
+            rim: mix(self.rim, to.rim),
+            shadow: mix(self.shadow, to.shadow),
+            shadow_soft: mix(self.shadow_soft, to.shadow_soft),
+            shadow_dy: mix(self.shadow_dy, to.shadow_dy),
+            opacity: mix(self.opacity, to.opacity),
+            fallback_alpha: mix(self.fallback_alpha, to.fallback_alpha),
+            ring: mix(self.ring, to.ring),
+        }
+    }
+
+    pub fn tinted(mut self, color: Color, cover: f32) -> Self {
+        self.tint = [color.r, color.g, color.b, cover];
+        self
+    }
+
+    pub fn faded(mut self, opacity: f32) -> Self {
+        self.opacity *= opacity.clamp(0.0, 1.0);
+        self.shadow *= opacity.clamp(0.0, 1.0);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlassShape {
+    pub area: Area,
+    pub radius: f32,
+    pub material: Material,
+    pub tail: Option<Blob>,
+    /// Press light: (x, y) and strength.
+    pub light: Option<(f32, f32, f32)>,
+}
+
 impl GlassShape {
-    /// Start a clear liquid-glass lens owning `(x, y, w, h)` in logical px.
-    pub fn new(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Self {
-        let r = radius.max(0.0).min(w * 0.5).min(h * 0.5);
-        let bevel = (r.max(3.0) * 1.2).clamp(4.0, (h * 0.48).max(4.0));
-        Self {
-            x,
-            y,
-            w,
-            h,
-            radius: r,
-            tint_r: 1.0,
-            tint_g: 1.0,
-            tint_b: 1.0,
-            cover: 0.10,
-            refract: h * 0.20,
-            dispersion: 0.28,
-            magnification: 0.02,
-            frost: 0.04,
-            blur_center: 0.35,
-            blur_edge: 1.8,
-            rim: 0.90,
-            top_refl: 0.32,
-            inner: 0.14,
-            caustic: 0.06,
-            saturation: 1.14,
-            edge_clear: 0.28,
-            shadow: 0.16,
-            shadow_softness: 10.0,
-            shadow_offset: 4.0,
-            bevel,
-            light: 1.0,
-            adaptive_dark: 0.0,
+    pub fn new(area: Area, radius: f32, material: Material) -> Self {
+        let radius = radius.max(0.0).min(area.w * 0.5).min(area.h * 0.5);
+        Self { area, radius, material, tail: None, light: None }
+    }
+
+    pub fn tail(mut self, tail: Option<Blob>) -> Self {
+        self.tail = tail;
+        self
+    }
+
+    pub fn light(mut self, x: f32, y: f32, strength: f32) -> Self {
+        self.light = (strength > 0.001).then_some((x, y, strength));
+        self
+    }
+
+    /// Everything this shape paints, shadow included.
+    pub fn reach(&self) -> Area {
+        let mut a = self.area;
+        if let Some(tail) = self.tail {
+            let x0 = a.x.min(tail.area.x);
+            let y0 = a.y.min(tail.area.y);
+            let x1 = (a.x + a.w).max(tail.area.x + tail.area.w);
+            let y1 = (a.y + a.h).max(tail.area.y + tail.area.h);
+            a = Area::new(x0, y0, x1 - x0, y1 - y0);
         }
-    }
-
-    pub fn tint(mut self, r: f32, g: f32, b: f32, cover: f32) -> Self {
-        self.tint_r = r;
-        self.tint_g = g;
-        self.tint_b = b;
-        self.cover = cover;
-        self
-    }
-
-    /// Tint from an Iced colour (sRGB channels); `cover` is the tint opacity over the backdrop.
-    pub fn tint_iced(self, color: Color, cover: f32) -> Self {
-        self.tint(color.r, color.g, color.b, cover)
-    }
-
-    pub fn cover(mut self, cover: f32) -> Self {
-        self.cover = cover;
-        self
-    }
-
-    pub fn refract(mut self, refract_px: f32) -> Self {
-        self.refract = refract_px;
-        self
-    }
-
-    /// Refraction as a fraction of the shape height (the reference lens scales with size).
-    pub fn refract_ratio(mut self, ratio: f32) -> Self {
-        self.refract = self.h * ratio;
-        self
-    }
-
-    pub fn dispersion(mut self, dispersion: f32) -> Self {
-        self.dispersion = dispersion;
-        self
-    }
-
-    pub fn magnify(mut self, magnify: f32) -> Self {
-        self.magnification = magnify;
-        self
-    }
-
-    pub fn frost(mut self, frost: f32) -> Self {
-        self.frost = frost;
-        self
-    }
-
-    pub fn blur(mut self, center_lod: f32, edge_lod: f32) -> Self {
-        self.blur_center = center_lod;
-        self.blur_edge = edge_lod;
-        self
-    }
-
-    pub fn rim(mut self, rim: f32) -> Self {
-        self.rim = rim;
-        self
-    }
-
-    pub fn top_refl(mut self, top_refl: f32) -> Self {
-        self.top_refl = top_refl;
-        self
-    }
-
-    pub fn inner(mut self, inner: f32) -> Self {
-        self.inner = inner;
-        self
-    }
-
-    pub fn caustic(mut self, caustic: f32) -> Self {
-        self.caustic = caustic;
-        self
-    }
-
-    pub fn saturation(mut self, saturation: f32) -> Self {
-        self.saturation = saturation;
-        self
-    }
-
-    pub fn edge_clear(mut self, edge_clear: f32) -> Self {
-        self.edge_clear = edge_clear;
-        self
-    }
-
-    pub fn shadow(mut self, strength: f32, softness: f32, offset_y: f32) -> Self {
-        self.shadow = strength;
-        self.shadow_softness = softness;
-        self.shadow_offset = offset_y;
-        self
-    }
-
-    pub fn bevel(mut self, bevel: f32) -> Self {
-        self.bevel = bevel;
-        self
-    }
-
-    pub fn light(mut self, light: f32) -> Self {
-        self.light = light;
-        self
-    }
-
-    /// Adaptive smoked veil strength applied only over bright backdrops (`0.0..=1.0`).
-    pub fn adaptive_dark(mut self, adaptive_dark: f32) -> Self {
-        self.adaptive_dark = adaptive_dark;
-        self
+        let pad = self.material.shadow_soft * 1.6 + self.material.shadow_dy + 2.0;
+        a.grow(pad, pad)
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct GlassScene {
-    pub width: f32,
-    pub height: f32,
-    pub shapes: Vec<GlassShape>,
-    pub backdrop: Option<Arc<BackdropImage>>,
-}
-
-#[allow(dead_code)]
-impl GlassScene {
-    pub fn new(width: f32, height: f32) -> Self {
-        Self {
-            width: width.max(1.0),
-            height: height.max(1.0),
-            shapes: Vec::new(),
-            backdrop: None,
-        }
-    }
-
-    pub fn push(&mut self, shape: GlassShape) {
-        self.shapes.push(shape);
-    }
-
-    pub fn with_backdrop(mut self, backdrop: Option<Arc<BackdropImage>>) -> Self {
-        self.backdrop = backdrop;
-        self
-    }
-}
+// ---------------------------------------------------------------------------
+// GPU side
+// ---------------------------------------------------------------------------
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct GpuShape {
     rect: [f32; 4],
-    g0: [f32; 4],
+    blob: [f32; 4],
     tint: [f32; 4],
+    g0: [f32; 4],
     g1: [f32; 4],
     g2: [f32; 4],
     g3: [f32; 4],
@@ -296,17 +701,32 @@ struct GpuShape {
     g5: [f32; 4],
 }
 
-impl From<&GlassShape> for GpuShape {
-    fn from(s: &GlassShape) -> Self {
+impl GpuShape {
+    fn new(s: &GlassShape, ox: f32, oy: f32, has_backdrop: bool) -> Self {
+        let m = s.material;
+        let half = s.area.w.min(s.area.h) * 0.5;
+        let bevel = m.bevel.min(half * 0.72).max(1.0);
+        let (blob, blob_radius, smooth, neck) = match s.tail {
+            Some(t) => (
+                [t.area.x + ox, t.area.y + oy, t.area.w, t.area.h],
+                t.radius,
+                t.smooth,
+                t.neck,
+            ),
+            None => ([0.0; 4], 0.0, 0.0, 0.0),
+        };
+        let (lx, ly, strength) = s.light.unwrap_or((0.0, 0.0, 0.0));
+        let light_radius = (s.area.w.max(s.area.h) * 0.9).clamp(36.0, 180.0);
         Self {
-            rect: [s.x, s.y, s.w, s.h],
-            g0: [s.radius, s.bevel, s.refract, s.dispersion],
-            tint: [s.tint_r, s.tint_g, s.tint_b, s.cover],
-            g1: [s.frost, s.magnification, s.rim, s.top_refl],
-            g2: [s.inner, s.caustic, s.saturation, s.edge_clear],
-            g3: [s.shadow, s.shadow_softness, s.shadow_offset, 0.0],
-            g4: [s.blur_center, s.blur_edge, s.light, 0.0],
-            g5: [s.adaptive_dark, 0.0, 0.0, 0.0],
+            rect: [s.area.x + ox, s.area.y + oy, s.area.w, s.area.h],
+            blob,
+            tint: m.tint,
+            g0: [s.radius, bevel, m.bend.min(bevel), m.dispersion],
+            g1: [m.lo, m.hi, m.saturation, m.blur],
+            g2: [m.rim, m.shadow, m.shadow_soft, m.shadow_dy],
+            g3: [m.magnify, m.opacity, strength, light_radius],
+            g4: [lx + ox, ly + oy, smooth, neck],
+            g5: [blob_radius, m.fallback_alpha, if has_backdrop { 1.0 } else { 0.0 }, m.ring],
         }
     }
 }
@@ -314,270 +734,254 @@ impl From<&GlassShape> for GpuShape {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct Globals {
-    size: [f32; 4],
+    /// xy = logical surface size, z = physical px per logical px.
+    view: [f32; 4],
+    /// x = backdrop texels per logical px.
     env: [f32; 4],
-    reserved: [f32; 4],
 }
 
 const SHADER: &str = r#"
 struct Globals {
-    size: vec4<f32>, // xy = logical surface size, zw = physical size
-    env: vec4<f32>,  // x = has_backdrop, y = shape_count, z = dpr
-    reserved: vec4<f32>,
+    view: vec4<f32>,
+    env: vec4<f32>,
+};
+
+struct Shape {
+    rect: vec4<f32>,
+    blob: vec4<f32>,
+    tint: vec4<f32>,
+    g0: vec4<f32>, // radius, bevel, bend, dispersion
+    g1: vec4<f32>, // lo, hi, saturation, blur
+    g2: vec4<f32>, // rim, shadow, shadow softness, shadow offset
+    g3: vec4<f32>, // magnify, opacity, light strength, light radius
+    g4: vec4<f32>, // light x, light y, melt softness, neck radius
+    g5: vec4<f32>, // blob radius, fallback alpha, has backdrop, focus ring
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
-
-struct GpuShape {
-    rect: vec4<f32>,
-    g0: vec4<f32>, // radius, bevel, refract, dispersion
-    tint: vec4<f32>, // srgb rgb, cover alpha
-    g1: vec4<f32>, // frost, magnification, rim, top_refl
-    g2: vec4<f32>, // inner, caustic, saturation, edge_clear
-    g3: vec4<f32>, // shadow strength, shadow softness, shadow offset, unused
-    g4: vec4<f32>, // blur center lod, blur edge lod, light, unused
-    g5: vec4<f32>,
-};
-
-@group(0) @binding(1) var<storage, read> shapes: array<GpuShape>;
+@group(0) @binding(1) var<storage, read> shapes: array<Shape>;
 @group(0) @binding(2) var backdrop_tex: texture_2d<f32>;
 @group(0) @binding(3) var backdrop_sampler: sampler;
 
 struct VSOut {
     @builtin(position) position: vec4<f32>,
-    @location(0) local: vec2<f32>,
-    @location(1) surface_pos: vec2<f32>,
-    @location(2) @interpolate(flat) idx: u32,
+    @location(0) pos: vec2<f32>,
+    @location(1) @interpolate(flat) idx: u32,
 };
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VSOut {
     let s = shapes[ii];
-    var quad = array<vec2<f32>, 6>(
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(1.0, 1.0),
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(1.0, 1.0),
-        vec2<f32>(0.0, 1.0),
+    var corner = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
     );
-    let c = quad[vi];
-    let half = s.rect.zw * 0.5;
-    let radius = min(s.g0.x, min(half.x, half.y));
-    let pad = max(s.g3.y * 1.9 + s.g3.z + 16.0, 18.0);
-    let p0 = s.rect.xy - vec2<f32>(pad, pad);
-    let p1 = s.rect.xy + s.rect.zw + vec2<f32>(pad, pad);
-    let sp = mix(p0, p1, c);
-    // Iced sets the wgpu viewport to this custom primitive's widget bounds,
-    // not the full surface. Convert surface-space coordinates into the
-    // widget's local viewport so shapes stay 1:1 with the Iced layout.
-    let viewport_pos = (sp - globals.reserved.xy) / max(globals.reserved.zw, vec2<f32>(1.0, 1.0));
-    let ndc = vec2<f32>(viewport_pos.x * 2.0 - 1.0, 1.0 - viewport_pos.y * 2.0);
+    var p0 = s.rect.xy;
+    var p1 = s.rect.xy + s.rect.zw;
+    if (s.blob.z > 0.0) {
+        p0 = min(p0, s.blob.xy);
+        p1 = max(p1, s.blob.xy + s.blob.zw);
+    }
+    let pad = s.g2.z * 1.6 + s.g2.w + 2.0;
+    let sp = mix(p0 - vec2<f32>(pad), p1 + vec2<f32>(pad), corner[vi]);
+    let uv = sp / globals.view.xy;
     var out: VSOut;
-    out.position = vec4<f32>(ndc, 0.0, 1.0);
-    out.surface_pos = sp;
-    out.local = sp - (s.rect.xy + half);
+    out.position = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    out.pos = sp;
     out.idx = ii;
     return out;
 }
 
-fn sd_round_box(p: vec2<f32>, h: vec2<f32>, r: f32) -> f32 {
-    let rr = min(r, min(h.x, h.y));
-    let q = abs(p) - h + vec2<f32>(rr, rr);
+fn sd_box(p: vec2<f32>, center: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
+    let rr = min(r, min(half.x, half.y));
+    let q = abs(p - center) - half + vec2<f32>(rr);
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - rr;
 }
 
-fn ss(a: f32, b: f32, x: f32) -> f32 {
-    let delta = b - a;
-    if (abs(delta) < 1e-6) {
-        return select(0.0, 1.0, x >= b);
-    }
-    let t = clamp((x - a) / delta, 0.0, 1.0);
-    return t * t * (3.0 - 2.0 * t);
+fn smin(a: f32, b: f32, k: f32) -> f32 {
+    let h = clamp(0.5 + 0.5 * (a - b) / k, 0.0, 1.0);
+    return mix(a, b, h) - k * h * (1.0 - h);
 }
 
-fn bevel_h(p: vec2<f32>, h: vec2<f32>, r: f32, bevel: f32) -> f32 {
-    let d = sd_round_box(p, h, r);
-    let t = clamp(-d / max(bevel, 0.5), 0.0, 1.0);
-    let u = pow(t, 1.0 / 1.4);
-    return sqrt(max(1.0 - (1.0 - u) * (1.0 - u), 0.0));
+fn shape_sd(s: Shape, p: vec2<f32>) -> f32 {
+    let head_c = s.rect.xy + s.rect.zw * 0.5;
+    var d = sd_box(p, head_c, s.rect.zw * 0.5, s.g0.x);
+    if (s.blob.z > 0.0) {
+        let k = max(s.g4.z, 0.5);
+        let tail_c = s.blob.xy + s.blob.zw * 0.5;
+        d = smin(d, sd_box(p, tail_c, s.blob.zw * 0.5, s.g5.x), k);
+        if (s.g4.w > 0.5) {
+            let pa = p - tail_c;
+            let ba = head_c - tail_c;
+            let h = clamp(dot(pa, ba) / max(dot(ba, ba), 0.001), 0.0, 1.0);
+            // The bridge is thinnest halfway, like a drop about to part.
+            let waist = 1.0 - 0.35 * sin(h * 3.14159);
+            d = smin(d, length(pa - ba * h) - s.g4.w * waist, k * 0.6);
+        }
+    }
+    return d;
+}
+
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+/// What lies behind at surface position `p`, frosted by about `blur` logical px.
+fn behind(p: vec2<f32>, blur: f32) -> vec3<f32> {
+    let uv = clamp(p / globals.view.xy, vec2<f32>(0.001), vec2<f32>(0.999));
+    let texels = blur * globals.env.x;
+    let lod = max(log2(max(texels, 1.0)), 0.0);
+    let o = vec2<f32>(blur * 0.55) / globals.view.xy;
+    var c = textureSampleLevel(backdrop_tex, backdrop_sampler, uv + vec2<f32>(o.x, o.y * 0.35), lod).rgb;
+    c += textureSampleLevel(backdrop_tex, backdrop_sampler, uv + vec2<f32>(-o.x, -o.y * 0.35), lod).rgb;
+    c += textureSampleLevel(backdrop_tex, backdrop_sampler, uv + vec2<f32>(-o.x * 0.35, o.y), lod).rgb;
+    c += textureSampleLevel(backdrop_tex, backdrop_sampler, uv + vec2<f32>(o.x * 0.35, -o.y), lod).rgb;
+    return c * 0.25;
 }
 
 fn to_linear(c: vec3<f32>) -> vec3<f32> {
     return pow(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
 }
 
-fn sample_backdrop(uv: vec2<f32>, lod: f32) -> vec3<f32> {
-    let clamped = clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999));
-    return textureSampleLevel(backdrop_tex, backdrop_sampler, clamped, max(lod, 0.0)).rgb;
-}
-
-fn sample_backdrop_soft(uv: vec2<f32>, lod: f32, inv: vec2<f32>) -> vec3<f32> {
-    let clamped_lod = max(lod, 0.0);
-    let r = max(pow(2.0, clamped_lod) * 0.72, 0.5) * inv;
-    let c0 = sample_backdrop(uv, clamped_lod) * 0.36;
-    let c1 = sample_backdrop(uv + vec2<f32>( r.x,  r.y), clamped_lod) * 0.16;
-    let c2 = sample_backdrop(uv + vec2<f32>(-r.x,  r.y), clamped_lod) * 0.16;
-    let c3 = sample_backdrop(uv + vec2<f32>( r.x, -r.y), clamped_lod) * 0.16;
-    let c4 = sample_backdrop(uv + vec2<f32>(-r.x, -r.y), clamped_lod) * 0.16;
-    return c0 + c1 + c2 + c3 + c4;
-}
-
 @fragment
-fn fs_main(input: VSOut) -> @location(0) vec4<f32> {
-    let s = shapes[input.idx];
-    let half = s.rect.zw * 0.5;
-    let radius = min(s.g0.x, min(half.x, half.y));
-    let bevel = clamp(s.g0.y, 1.0, max(min(half.x, half.y) * 0.8, 1.0));
-    let local = input.local;
+fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+    let s = shapes[in.idx];
+    let p = in.pos;
+    let d = shape_sd(s, p);
+    let px = 1.0 / max(globals.view.z, 0.5);
+    let mask = clamp(0.5 - d / px, 0.0, 1.0);
 
-    let d = sd_round_box(local, half, radius);
-    let aa = max(fwidth(d), 0.45);
-    let mask = 1.0 - smoothstep(-aa, aa, d);
-
-    // Drop shadow (outside body).
-    let shadow_sd = sd_round_box(local - vec2<f32>(0.0, s.g3.z), half, radius);
-    let soft = max(s.g3.y, 1.0);
-    let shadow_alpha = (1.0 - smoothstep(-soft * 0.25, soft * 1.55, shadow_sd)) * s.g3.x;
-    let shadow_mask = (1.0 - mask) * clamp(shadow_alpha, 0.0, 1.0);
-
-    // Common height-field / normal / directional rim terms.
-    let unit = max(s.rect.w, 1.0) / 120.0;
-    let hgt = bevel_h(local, half, radius, bevel);
-    let e = 1.25;
-    let hx = bevel_h(local + vec2<f32>(e, 0.0), half, radius, bevel);
-    let hy = bevel_h(local + vec2<f32>(0.0, e), half, radius, bevel);
-    let d_dx = sd_round_box(local + vec2<f32>(e, 0.0), half, radius);
-    let d_dy = sd_round_box(local + vec2<f32>(0.0, e), half, radius);
-    let sdf_slope = vec2<f32>(d_dx - d, d_dy - d);
-    let dir = select(vec2<f32>(0.0, -1.0), normalize(sdf_slope), dot(sdf_slope, sdf_slope) > 1e-10);
-    let height_grad = vec2<f32>(hx - hgt, hy - hgt) / e;
-    let normal = normalize(vec3<f32>(-height_grad * 42.0 * unit, 1.0));
-
-    let depth = clamp(1.0 - hgt, 0.0, 1.0);
-    let edge = 1.0 - smoothstep(0.0, bevel * 0.35, -d);
-    let nx = local.x / half.x;
-    let ny = local.y / half.y;
-    let up = clamp(-dir.y, 0.0, 1.0);
-    let down = clamp(dir.y, 0.0, 1.0);
-    let right = clamp(dir.x, 0.0, 1.0);
-    let left = clamp(-dir.x, 0.0, 1.0);
-    let light = s.g4.z;
-
-    // Diagonal pure-white optical sheen (crisp & restrained so glass stays clear).
-    let sheen_axis = ny * 0.82 + nx * 0.36;
-    let sheen_grad = pow(1.0 - ss(-0.45, 0.90, sheen_axis), 2.4);
-    let top_lip = (1.0 - smoothstep(0.0, max(bevel * 0.72, 3.5), -d)) * clamp(-dir.y * 0.85 + 0.15, 0.0, 1.0);
-    let sheen = (sheen_grad * s.g1.w * 0.10 + top_lip * s.g1.w * 0.11) * light;
-
-    // Restrained inner glass shading (sculpts lower/side meniscus without muddying top).
-    let inner = s.g2.x * light;
-    let inner_band = ss(bevel * -0.20, bevel * -0.02, d);
-    let ring_x = (d + bevel * 0.40) / max(bevel * 0.25, 0.5);
-    let ring = exp(-ring_x * ring_x);
-    var atten = 1.0;
-    let ib = clamp(inner_band * (down * 0.70 + left * 0.40 + right * 0.32 + up * 0.12) * inner * 0.95, 0.0, 0.65);
-    atten *= pow(1.0 - ib, 0.4545);
-    let rb = clamp(ring * (down * 0.50 + right * 0.40 + left * 0.32 + up * 0.16) * inner * 0.55, 0.0, 0.50);
-    atten *= pow(1.0 - rb, 0.4545);
-
-    // Dual Fresnel specular rim light (top-left key light + bottom-right bounce).
-    let rim_w = 0.95;
-    let rim_line = 1.0 - smoothstep(0.0, rim_w * 1.45, abs(d + rim_w * 1.15));
-    let diag_tl = clamp((-dir.y * 0.78 - dir.x * 0.62) * 0.85 + 0.20, 0.0, 1.0);
-    let diag_br = clamp(( dir.y * 0.72 + dir.x * 0.68) * 0.80 + 0.12, 0.0, 1.0);
-    let side_glint = (left * left * 0.40 + right * right * 0.40) * exp(-pow(local.y / max(34.0 * unit, 8.0), 2.0));
-    let studio = diag_tl * diag_tl * 0.96 + diag_br * diag_br * 0.62 + side_glint;
-    let fresnel = pow(clamp(1.0 - normal.z, 0.0, 1.0), 3.4);
-    let rim_strength = s.g1.z * light;
-    let rim_light = vec3<f32>(1.0) * (
-        rim_line * studio * rim_strength * 0.82
-        + fresnel * (diag_tl * 0.58 + diag_br * 0.38 + 0.10) * 0.34 * rim_strength
-    );
-    // Subtle optical prism fringe along the curved bevel lip when dispersion > 0.
-    let prism_band = (1.0 - smoothstep(0.0, rim_w * 2.5, abs(d + rim_w * 1.55))) * s.g0.w * 0.26 * light;
-    let prism_tint = vec3<f32>(diag_tl * 0.92, (diag_tl + diag_br) * 0.42, diag_br * 0.96) * prism_band;
-    let caustic = vec3<f32>(0.97, 0.98, 1.0) * ss(0.68, 0.98, depth) * (down * 0.75 + right * 0.25) * s.g2.y * light;
-
-    let has_backdrop = globals.env.x > 0.5;
-    let tint_srgb = clamp(s.tint.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-    var out_srgb = vec3<f32>(0.0);
-    var out_a = 1.0;
-
-    if (has_backdrop) {
-        // Refraction with smooth 5-tap Gaussian blur and chromatic dispersion.
-        let magnified = local / (1.0 + s.g1.y * hgt);
-        let bend = -dir * s.g0.z * pow(edge, 1.6);
-        let center = s.rect.xy + half;
-        let lod = mix(s.g4.x, s.g4.y, pow(edge, 1.3)) + log2(max(1.0 + s.g1.y * hgt, 0.5)) * 0.35;
-        let split = s.g0.w * 0.65;
-        let at_g = center + magnified + bend;
-        let at_r = center + magnified + bend * (1.0 + split);
-        let at_b = center + magnified + bend * (1.0 - split);
-        let inv = vec2<f32>(1.0) / globals.size.xy;
-        let tg = sample_backdrop_soft(at_g * inv, lod, inv);
-        let tr = sample_backdrop_soft(at_r * inv, lod, inv);
-        let tb = sample_backdrop_soft(at_b * inv, lod, inv);
-        var glass = vec3<f32>(tr.r, tg.g, tb.b);
-
-        // Saturation / vibrancy.
-        let luma = dot(glass, vec3<f32>(0.2126, 0.7152, 0.0722));
-        glass = max(mix(vec3<f32>(luma), glass, s.g2.z), vec3<f32>(0.0));
-
-        // Subtle pure-white diagonal optical sheen (before adaptive darkening so
-        // bright wallpapers never wash out white text).
-        glass = clamp(glass + vec3<f32>(sheen) * (vec3<f32>(1.0) - glass * 0.45), vec3<f32>(0.0), vec3<f32>(1.0));
-
-        // Tint cover fades at the rim (edge_clear), keeping bevel crystal clear.
-        let edge_fade = 1.0 - edge * s.g2.w;
-        let cover = clamp(s.tint.a * edge_fade, 0.0, 1.0);
-        glass = mix(glass, tint_srgb, cover);
-
-        // Adaptive neutral smoked veil over bright backdrops only (threshold shifted
-        // to 0.32..0.92 so dark, mid-tone, sky, and sunset scenes stay crystal clear).
-        if (s.g5.x > 0.001) {
-            let bg_avg = sample_backdrop((center + local) * inv, max(lod, 5.0));
-            let bg_luma = dot(bg_avg, vec3<f32>(0.2126, 0.7152, 0.0722));
-            let dark_veil = clamp(s.g5.x * ss(0.32, 0.92, bg_luma) * (1.0 - edge * s.g2.w * 0.85), 0.0, 0.80);
-            glass = mix(glass, vec3<f32>(0.036, 0.040, 0.046), dark_veil);
-        }
-
-        // Frost further veils toward tint.
-        glass = mix(glass, tint_srgb, clamp(s.g1.x, 0.0, 1.0));
-
-        // Inner shading, dual Fresnel specular rim, prism fringe, caustic.
-        glass *= atten;
-        glass += rim_light;
-        glass += prism_tint;
-        glass += caustic;
-        out_srgb = clamp(glass, vec3<f32>(0.0), vec3<f32>(1.0));
-        out_a = 1.0;
-    } else {
-        // No backdrop texture: translucent compositing over the compositor blur.
-        let alpha_base = clamp(s.tint.a, 0.0, 1.0);
-        let shaded = clamp(tint_srgb * atten + vec3<f32>(sheen) * 0.65, vec3<f32>(0.0), vec3<f32>(1.0));
-        let spec = rim_light + prism_tint * 0.7;
-        let spec_luma = dot(spec, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let caus_luma = dot(caustic, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let a = clamp(alpha_base * atten + spec_luma * 0.68 + caus_luma * alpha_base * 0.8 + sheen * 0.25, 0.0, 1.0);
-        let premul_srgb = shaded * alpha_base + spec * 0.72 + caustic * alpha_base * 0.8;
-        out_srgb = clamp(premul_srgb / max(a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0));
-        out_a = a;
+    var shadow = 0.0;
+    if (s.g2.y > 0.0 && mask < 1.0) {
+        let soft = max(s.g2.z, 1.0);
+        let sd = shape_sd(s, p - vec2<f32>(0.0, s.g2.w));
+        shadow = (1.0 - smoothstep(-soft * 0.35, soft * 1.4, sd)) * s.g2.y * (1.0 - mask);
+    }
+    if (mask <= 0.0) {
+        return vec4<f32>(0.0, 0.0, 0.0, shadow);
     }
 
-    // Iced's wgpu target is sRGB and uses PREMULTIPLIED_ALPHA blending, so convert
-    // the reference's sRGB-space optics to linear and premultiply.
-    let inside_lin = to_linear(out_srgb);
-    let inside_premul = inside_lin * (mask * out_a);
-    let inside_a = mask * out_a;
-    let final_a = inside_a + shadow_mask * (1.0 - inside_a);
-    return vec4<f32>(inside_premul, final_a);
+    // Outward normal of the shape.
+    let e = 0.75;
+    let grad = vec2<f32>(
+        shape_sd(s, p + vec2<f32>(e, 0.0)) - shape_sd(s, p - vec2<f32>(e, 0.0)),
+        shape_sd(s, p + vec2<f32>(0.0, e)) - shape_sd(s, p - vec2<f32>(0.0, e)),
+    );
+    let dir = select(vec2<f32>(0.0, -1.0), normalize(grad), dot(grad, grad) > 1e-8);
+
+    let center = s.rect.xy + s.rect.zw * 0.5;
+    let local = p - center;
+    let ny = clamp(local.y / max(s.rect.w * 0.5, 1.0), -1.0, 1.0);
+    let bevel = s.g0.y;
+    let t = clamp(-d / bevel, 0.0, 1.0);
+    let lit = s.g1.y > 0.6;
+    let has_backdrop = s.g5.z > 0.5;
+
+    var col: vec3<f32>;
+    var alpha = 1.0;
+    if (has_backdrop) {
+        // Rounded bezel: the rim shows what lies further in, fading to nothing at its inner end.
+        let pull = s.g0.z * (1.0 - sqrt(max((2.0 - t) * t, 0.0)));
+        let at = center + local / (1.0 + s.g3.x) - dir * pull;
+        let blur = s.g1.w * mix(0.3, 1.0, smoothstep(0.0, 1.0, t));
+        col = behind(at, blur);
+        if (s.g0.w > 0.0 && pull > 0.6) {
+            let split = dir * pull * s.g0.w;
+            col.r = behind(at + split, blur).r;
+            col.b = behind(at - split, blur).b;
+        }
+        // Vibrancy: keep the colour, squeeze the brightness into [lo, hi].
+        let y = luma(col);
+        let mapped = mix(s.g1.x, s.g1.y, y);
+        let chroma = (col - vec3<f32>(y)) * s.g1.z;
+        col = clamp(vec3<f32>(mapped) + chroma, vec3<f32>(0.0), vec3<f32>(1.0));
+        col = mix(col, s.tint.rgb, s.tint.a);
+    } else {
+        col = mix(vec3<f32>(mix(s.g1.x, s.g1.y, 0.3)), s.tint.rgb, s.tint.a);
+        alpha = s.g5.y;
+    }
+
+    // Soft reflection along the top, a little shading along the bottom lip.
+    let top = 1.0 - smoothstep(-1.0, 0.15, ny);
+    col = mix(col, vec3<f32>(1.0), top * select(0.055, 0.10, lit));
+    let lip = (1.0 - smoothstep(0.0, bevel, -d)) * clamp(dir.y, 0.0, 1.0);
+    col *= 1.0 - lip * 0.09;
+
+    // Rim light: lit from the upper left, echoed lower right; it picks up the
+    // colour of what is just outside, as a curved edge mirrors its surroundings.
+    if (s.g2.x > 0.0) {
+        var rim_col = vec3<f32>(1.0);
+        if (has_backdrop && -d < 3.0) {
+            let around = behind(p + dir * 16.0, 6.0);
+            let hi = max(max(around.r, around.g), around.b);
+            let lo = min(min(around.r, around.g), around.b);
+            rim_col = mix(rim_col, around / max(hi, 0.001), clamp((hi - lo) * 1.6, 0.0, 0.75));
+        }
+        let to_light = abs(dir.x + dir.y);
+        let width = 1.25 * sqrt(max(1.0, to_light));
+        let along = clamp((-d - px * 0.25) / width, 0.0, 1.0);
+        let strength = s.g2.x * (0.28 + 0.72 * pow(min(1.0, to_light / 1.15), 2.0));
+        let line = strength * (1.0 - pow(along, 1.6));
+        col = mix(col, rim_col, clamp(line, 0.0, 1.0));
+        // Faint glow just inside the lit edges.
+        let glow = (1.0 - smoothstep(0.0, bevel * 0.8, -d)) * min(1.0, to_light) * s.g2.x * 0.07;
+        col += rim_col * glow;
+        alpha = max(alpha, clamp(line * 0.8, 0.0, 1.0));
+    }
+
+    // Focus ring: white on dark glass, ink on light glass.
+    if (s.g5.w > 0.0) {
+        let ring = (1.0 - smoothstep(2.0 - px, 2.0 + px, -d)) * s.g5.w;
+        let ink = select(vec3<f32>(1.0), vec3<f32>(0.08, 0.10, 0.14), lit);
+        col = mix(col, ink, ring);
+        alpha = max(alpha, ring);
+    }
+
+    // Press light.
+    if (s.g3.z > 0.0) {
+        let fall = max(1.0 - length(p - s.g4.xy) / max(s.g3.w, 1.0), 0.0);
+        let white = s.g3.z * (0.12 + fall * 0.88) * select(0.34, 0.5, lit);
+        col = mix(col, vec3<f32>(1.0), clamp(white, 0.0, 1.0));
+        alpha = max(alpha, white);
+    }
+
+    let a = mask * alpha * s.g3.y;
+    let out_a = a + shadow * (1.0 - a);
+    return vec4<f32>(to_linear(col) * a, out_a);
 }
 "#;
 
+/// Room for every surface of one frame; later shapes are dropped.
+const MAX_SHAPES: u32 = 768;
+
 #[derive(Debug)]
 pub struct GlassPrimitive {
-    scene: Arc<GlassScene>,
+    shapes: Arc<Vec<GlassShape>>,
+    backdrop: Option<Arc<BackdropImage>>,
+    /// Shape coordinates are relative to the primitive's bounds (widgets inside
+    /// scrollables) rather than to the surface.
+    relative: bool,
+    start: AtomicU32,
+    count: AtomicU32,
+}
+
+impl GlassPrimitive {
+    pub fn surface(shapes: Arc<Vec<GlassShape>>, backdrop: Option<Arc<BackdropImage>>) -> Self {
+        Self {
+            shapes,
+            backdrop,
+            relative: false,
+            start: AtomicU32::new(0),
+            count: AtomicU32::new(0),
+        }
+    }
+
+    pub fn relative(shapes: Vec<GlassShape>, backdrop: Option<Arc<BackdropImage>>) -> Self {
+        Self {
+            relative: true,
+            ..Self::surface(Arc::new(shapes), backdrop)
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -587,42 +991,34 @@ pub struct GlassPipeline {
     bind_group: wgpu::BindGroup,
     globals_buf: wgpu::Buffer,
     shapes_buf: wgpu::Buffer,
-    shapes_cap: usize,
     backdrop_tex: wgpu::Texture,
     sampler: wgpu::Sampler,
     backdrop_tex_id: Option<u64>,
-    shape_count: u32,
+    used: u32,
+    physical: (f32, f32),
 }
 
 impl Pipeline for GlassPipeline {
     fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("glasskey.glass.shader"),
+            label: Some("glass.shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
+        let buffer_entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
         let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("glasskey.glass.bind_layout"),
+            label: Some("glass.bind_layout"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                buffer_entry(0, wgpu::BufferBindingType::Uniform),
+                buffer_entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -642,12 +1038,12 @@ impl Pipeline for GlassPipeline {
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("glasskey.glass.layout"),
+            label: Some("glass.layout"),
             bind_group_layouts: &[&bind_layout],
             push_constant_ranges: &[],
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("glasskey.glass.pipeline"),
+            label: Some("glass.pipeline"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -655,15 +1051,7 @@ impl Pipeline for GlassPipeline {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &[],
             },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
+            primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
@@ -679,31 +1067,28 @@ impl Pipeline for GlassPipeline {
             multiview: None,
             cache: None,
         });
-
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("glasskey.glass.globals"),
+            label: Some("glass.globals"),
             size: std::mem::size_of::<Globals>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let shapes_cap = 256usize;
         let shapes_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("glasskey.glass.shapes"),
-            size: (shapes_cap * std::mem::size_of::<GpuShape>()) as u64,
+            label: Some("glass.shapes"),
+            size: u64::from(MAX_SHAPES) * std::mem::size_of::<GpuShape>() as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("glasskey.glass.sampler"),
+            label: Some("glass.sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::FilterMode::Linear,
             ..wgpu::SamplerDescriptor::default()
         });
-        let backdrop_tex = create_dummy_texture(device);
+        let backdrop_tex = upload(device, queue, None);
         let bind_group = make_bind_group(
             device,
             &bind_layout,
@@ -712,39 +1097,71 @@ impl Pipeline for GlassPipeline {
             &backdrop_tex,
             &sampler,
         );
-        let _ = queue;
-
         Self {
             pipeline,
             bind_layout,
             bind_group,
             globals_buf,
             shapes_buf,
-            shapes_cap,
             backdrop_tex,
             sampler,
             backdrop_tex_id: None,
-            shape_count: 0,
+            used: 0,
+            physical: (1.0, 1.0),
         }
+    }
+
+    fn trim(&mut self) {
+        self.used = 0;
     }
 }
 
-fn create_dummy_texture(device: &wgpu::Device) -> wgpu::Texture {
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("glasskey.glass.dummy_backdrop"),
-        size: wgpu::Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
+/// Uploads the backdrop and its pre-blurred mip chain (a 1×1 dummy for `None`).
+fn upload(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    image: Option<&BackdropImage>,
+) -> wgpu::Texture {
+    let dummy = (vec![20u8, 22, 28, 255], (1u32, 1u32));
+    let levels: Vec<(&[u8], (u32, u32))> = match image {
+        Some(image) => image
+            .mip_levels
+            .iter()
+            .map(Vec::as_slice)
+            .zip(image.mip_dims.iter().copied())
+            .collect(),
+        None => vec![(dummy.0.as_slice(), dummy.1)],
+    };
+    let (width, height) = levels[0].1;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("glass.backdrop"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: levels.len() as u32,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    tex
+    for (level, (pixels, (w, h))) in levels.into_iter().enumerate() {
+        // `write_texture` needs no row alignment, unlike buffer-to-texture copies.
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: level as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+    }
+    texture
 }
 
 fn make_bind_group(
@@ -757,25 +1174,16 @@ fn make_bind_group(
 ) -> wgpu::BindGroup {
     let view = backdrop_tex.create_view(&wgpu::TextureViewDescriptor::default());
     device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("glasskey.glass.bind_group"),
+        label: Some("glass.bind_group"),
         layout,
         entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: globals_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: shapes_buf.as_entire_binding(),
-            },
+            wgpu::BindGroupEntry { binding: 0, resource: globals_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: shapes_buf.as_entire_binding() },
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: wgpu::BindingResource::TextureView(&view),
             },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(sampler) },
         ],
     })
 }
@@ -791,158 +1199,96 @@ impl Primitive for GlassPrimitive {
         bounds: &Rectangle,
         viewport: &iced::widget::shader::Viewport,
     ) {
-        let scene = &self.scene;
         let physical = viewport.physical_size();
+        let scale = viewport.scale_factor();
+        pipeline.physical = (physical.width as f32, physical.height as f32);
+        let logical = (
+            (physical.width as f32 / scale).max(1.0),
+            (physical.height as f32 / scale).max(1.0),
+        );
+
+        // One texture serves every primitive; only a new capture replaces it.
+        if let Some(image) = self.backdrop.as_ref()
+            && pipeline.backdrop_tex_id != Some(image.id)
+        {
+            pipeline.backdrop_tex = upload(device, queue, Some(image));
+            pipeline.backdrop_tex_id = Some(image.id);
+            pipeline.bind_group = make_bind_group(
+                device,
+                &pipeline.bind_layout,
+                &pipeline.globals_buf,
+                &pipeline.shapes_buf,
+                &pipeline.backdrop_tex,
+                &pipeline.sampler,
+            );
+        }
+        let texels = self
+            .backdrop
+            .as_ref()
+            .map_or(1.0, |b| b.width as f32 / logical.0);
         let globals = Globals {
-            size: [
-                scene.width.max(1.0),
-                scene.height.max(1.0),
-                physical.width as f32,
-                physical.height as f32,
-            ],
-            env: [
-                if scene.backdrop.is_some() { 1.0 } else { 0.0 },
-                scene.shapes.len() as f32,
-                viewport.scale_factor(),
-                0.0,
-            ],
-            reserved: [
-                bounds.x,
-                bounds.y,
-                bounds.width.max(1.0),
-                bounds.height.max(1.0),
-            ],
+            view: [logical.0, logical.1, scale, 0.0],
+            env: [texels, 0.0, 0.0, 0.0],
         };
-        queue.write_buffer(&pipeline.globals_buf, 0, bytemuck::bytes_of(&globals));
+        if self.backdrop.is_some() || pipeline.used == 0 {
+            queue.write_buffer(&pipeline.globals_buf, 0, bytemuck::bytes_of(&globals));
+        }
 
-        // Grow the shape storage buffer if a scene has more shapes.
-        if scene.shapes.len() > pipeline.shapes_cap {
-            pipeline.shapes_cap = scene.shapes.len().next_power_of_two();
-            pipeline.shapes_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("glasskey.glass.shapes"),
-                size: (pipeline.shapes_cap * std::mem::size_of::<GpuShape>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            pipeline.bind_group = make_bind_group(
-                device,
-                &pipeline.bind_layout,
-                &pipeline.globals_buf,
+        let (ox, oy) = if self.relative { (bounds.x, bounds.y) } else { (0.0, 0.0) };
+        let start = pipeline.used;
+        let count = (self.shapes.len() as u32).min(MAX_SHAPES - start);
+        if count > 0 {
+            let gpu: Vec<GpuShape> = self
+                .shapes
+                .iter()
+                .take(count as usize)
+                .map(|s| GpuShape::new(s, ox, oy, self.backdrop.is_some()))
+                .collect();
+            queue.write_buffer(
                 &pipeline.shapes_buf,
-                &pipeline.backdrop_tex,
-                &pipeline.sampler,
+                u64::from(start) * std::mem::size_of::<GpuShape>() as u64,
+                bytemuck::cast_slice(&gpu),
             );
         }
-        if !scene.shapes.is_empty() {
-            let gpu: Vec<GpuShape> = scene.shapes.iter().map(GpuShape::from).collect();
-            queue.write_buffer(&pipeline.shapes_buf, 0, bytemuck::cast_slice(&gpu));
-        }
-        pipeline.shape_count = scene.shapes.len() as u32;
-
-        let backdrop_id = scene.backdrop.as_ref().map(|b| b.id);
-        if backdrop_id != pipeline.backdrop_tex_id {
-            let tex = match scene.backdrop.as_ref() {
-                Some(image) => {
-                    let tex = device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("glasskey.glass.backdrop"),
-                        size: wgpu::Extent3d {
-                            width: image.width,
-                            height: image.height,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: image.mip_levels.len() as u32,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                        view_formats: &[],
-                    });
-                    for (level, (pixels, &(w, h))) in image.mip_levels.iter().zip(image.mip_dims.iter()).enumerate() {
-                        let row_bytes = (w as usize) * 4;
-                        let align = 256usize;
-                        let padded = row_bytes.div_ceil(align) * align;
-                        let data: std::borrow::Cow<'_, [u8]> = if padded == row_bytes {
-                            std::borrow::Cow::Borrowed(pixels.as_slice())
-                        } else {
-                            let mut buf = vec![0u8; padded * h as usize];
-                            for (y, row) in pixels.chunks_exact(row_bytes).enumerate() {
-                                buf[y * padded..y * padded + row_bytes].copy_from_slice(row);
-                            }
-                            std::borrow::Cow::Owned(buf)
-                        };
-                        queue.write_texture(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &tex,
-                                mip_level: level as u32,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            &data,
-                            wgpu::TexelCopyBufferLayout {
-                                offset: 0,
-                                bytes_per_row: Some(padded as u32),
-                                rows_per_image: Some(h),
-                            },
-                            wgpu::Extent3d {
-                                width: w,
-                                height: h,
-                                depth_or_array_layers: 1,
-                            },
-                        );
-                    }
-                    tex
-                }
-                None => {
-                    let tex = create_dummy_texture(device);
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &tex,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        &[20u8, 22, 28, 255],
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(4),
-                            rows_per_image: Some(1),
-                        },
-                        wgpu::Extent3d {
-                            width: 1,
-                            height: 1,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                    tex
-                }
-            };
-            pipeline.backdrop_tex = tex;
-            pipeline.backdrop_tex_id = backdrop_id;
-            pipeline.bind_group = make_bind_group(
-                device,
-                &pipeline.bind_layout,
-                &pipeline.globals_buf,
-                &pipeline.shapes_buf,
-                &pipeline.backdrop_tex,
-                &pipeline.sampler,
-            );
-        }
+        pipeline.used = start + count;
+        self.start.store(start, Ordering::Relaxed);
+        self.count.store(count, Ordering::Relaxed);
     }
 
     fn draw(&self, pipeline: &Self::Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
-        if pipeline.shape_count == 0 {
-            return false;
+        let start = self.start.load(Ordering::Relaxed);
+        let count = self.count.load(Ordering::Relaxed);
+        if count > 0 {
+            // Draw in surface space; the scissor rect Iced set still clips to the widget.
+            render_pass.set_viewport(0.0, 0.0, pipeline.physical.0, pipeline.physical.1, 0.0, 1.0);
+            render_pass.set_pipeline(&pipeline.pipeline);
+            render_pass.set_bind_group(0, &pipeline.bind_group, &[]);
+            render_pass.draw(0..6, start..start + count);
         }
-        render_pass.set_pipeline(&pipeline.pipeline);
-        render_pass.set_bind_group(0, &pipeline.bind_group, &[]);
-        render_pass.draw(0..6, 0..pipeline.shape_count);
         true
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct GlassScene {
+    pub shapes: Vec<GlassShape>,
+    pub backdrop: Option<Arc<BackdropImage>>,
+}
+
+impl GlassScene {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, shape: GlassShape) {
+        self.shapes.push(shape);
     }
 }
 
 #[derive(Debug)]
 pub struct GlassProgram {
-    scene: Arc<GlassScene>,
+    shapes: Arc<Vec<GlassShape>>,
+    backdrop: Option<Arc<BackdropImage>>,
 }
 
 impl<Message> Program<Message> for GlassProgram {
@@ -955,55 +1301,108 @@ impl<Message> Program<Message> for GlassProgram {
         _cursor: iced::mouse::Cursor,
         _bounds: Rectangle,
     ) -> Self::Primitive {
-        GlassPrimitive {
-            scene: self.scene.clone(),
-        }
+        GlassPrimitive::surface(self.shapes.clone(), self.backdrop.clone())
     }
 }
 
-/// Build the full-surface glass background widget (`Shader`).
-pub fn glass_layer<Message: 'static>(scene: Arc<GlassScene>) -> Element<'static, Message> {
-    iced::widget::shader::Shader::new(GlassProgram { scene })
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+/// A full-size widget painting a scene laid out in surface coordinates.
+pub fn glass_layer<Message: 'static>(scene: GlassScene) -> Element<'static, Message> {
+    iced::widget::shader::Shader::new(GlassProgram {
+        shapes: Arc::new(scene.shapes),
+        backdrop: scene.backdrop,
+    })
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn run(drop: &mut Droplet, secs: f32) {
+        for _ in 0..(secs * 60.0) as usize {
+            drop.step(1.0 / 60.0);
+        }
+    }
+
     #[test]
     fn spring_settles_and_overshoots_softly() {
         let mut s = Spring::new(0.0, 18.0, 0.42);
         s.set_target(1.0);
-        let mut elapsed = 0.0;
         let mut max = 0.0_f32;
         for _ in 0..120 {
-            let active = s.step(1.0 / 60.0);
-            elapsed += 1.0 / 60.0;
+            s.step(1.0 / 60.0);
             max = max.max(s.value);
-            if !active {
-                break;
-            }
         }
         assert!((s.value - 1.0).abs() < 0.02);
-        assert!(elapsed < 1.0);
         assert!(max > 1.0 && max < 1.25, "soft overshoot expected, got {max}");
     }
 
     #[test]
-    fn shape_sizes_and_tint_roundtrip_to_gpu() {
-        let shape = GlassShape::new(10.0, 20.0, 100.0, 48.0, 8.0)
-            .tint(0.5, 0.6, 0.7, 0.25)
-            .refract_ratio(0.2)
-            .adaptive_dark(0.58);
-        assert!((shape.refract - 9.6).abs() < 1e-4);
-        assert!(shape.bevel >= 4.0 && shape.bevel <= 48.0 * 0.48 + 1e-3);
-        let gpu = GpuShape::from(&shape);
-        assert_eq!(&gpu.rect[..], &[10.0, 20.0, 100.0, 48.0]);
-        assert_eq!(gpu.tint, [0.5, 0.6, 0.7, 0.25]);
-        assert_eq!(gpu.g0[2], shape.refract);
-        assert_eq!(gpu.g5[0], 0.58);
+    fn droplet_stretches_a_tail_then_becomes_one_drop_again() {
+        let mut drop = Droplet::new();
+        drop.retarget(Area::new(0.0, 0.0, 70.0, 44.0));
+        assert!(!drop.is_animating(), "the first target is taken at once");
+        drop.retarget(Area::new(75.0, 0.0, 70.0, 44.0));
+        run(&mut drop, 0.09);
+        let flying = drop.frame().unwrap();
+        let tail = flying.tail.expect("a tail trails the head mid-flight");
+        assert!(tail.area.center().0 < flying.head.center().0);
+        assert!(tail.neck > 0.0);
+        assert!(flying.solid < 0.5);
+        // The slow tail needs the longest to arrive.
+        run(&mut drop, 2.0);
+        assert!(!drop.is_animating());
+        let rest = drop.frame().unwrap();
+        assert!(rest.tail.is_none());
+        assert_eq!(rest.solid, 1.0);
+        assert!((rest.head.x - 75.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn droplet_does_not_drag_a_thread_across_a_wrap_around() {
+        let mut drop = Droplet::new();
+        drop.retarget(Area::new(900.0, 0.0, 70.0, 44.0));
+        drop.retarget(Area::new(0.0, 0.0, 70.0, 44.0));
+        assert!(drop.frame().unwrap().head.x < 120.0);
+    }
+
+    #[test]
+    fn pulse_swells_lights_and_dies_out() {
+        let mut p = Pulse::new();
+        let mut lit = 0.0_f32;
+        let mut grown = 0.0_f32;
+        let mut frames = 0;
+        while p.step(1.0 / 60.0) && frames < 300 {
+            lit = lit.max(p.light());
+            grown = grown.max(p.grow().0);
+            frames += 1;
+        }
+        assert!(lit > 0.8 && grown > 2.0);
+        assert!(frames < 120, "a tap settles within two seconds");
+        assert_eq!(p.light(), 0.0);
+    }
+
+    #[test]
+    fn light_and_dark_materials_keep_their_ink_readable() {
+        for m in [Material::panel(Tone::Dark), Material::key(Tone::Dark), Material::key_quiet(Tone::Dark)] {
+            assert!(m.hi <= 0.48, "white ink needs a ceiling");
+        }
+        for m in [Material::panel(Tone::Light), Material::key(Tone::Light), Material::key_quiet(Tone::Light)] {
+            assert!(m.lo >= 0.55, "dark ink needs a floor");
+        }
+    }
+
+    #[test]
+    fn shape_reaches_over_its_tail_and_shadow() {
+        let shape = GlassShape::new(Area::new(10.0, 20.0, 40.0, 40.0), 99.0, Material::key(Tone::Dark))
+            .tail(Some(Blob { area: Area::new(100.0, 20.0, 20.0, 20.0), radius: 10.0, smooth: 8.0, neck: 4.0 }));
+        assert_eq!(shape.radius, 20.0);
+        let reach = shape.reach();
+        assert!(reach.x < 10.0 && reach.x + reach.w > 120.0);
+        let gpu = GpuShape::new(&shape, 5.0, 0.0, true);
+        assert_eq!(gpu.rect, [15.0, 20.0, 40.0, 40.0]);
+        assert_eq!(gpu.blob[0], 105.0);
     }
 }

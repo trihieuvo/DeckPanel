@@ -195,7 +195,7 @@ pub const TEXT_MUTED: Color = rgba(208, 214, 224, 0.88);
 // Focus Mode C: subtle receding luminance for unfocused cards (~76% contrast)
 pub const TEXT_DIM_PRIMARY: Color = rgba(214, 220, 230, 0.76);
 
-pub const fn card_text_primary(focused: bool) -> Color {
+pub fn card_text_primary(focused: bool) -> Color {
     if focused {
         TEXT_PRIMARY
     } else {
@@ -256,6 +256,87 @@ pub const fn focus_shadow(is_gpu: bool) -> Shadow {
             blur_radius: 0.0,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Tone adaptation and shader-glass mode
+// ---------------------------------------------------------------------------
+
+std::thread_local! {
+    static SHADER_GLASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While set, the glass shader paints the surfaces and widget styles stay clear.
+pub fn set_shader_glass(on: bool) {
+    SHADER_GLASS.with(|cell| cell.set(on));
+}
+
+pub fn shader_glass() -> bool {
+    SHADER_GLASS.with(std::cell::Cell::get)
+}
+
+/// The palette above is written for dark glass. Over a bright backdrop the
+/// glass turns light, so white ink and overlays become dark ones.
+pub fn ink(c: Color) -> Color {
+    match crate::glass::tone() {
+        crate::glass::Tone::Dark => c,
+        crate::glass::Tone::Light => on_light(c),
+    }
+}
+
+fn on_light(c: Color) -> Color {
+    let (max, min) = (c.r.max(c.g).max(c.b), c.r.min(c.g).min(c.b));
+    if max - min > 0.15 {
+        // A status colour: same hue, deep enough to read on pale glass.
+        Color::from_rgba(c.r * 0.55, c.g * 0.55, c.b * 0.55, c.a)
+    } else if max > 0.5 {
+        Color::from_rgba(0.05, 0.06, 0.08, c.a)
+    } else {
+        Color::from_rgba(c.r, c.g, c.b, c.a * 0.25)
+    }
+}
+
+/// Ink on a solid crystal surface: the opposite of the current tone's.
+pub fn on_crystal() -> Color {
+    match crate::glass::tone() {
+        crate::glass::Tone::Dark => ON_CRYSTAL,
+        crate::glass::Tone::Light => TEXT_PRIMARY,
+    }
+}
+
+fn ink_bg(bg: Background) -> Background {
+    match bg {
+        Background::Color(c) => Background::Color(ink(c)),
+        Background::Gradient(Gradient::Linear(mut grad)) => {
+            for stop in grad.stops.iter_mut().flatten() {
+                stop.color = ink(stop.color);
+            }
+            Background::Gradient(Gradient::Linear(grad))
+        }
+    }
+}
+
+fn skin(mut style: container::Style) -> container::Style {
+    style.background = style.background.map(ink_bg);
+    style.border.color = ink(style.border.color);
+    style.text_color = style.text_color.map(ink);
+    style
+}
+
+fn skin_button(mut style: button::Style) -> button::Style {
+    style.background = style.background.map(ink_bg);
+    style.border.color = ink(style.border.color);
+    style.text_color = ink(style.text_color);
+    style
+}
+
+/// A button whose glass is painted by the shader keeps only a hover wash.
+fn clear_button(mut style: button::Style, status: button::Status) -> button::Style {
+    style.background = matches!(status, button::Status::Hovered)
+        .then(|| ink(rgba(255, 255, 255, 0.07)).into());
+    style.border.color = Color::TRANSPARENT;
+    style.shadow = Shadow::default();
+    style
 }
 
 // ---------------------------------------------------------------------------
@@ -328,8 +409,8 @@ pub fn card_bg_t(focus_t: f32) -> Background {
 pub fn edge_fade_style(top: bool, opacity: f32, blur_active: bool) -> impl Fn(&Theme) -> container::Style {
     let a = opacity.clamp(0.0, 1.0) * if blur_active { 0.34 } else { 0.48 };
     let base = if top { SHELL_MID } else { SHELL_BOT };
-    let solid = Color::from_rgba(base.r, base.g, base.b, a);
-    let clear = Color::from_rgba(base.r, base.g, base.b, 0.0);
+    let solid = ink(Color::from_rgba(base.r, base.g, base.b, a));
+    let clear = Color { a: 0.0, ..solid };
     let bg = if top {
         linear(180.0, &[(0.0, solid), (1.0, clear)])
     } else {
@@ -348,17 +429,19 @@ pub fn edge_fade_style(top: bool, opacity: f32, blur_active: bool) -> impl Fn(&T
 pub fn rim_style(radius: f32, is_gpu: bool) -> impl Fn(&Theme) -> container::Style {
     // Transparent outer wrapper that casts the panel shadow without painting
     // an opaque/milky backing layer behind the translucent glass inner fill.
+    // The shader casts the panel shadow itself.
+    let shadow = panel_shadow(is_gpu && !shader_glass());
     move |_theme| container::Style {
         background: None,
         border: border::rounded(radius),
-        shadow: panel_shadow(is_gpu),
+        shadow,
         ..container::Style::default()
     }
 }
 
 /// Transparent rail inner style when the optical glass shader paints it.
 pub fn rail_inner_shader_style(_theme: &Theme) -> container::Style {
-    container::Style {
+    skin(container::Style {
         background: None,
         border: Border {
             color: Color::TRANSPARENT,
@@ -367,12 +450,12 @@ pub fn rail_inner_shader_style(_theme: &Theme) -> container::Style {
         },
         text_color: Some(TEXT_PRIMARY),
         ..container::Style::default()
-    }
+    })
 }
 
 /// Transparent sheet inner style when the optical glass shader paints it.
 pub fn sheet_inner_shader_style(_theme: &Theme) -> container::Style {
-    container::Style {
+    skin(container::Style {
         background: None,
         border: Border {
             color: Color::TRANSPARENT,
@@ -381,11 +464,11 @@ pub fn sheet_inner_shader_style(_theme: &Theme) -> container::Style {
         },
         text_color: Some(TEXT_PRIMARY),
         ..container::Style::default()
-    }
+    })
 }
 
 pub fn rail_inner_style(blur_active: bool) -> impl Fn(&Theme) -> container::Style {
-    move |_theme| container::Style {
+    move |_theme| skin(container::Style {
         background: Some(rail_bg(blur_active)),
         border: Border {
             color: Color::TRANSPARENT,
@@ -394,11 +477,11 @@ pub fn rail_inner_style(blur_active: bool) -> impl Fn(&Theme) -> container::Styl
         },
         text_color: Some(TEXT_PRIMARY),
         ..container::Style::default()
-    }
+    })
 }
 
 pub fn sheet_inner_style(blur_active: bool) -> impl Fn(&Theme) -> container::Style {
-    move |_theme| container::Style {
+    move |_theme| skin(container::Style {
         background: Some(shell_bg(blur_active)),
         border: Border {
             color: Color::TRANSPARENT,
@@ -407,7 +490,7 @@ pub fn sheet_inner_style(blur_active: bool) -> impl Fn(&Theme) -> container::Sty
         },
         text_color: Some(TEXT_PRIMARY),
         ..container::Style::default()
-    }
+    })
 }
 
 pub fn card_style_animated(focus_t: f32, is_gpu: bool) -> impl Fn(&Theme) -> container::Style {
@@ -434,17 +517,18 @@ pub fn card_style_animated(focus_t: f32, is_gpu: bool) -> impl Fn(&Theme) -> con
     } else {
         Shadow::default()
     };
-    move |_theme| container::Style {
-        background: Some(card_bg_t(t)),
+    let glass = shader_glass();
+    move |_theme| skin(container::Style {
+        background: (!glass).then(|| card_bg_t(t)),
         border: Border {
-            color: border_color,
+            color: if glass { Color::TRANSPARENT } else { border_color },
             width: 1.0,
             radius: RADIUS_CARD.into(),
         },
-        shadow,
+        shadow: if glass { Shadow::default() } else { shadow },
         text_color: Some(card_text_primary(t > 0.5)),
         ..container::Style::default()
-    }
+    })
 }
 
 pub fn card_button_style(
@@ -452,6 +536,7 @@ pub fn card_button_style(
     is_gpu: bool,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     let base_t = focus_t.clamp(0.0, 1.0);
+    let glass = shader_glass();
     move |_theme, status| {
         let (t, border_color, shadow_t) = match status {
             button::Status::Pressed => (
@@ -489,7 +574,7 @@ pub fn card_button_style(
         } else {
             Shadow::default()
         };
-        button::Style {
+        let style = skin_button(button::Style {
             background: Some(card_bg_t(t)),
             text_color: card_text_primary(t > 0.5),
             border: Border {
@@ -499,12 +584,13 @@ pub fn card_button_style(
             },
             shadow,
             snap: true,
-        }
+        });
+        if glass { clear_button(style, status) } else { style }
     }
 }
 
 pub fn segmented_track_style(_theme: &Theme) -> container::Style {
-    container::Style {
+    skin(container::Style {
         background: Some(TRACK_BG.into()),
         border: Border {
             color: RIM_TRACK,
@@ -512,11 +598,11 @@ pub fn segmented_track_style(_theme: &Theme) -> container::Style {
             radius: RADIUS_TRACK.into(),
         },
         ..container::Style::default()
-    }
+    })
 }
 
 pub fn sub_card_style(focused: bool) -> impl Fn(&Theme) -> container::Style {
-    move |_theme| container::Style {
+    move |_theme| skin(container::Style {
         background: Some(if focused { CRYSTAL_SOFT } else { SUB_CARD_BG }.into()),
         border: Border {
             color: if focused { RIM_CARD_FOCUS } else { RIM_TRACK },
@@ -525,11 +611,11 @@ pub fn sub_card_style(focused: bool) -> impl Fn(&Theme) -> container::Style {
         },
         text_color: Some(card_text_primary(focused)),
         ..container::Style::default()
-    }
+    })
 }
 
 pub fn bumper_hint_style(_theme: &Theme) -> container::Style {
-    container::Style {
+    skin(container::Style {
         background: Some(rgba(255, 255, 255, 0.06).into()),
         border: Border {
             color: rgba(255, 255, 255, 0.09),
@@ -538,7 +624,7 @@ pub fn bumper_hint_style(_theme: &Theme) -> container::Style {
         },
         text_color: Some(TEXT_MUTED),
         ..container::Style::default()
-    }
+    })
 }
 
 pub fn dot_style(color: Color) -> impl Fn(&Theme) -> container::Style {
@@ -554,7 +640,7 @@ pub fn swatch_style(color: Color) -> impl Fn(&Theme) -> container::Style {
     move |_theme| container::Style {
         background: Some(color.into()),
         border: Border {
-            color: rgba(255, 255, 255, 0.72),
+            color: ink(rgba(255, 255, 255, 0.72)),
             width: 1.25,
             radius: RADIUS_FULL.into(),
         },
@@ -563,7 +649,7 @@ pub fn swatch_style(color: Color) -> impl Fn(&Theme) -> container::Style {
 }
 
 pub fn metric_tile_style(_theme: &Theme) -> container::Style {
-    container::Style {
+    skin(container::Style {
         background: Some(TRACK_BG.into()),
         border: Border {
             color: RIM_TRACK,
@@ -571,14 +657,14 @@ pub fn metric_tile_style(_theme: &Theme) -> container::Style {
             radius: RADIUS_METRIC_TILE.into(),
         },
         ..container::Style::default()
-    }
+    })
 }
 
 pub fn divider_style(_theme: &Theme) -> container::Style {
-    container::Style {
+    skin(container::Style {
         background: Some(DIVIDER.into()),
         ..container::Style::default()
-    }
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -593,7 +679,7 @@ pub fn banner_style(kind: BannerKind) -> impl Fn(&Theme) -> container::Style {
             BannerKind::Warn => (WARN_SOFT, WARN_BORDER),
             BannerKind::Danger => (DANGER_SOFT, DANGER_BORDER),
         };
-        container::Style {
+        skin(container::Style {
             background: Some(bg.into()),
             border: Border {
                 color: border_color,
@@ -602,7 +688,7 @@ pub fn banner_style(kind: BannerKind) -> impl Fn(&Theme) -> container::Style {
             },
             text_color: Some(TEXT_PRIMARY),
             ..container::Style::default()
-        }
+        })
     }
 }
 
@@ -631,6 +717,7 @@ pub fn pill_button_style(
     enabled: bool,
     active_ring: bool,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
+    let glass = shader_glass();
     move |_theme, status| {
         let (bg, border_color, border_width, text_color) = if !enabled {
             match kind {
@@ -742,7 +829,7 @@ pub fn pill_button_style(
                 }
             }
         };
-        button::Style {
+        let mut style = skin_button(button::Style {
             background: Some(bg),
             text_color,
             border: Border {
@@ -752,6 +839,15 @@ pub fn pill_button_style(
             },
             shadow: Shadow::default(),
             snap: true,
+        });
+        if enabled && kind == ButtonKind::Primary {
+            style.text_color = on_crystal();
+        }
+        // Danger keeps its red wash and rim on top of the glass.
+        if !glass || (enabled && kind == ButtonKind::Danger) {
+            style
+        } else {
+            clear_button(style, status)
         }
     }
 }
@@ -760,6 +856,7 @@ pub fn fan_chip_style(
     selected: bool,
     enabled: bool,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
+    let glass = shader_glass();
     move |_theme, status| {
         let hovered = matches!(status, button::Status::Hovered);
         let (bg, border_color) = if !enabled {
@@ -772,7 +869,7 @@ pub fn fan_chip_style(
                 if hovered { RIM_KEY } else { RIM_TRACK },
             )
         };
-        button::Style {
+        let style = skin_button(button::Style {
             background: Some(bg),
             text_color: if enabled { TEXT_PRIMARY } else { TEXT_MUTED },
             border: Border {
@@ -782,11 +879,13 @@ pub fn fan_chip_style(
             },
             shadow: Shadow::default(),
             snap: true,
-        }
+        });
+        if glass { clear_button(style, status) } else { style }
     }
 }
 
 pub fn rail_icon_btn_style(danger: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    let glass = shader_glass();
     move |_theme, status| {
         let hovered = matches!(status, button::Status::Hovered);
         let pressed = matches!(status, button::Status::Pressed);
@@ -807,7 +906,7 @@ pub fn rail_icon_btn_style(danger: bool) -> impl Fn(&Theme, button::Status) -> b
             };
             (c, rgba(255, 255, 255, 0.095), if hovered { TEXT_PRIMARY } else { TEXT_SECONDARY })
         };
-        button::Style {
+        let style = skin_button(button::Style {
             background: Some(bg.into()),
             text_color,
             border: Border {
@@ -817,7 +916,8 @@ pub fn rail_icon_btn_style(danger: bool) -> impl Fn(&Theme, button::Status) -> b
             },
             shadow: Shadow::default(),
             snap: true,
-        }
+        });
+        if glass && !(danger && hovered) { clear_button(style, status) } else { style }
     }
 }
 
@@ -855,6 +955,7 @@ pub fn scrollable_style(_theme: &Theme, status: scrollable::Status) -> scrollabl
         } => SCROLL_THUMB_HOVER,
         _ => SCROLL_THUMB,
     };
+    let thumb_color = ink(thumb_color);
     let rail = scrollable::Rail {
         background: None,
         border: Border::default(),
@@ -887,14 +988,14 @@ pub fn scrollable_style(_theme: &Theme, status: scrollable::Status) -> scrollabl
 /// Returns the foreground text color corresponding to a button kind.
 pub fn button_text_color(kind: ButtonKind, enabled: bool) -> Color {
     if !enabled {
-        TEXT_MUTED
+        ink(TEXT_MUTED)
     } else if matches!(kind, ButtonKind::Primary) {
-        ON_CRYSTAL
+        on_crystal()
     } else if matches!(kind, ButtonKind::Danger) {
-        DANGER
+        ink(DANGER)
     } else if matches!(kind, ButtonKind::Segment) {
-        TEXT_SECONDARY
+        ink(TEXT_SECONDARY)
     } else {
-        TEXT_PRIMARY
+        ink(TEXT_PRIMARY)
     }
 }

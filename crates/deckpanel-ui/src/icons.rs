@@ -329,11 +329,11 @@ impl canvas::Program<Message> for LiquidFillProgram {
             Size::new(rail_w, rail_h),
             border::Radius::new(rail_r),
         );
-        frame.fill(&track, theme::TRACK_BG);
+        frame.fill(&track, theme::ink(theme::TRACK_BG));
         frame.stroke(
             &track,
             Stroke::default()
-                .with_color(theme::RIM_TRACK)
+                .with_color(theme::ink(theme::RIM_TRACK))
                 .with_width(1.0),
         );
 
@@ -347,7 +347,10 @@ impl canvas::Program<Message> for LiquidFillProgram {
                 border::Radius::new(fr),
             );
             let (left_color, right_color) = if self.enabled {
-                (theme::rgba(255, 255, 255, 0.52), theme::rgba(255, 255, 255, 0.94))
+                (
+                    theme::ink(theme::rgba(255, 255, 255, 0.52)),
+                    theme::ink(theme::rgba(255, 255, 255, 0.82)),
+                )
             } else {
                 (theme::rgba(165, 178, 200, 0.22), theme::rgba(165, 178, 200, 0.36))
             };
@@ -622,7 +625,7 @@ impl canvas::Program<Message> for FanCurveProgram {
         let r = theme::RADIUS_SUB_CARD;
 
         let bg = Path::rounded_rectangle(Point::ORIGIN, bounds.size(), border::Radius::new(r));
-        frame.fill(&bg, theme::GRAPH_BG);
+        frame.fill(&bg, theme::ink(theme::GRAPH_BG));
 
         // Subtle horizontal guide lines (25%, 50%, 75%)
         let pad_x = 18.0;
@@ -633,7 +636,7 @@ impl canvas::Program<Message> for FanCurveProgram {
         let base_y = pad_top + graph_h;
 
         let guide_stroke = Stroke::default()
-            .with_color(theme::rgba(255, 255, 255, 0.06))
+            .with_color(theme::ink(theme::rgba(255, 255, 255, 0.06)))
             .with_width(1.0);
         for frac in [0.25_f32, 0.5, 0.75] {
             let gy = base_y - graph_h * frac;
@@ -659,8 +662,8 @@ impl canvas::Program<Message> for FanCurveProgram {
         area.line_to(Point::new(coords[7].x, base_y));
         area.close();
         let area_grad = Linear::new(Point::new(0.0, pad_top), Point::new(0.0, base_y))
-            .add_stop(0.0, theme::rgba(255, 255, 255, 0.24))
-            .add_stop(1.0, theme::rgba(255, 255, 255, 0.02));
+            .add_stop(0.0, theme::ink(theme::rgba(255, 255, 255, 0.24)))
+            .add_stop(1.0, theme::ink(theme::rgba(255, 255, 255, 0.02)));
         frame.fill(&area.build(), area_grad);
 
         // Curve polyline
@@ -672,7 +675,7 @@ impl canvas::Program<Message> for FanCurveProgram {
         frame.stroke(
             &line_b.build(),
             Stroke::default()
-                .with_color(theme::rgba(255, 255, 255, 0.92))
+                .with_color(theme::ink(theme::rgba(255, 255, 255, 0.92)))
                 .with_width(2.2)
                 .with_line_cap(LineCap::Round)
                 .with_line_join(LineJoin::Round),
@@ -686,9 +689,9 @@ impl canvas::Program<Message> for FanCurveProgram {
             frame.fill(
                 &dot,
                 if is_sel {
-                    Color::WHITE
+                    theme::ink(Color::WHITE)
                 } else {
-                    theme::rgba(220, 226, 236, 0.78)
+                    theme::ink(theme::rgba(220, 226, 236, 0.78))
                 },
             );
             frame.stroke(

@@ -1510,6 +1510,10 @@ where
     runtime.track(iced_futures::subscription::into_recipes(
         runtime.enter(|| application.subscription().map(Action::Output)),
     ));
+    // The backdrop must be captured from the screen that hosts the panel.
+    if let Some(name) = &cfg.target_screen {
+        crate::backdrop::set_output_name(name);
+    }
     let start_mode = cfg
         .target_screen
         .map_or(StartMode::Active, StartMode::TargetScreen);

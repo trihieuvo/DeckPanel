@@ -16,6 +16,7 @@ mod screen;
 mod single;
 mod sleep;
 mod state;
+mod surface;
 mod theme;
 mod ui;
 
