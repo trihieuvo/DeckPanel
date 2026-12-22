@@ -1,7 +1,10 @@
 //! iced view and message adapter for Direction A ("Floating Glass Blade").
 //! Pure state transitions live in `state.rs`; design tokens live in `theme.rs`.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use deckpanel_core::{
     BatteryStatus, CHARGE_LIMIT_RANGE, FAN_MIN_PCT, FanMode, Profile, RGB_BATTERY_BLUE,
@@ -20,7 +23,7 @@ use iced::{
 use crate::{
     anim::{SmoothScroll, Spring, TouchRect, lerp_color},
     backdrop::BackdropImage,
-    glass::{self, Area, GlassScene, GlassShape, Material},
+    glass::{self, Area, GlassScene, GlassShape, Material, Reveal},
     i18n::Lang,
     icons::{self, Icon},
     io::{self, IoHandle},
@@ -33,7 +36,7 @@ use crate::{
         App, CHARGE_STEP, GamepadStatus, IoCommand, MAX_PRESETS, NavAction, Row as StateRow, Tab,
         UiAction,
     },
-    surface::{self, Glass, Group, Mark},
+    surface::{self, Fade, Glass, Group, Mark, Slide},
     theme::{self, BannerKind, ButtonKind},
 };
 
@@ -104,7 +107,7 @@ struct GlassView {
     revision: u64,
     /// Last gamepad or keyboard activation.
     activated: Option<Instant>,
-    /// Identity of the next droplet group.
+    /// Identity of the next highlight group.
     scope: u64,
 }
 
@@ -123,20 +126,19 @@ fn next_scope() -> u64 {
     view.scope
 }
 
-/// A droplet flowing between the children marked `mark`.
-fn droplet_group<'a>(content: El<'a>, mark: Mark, rest: Material, scope: u64) -> El<'a> {
+/// A highlight gliding between the children marked `mark`.
+fn highlight_group<'a>(content: El<'a>, mark: Mark, material: Material, scope: u64) -> El<'a> {
     Group::new(
         content,
         mark,
         glass_view().revision,
-        rest,
-        Material::lens(glass::tone()),
+        material,
     )
     .scope(scope)
     .into()
 }
 
-/// The button an in-card gamepad cursor sits on: a droplet with shader glass,
+/// The button an in-card gamepad cursor sits on: a highlight with shader glass,
 /// the selected look without.
 fn cursor_kind(cursor: bool) -> ButtonKind {
     if cursor && !theme::shader_glass() {
@@ -153,7 +155,10 @@ fn current_fx() -> ViewFx {
 pub struct UiAnim {
     pub is_gpu: bool,
     pub blur_available: bool,
-    pub entrance: Spring,
+    /// Slides the blades in from the screen edge and back.
+    pub reveal: Reveal,
+    /// Opacity of the page: it dissolves in, in place, after a tab change.
+    pub page_fade: Spring,
     pub tab_indicator: Spring,
     pub focus_pulse: Spring,
     pub switches: [Spring; SWITCH_COUNT],
@@ -168,8 +173,8 @@ impl UiAnim {
         Self {
             is_gpu,
             blur_available: false,
-            // Slide/fade in on launch with a crisp ~230 ms spring (GPU only).
-            entrance: Spring::blade(if is_gpu { 0.0 } else { 1.0 }),
+            reveal: if is_gpu { Reveal::hidden() } else { Reveal::shown() },
+            page_fade: Spring::new(1.0, 30.0, 1.0),
             tab_indicator: Spring::blade(0.0),
             focus_pulse: Spring::snappy(1.0),
             switches: [Spring::snappy(0.0); SWITCH_COUNT],
@@ -177,14 +182,6 @@ impl UiAnim {
             scroll_bounds: None,
             last_frame: None,
             initialized_switches: false,
-        }
-    }
-
-    fn start_entrance(&mut self) {
-        if self.is_gpu {
-            self.entrance.set_target(1.0);
-        } else {
-            self.entrance.snap_to(1.0);
         }
     }
 
@@ -213,6 +210,10 @@ impl UiAnim {
 
     fn on_tab_changed(&mut self, tab: Tab) {
         self.tab_indicator.set_target(tab_index(tab));
+        if self.is_gpu && glass::motion_enabled() {
+            self.page_fade.snap_to(0.0);
+            self.page_fade.set_target(1.0);
+        }
         // The cursor and scroll position start over: nothing on the new page
         // moves until the user does.
         self.focus_pulse.snap_to(1.0);
@@ -225,14 +226,15 @@ impl UiAnim {
     }
 
     pub fn is_animating(&self) -> bool {
-        !self.entrance.is_settled()
+        self.reveal.is_animating()
+            || !self.page_fade.is_settled()
             || !self.tab_indicator.is_settled()
             || !self.focus_pulse.is_settled()
             || self.switches.iter().any(|s| !s.is_settled())
             || self.scroll.is_animating()
     }
 
-    fn step(&mut self, now: Instant) -> bool {
+    fn step(&mut self, now: Instant, ready: bool) -> bool {
         let dt = self
             .last_frame
             .map_or(1.0 / 60.0, |prev| {
@@ -240,9 +242,11 @@ impl UiAnim {
             })
             .clamp(0.0, 0.05);
         self.last_frame = Some(now);
+        let dt = glass::motion_dt(dt);
 
-        let mut active = false;
-        active |= self.entrance.step(dt);
+        self.reveal.step(dt, ready);
+        let mut active = self.reveal.is_animating();
+        active |= self.page_fade.step(dt);
         active |= self.tab_indicator.step(dt);
         active |= self.focus_pulse.step(dt);
         for sw in &mut self.switches {
@@ -269,13 +273,11 @@ impl UiAnim {
     }
 
     fn slide_px(&self) -> f32 {
-        // Padding-based slide on CPU tiny-skia causes reflow and black gaps; GPU only.
-        if !self.is_gpu {
-            return 0.0;
+        if self.is_gpu {
+            self.reveal.away() * theme::LAYER_SURFACE_WIDTH as f32
+        } else {
+            0.0
         }
-        // Keep entrance slide within the right margin so the compositor never clips abruptly.
-        let max_slide = theme::SHADOW_PAD_RIGHT;
-        ((1.0 - self.entrance.value.clamp(0.0, 1.12)) * max_slide).max(0.0)
     }
 }
 
@@ -294,6 +296,12 @@ pub struct Ui {
     surface_h: f32,
     daemon_shutdown_complete: bool,
     quick_shutdown_complete: bool,
+    /// Brightness, volume and radios are known.
+    quick_known: bool,
+    /// The daemon is taking noticeably long to answer.
+    slow_connect: bool,
+    /// The blades are out of sight, or need not slide.
+    slid_out: bool,
 }
 
 impl Default for Ui {
@@ -320,13 +328,11 @@ impl Ui {
             app.power_allowed =
                 runtime::power_actions_allowed(config.use_session_bus, &config.sysfs_root);
         }
-        let mut anim = UiAnim::new(is_gpu);
-        anim.start_entrance();
         Self {
             app,
             io: None,
             shutdown_sent: false,
-            anim,
+            anim: UiAnim::new(is_gpu),
             layer_shell_mode: false,
             backdrop: None,
             capture_started: false,
@@ -336,7 +342,17 @@ impl Ui {
             surface_h: 0.0,
             daemon_shutdown_complete: false,
             quick_shutdown_complete: false,
+            quick_known: false,
+            slow_connect: false,
+            slid_out: false,
         }
+    }
+
+    /// Everything shown at a glance is there, so the panel can slide in finished.
+    fn is_ready(&self) -> bool {
+        (self.backdrop.is_some() || crate::backdrop::unavailable())
+            && (self.app.daemon_online || self.app.daemon_error.is_some())
+            && self.quick_known
     }
 
     pub fn blade_regions(&self) -> BladeRegions {
@@ -351,6 +367,8 @@ impl Ui {
             pad_right: pad,
             pad_bottom: pad,
             is_gpu: self.anim.is_gpu,
+            // With a picture of what is behind, the shader does all the frosting.
+            blur: self.backdrop.is_none() && !self.anim.reveal.is_waiting(),
         }
     }
 
@@ -473,6 +491,14 @@ fn map_ui_event_layer_shell(
 pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
     let now = Instant::now();
     ui.revision = ui.revision.wrapping_add(1);
+    if ui.anim.reveal.is_leaving()
+        && matches!(
+            message,
+            Message::Ui(_) | Message::Key(..) | Message::Pad(_) | Message::PadHeld(_)
+        )
+    {
+        return Task::none();
+    }
     match message {
         Message::Ui(action) => {
             let prev_tab = ui.app.tab;
@@ -500,8 +526,14 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
         }
         Message::Key(action, repeat) => navigate(ui, action, repeat, now),
         Message::Pad(action) => navigate(ui, action, false, now),
+        Message::PadHeld(action) => navigate(ui, action, true, now),
         Message::AnimTick(frame_now) => {
-            let scroll_moved = ui.anim.step(frame_now);
+            let ready = ui.is_ready();
+            let scroll_moved = ui.anim.step(frame_now, ready);
+            if ui.anim.reveal.is_gone() && !ui.slid_out {
+                ui.slid_out = true;
+                return maybe_exit(ui);
+            }
             if scroll_moved {
                 scroll_to(
                     SCROLL_ID,
@@ -584,7 +616,7 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
                 );
             }
             if !is_gpu {
-                ui.anim.entrance.snap_to(1.0);
+                ui.anim.reveal = Reveal::shown();
             }
             Task::none()
         }
@@ -602,7 +634,15 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
             if let Some(io) = &ui.io {
                 io.send(IoCommand::RefreshState);
             }
+            after(CONNECT_PATIENCE, Message::SlowConnect)
+        }
+        Message::SlowConnect => {
+            ui.slow_connect = true;
             Task::none()
+        }
+        Message::LeaveDeadline => {
+            ui.slid_out = true;
+            maybe_exit(ui)
         }
         Message::DaemonState(state) => {
             ui.app.apply_daemon_state(state);
@@ -658,6 +698,7 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
         }
         Message::QuickState(state) => {
             ui.app.apply_quick_state(state, now);
+            ui.quick_known = true;
             ui.anim.sync_switch_targets(&ui.app);
             Task::none()
         }
@@ -707,6 +748,19 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
 }
 
 const SCROLL_ID: &str = "panel";
+/// "Connecting" is only worth a banner when it takes this long.
+const CONNECT_PATIENCE: Duration = Duration::from_millis(600);
+/// Sliding out is over after this long even if the screen shows no more frames.
+const LEAVE_DEADLINE: Duration = Duration::from_millis(400);
+
+fn after(delay: Duration, message: Message) -> Task<Message> {
+    let (tx, rx) = futures_channel::oneshot::channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        let _ = tx.send(());
+    });
+    Task::perform(rx, move |_| message)
+}
 
 fn navigate(ui: &mut Ui, action: NavAction, repeat: bool, now: Instant) -> Task<Message> {
     let rows = ui.app.row_list().len();
@@ -769,7 +823,7 @@ fn scroll_to_focus(ui: &mut Ui) -> Task<Message> {
 }
 
 fn maybe_exit(ui: &Ui) -> Task<Message> {
-    if ui.daemon_shutdown_complete && ui.quick_shutdown_complete {
+    if ui.daemon_shutdown_complete && ui.quick_shutdown_complete && ui.slid_out {
         iced::exit()
     } else {
         Task::none()
@@ -786,6 +840,7 @@ fn fast_close(ui: &mut Ui) -> Task<Message> {
 
 fn apply_commands(ui: &mut Ui, commands: Vec<IoCommand>) -> Task<Message> {
     let mut exit_now = false;
+    let mut task = Task::none();
     for command in commands {
         match command {
             IoCommand::Quick(command) => {
@@ -806,6 +861,12 @@ fn apply_commands(ui: &mut Ui, commands: Vec<IoCommand>) -> Task<Message> {
                     // its final brightness/volume write before the app exits.
                     io.send(IoCommand::Shutdown);
                     io.request_quick_shutdown();
+                    // Meanwhile the blades slide out.
+                    let slides = ui.layer_shell_mode && ui.anim.is_gpu;
+                    ui.slid_out = !(ui.anim.reveal.leave() && slides);
+                    if !ui.slid_out {
+                        task = after(LEAVE_DEADLINE, Message::LeaveDeadline);
+                    }
                 } else {
                     exit_now = true;
                 }
@@ -817,7 +878,7 @@ fn apply_commands(ui: &mut Ui, commands: Vec<IoCommand>) -> Task<Message> {
             }
         }
     }
-    if exit_now { iced::exit() } else { Task::none() }
+    if exit_now { iced::exit() } else { task }
 }
 
 pub fn layer_style(_ui: &Ui, _theme: &Theme) -> iced::theme::Style {
@@ -880,7 +941,7 @@ fn segmented_track<'a>(content: impl Into<El<'a>>) -> El<'a> {
     if !theme::shader_glass() {
         return track;
     }
-    droplet_group(
+    highlight_group(
         track,
         Mark::Selected,
         Material::selected(glass::tone()),
@@ -1040,17 +1101,17 @@ fn pill_button_content<'a>(
     let material = match kind {
         ButtonKind::Primary => Some(Material::crystal(tone)),
         ButtonKind::Secondary | ButtonKind::Ghost | ButtonKind::Danger => Some(Material::key(tone)),
-        // Painted by the track's droplet.
+        // Painted by the track's highlight.
         ButtonKind::Segment | ButtonKind::Selected => None,
     };
     let surface = match material {
         Some(material) if enabled => surface.material(material),
         Some(material) => surface.material(material.faded(0.5)),
-        None => surface.flash(Material::lens(tone)),
+        None => surface.flash(Material::touch(tone)),
     };
     surface
         .pressable(enabled)
-        // Under the cursor the focus droplet stands in for the selection one.
+        // Under the cursor the focus highlight stands in for the selection one.
         .mark(Mark::Selected, kind == ButtonKind::Selected && !active_ring)
         .cursor(active_ring)
         .activated(glass_view().activated.filter(|_| active_ring))
@@ -1421,7 +1482,7 @@ fn liquid_slider_u8<'a>(
     let clamped = value.clamp(min, max);
     let span = f32::from(max.saturating_sub(min)).max(1.0);
     let fraction = f32::from(clamped.saturating_sub(min)) / span;
-    let fill = icons::liquid_fill_bar(fraction, enabled);
+    let fill = icons::liquid_fill_bar(fraction, enabled, glass_view().scope >> 16);
     if !enabled || min >= max {
         return fill;
     }
@@ -1446,7 +1507,7 @@ fn liquid_slider_u32<'a>(
     let clamped = value.clamp(min, max);
     let span = (max.saturating_sub(min) as f32).max(1.0);
     let fraction = clamped.saturating_sub(min) as f32 / span;
-    let fill = icons::liquid_fill_bar(fraction, enabled);
+    let fill = icons::liquid_fill_bar(fraction, enabled, glass_view().scope >> 16);
     if !enabled || min >= max {
         return fill;
     }
@@ -1545,9 +1606,9 @@ fn rail_key<'a>(button: El<'a>, shader_active: bool) -> El<'a> {
 fn section_header<'a>(label: &'a str) -> El<'a> {
     container(
         text(label)
-            .size(10.0)
+            .size(11.0)
             .font(FONT_BOLD)
-            .color(theme::ink(theme::TEXT_MUTED))
+            .color(theme::ink(theme::TEXT_SECONDARY))
             .wrapping(iced::widget::text::Wrapping::None),
     )
     .padding(Padding {
@@ -1621,7 +1682,7 @@ fn nav_rail(app: &App, tab_indicator_pos: f32, shader_active: bool) -> El<'_> {
                 return tab_button.into();
             }
             Glass::new(tab_button, theme::RADIUS_RAIL_TAB)
-                .flash(Material::lens(glass::tone()))
+                .flash(Material::touch(glass::tone()))
                 .pressable(true)
                 .mark(Mark::Selected, active)
                 .into()
@@ -1656,8 +1717,8 @@ fn nav_rail(app: &App, tab_indicator_pos: f32, shader_active: bool) -> El<'_> {
     })
     .into();
     let tab_stack: El<'_> = if shader_active {
-        // The active tab's glass is a droplet that flows between the tabs.
-        droplet_group(
+        // The active tab's glass glides between the tabs.
+        highlight_group(
             column(tab_buttons)
                 .spacing(theme::RAIL_GAP)
                 .width(Length::Fill)
@@ -1778,26 +1839,28 @@ fn tele_cell<'a>(label: &'a str, value: String, portion: u16) -> El<'a> {
     .into()
 }
 
-fn blade_header(app: &App) -> El<'_> {
+fn blade_header(app: &App, slow_connect: bool) -> El<'_> {
     let s = app.lang.strings();
-    let (dot_color, text_color, status_text) = if app.daemon_online {
-        (theme::ink(theme::OK), theme::ink(theme::TEXT_SECONDARY), s.daemon_online)
+    // Silence means it works: the status only shows when something is wrong.
+    let status_color = theme::ink(theme::DANGER);
+    let daemon_status: El<'_> = if app.daemon_online || !(slow_connect || app.daemon_error.is_some()) {
+        space().into()
     } else {
-        (theme::ink(theme::DANGER), theme::ink(theme::DANGER), s.daemon_offline)
+        row![
+            container(space())
+                .width(Length::Fixed(6.0))
+                .height(Length::Fixed(6.0))
+                .style(theme::dot_style(status_color)),
+            text(s.daemon_offline)
+                .size(11.0)
+                .font(FONT_MEDIUM)
+                .color(status_color)
+                .wrapping(iced::widget::text::Wrapping::None),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into()
     };
-    let daemon_status = row![
-        container(space())
-            .width(Length::Fixed(6.0))
-            .height(Length::Fixed(6.0))
-            .style(theme::dot_style(dot_color)),
-        text(status_text)
-            .size(11.0)
-            .font(FONT_MEDIUM)
-            .color(text_color)
-            .wrapping(iced::widget::text::Wrapping::None),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
 
     let header_top = row![
         row![
@@ -3855,18 +3918,6 @@ fn telemetry_section(app: &App) -> El<'_> {
 
 const FOOTER_STATUS_MAX_CHARS: usize = 60;
 
-fn footer_gamepad_status(lang: Lang, status: &GamepadStatus) -> (String, Color) {
-    let s = lang.strings();
-    match status {
-        GamepadStatus::Pending => (s.gamepad_pending.to_owned(), theme::ink(theme::TEXT_SECONDARY)),
-        GamepadStatus::Ready => (s.gamepad_ready.to_owned(), theme::ink(theme::OK)),
-        GamepadStatus::Unavailable(reason) => (
-            truncate_label(&lang.gamepad_unavailable(reason), FOOTER_STATUS_MAX_CHARS),
-            theme::ink(theme::WARN),
-        ),
-    }
-}
-
 fn dynamic_footer_hint(app: &App) -> &'static str {
     let s = app.lang.strings();
     match app.current_row() {
@@ -3921,41 +3972,79 @@ fn dynamic_footer_hint(app: &App) -> &'static str {
     }
 }
 
-fn blade_footer(app: &App) -> El<'_> {
-    let (gamepad_text, gamepad_color) = footer_gamepad_status(app.lang, &app.gamepad_status);
-    let label_color = if matches!(app.gamepad_status, GamepadStatus::Ready) {
-        theme::ink(theme::TEXT_SECONDARY)
-    } else {
-        gamepad_color
-    };
-    let status_row = container(
-        row![
-            container(space())
-                .width(Length::Fixed(6.0))
-                .height(Length::Fixed(6.0))
-                .style(theme::dot_style(gamepad_color)),
-            text(gamepad_text)
-                .size(11.0)
-                .font(FONT_MEDIUM)
-                .color(label_color)
-                .wrapping(iced::widget::text::Wrapping::None),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
+/// What is wrong with the gamepad, if anything: a working one needs no words.
+fn gamepad_problem(lang: Lang, status: &GamepadStatus) -> Option<String> {
+    match status {
+        GamepadStatus::Unavailable(reason) => Some(truncate_label(
+            &lang.gamepad_unavailable(reason),
+            FOOTER_STATUS_MAX_CHARS,
+        )),
+        GamepadStatus::Pending | GamepadStatus::Ready => None,
+    }
+}
+
+/// Splits a hint into the buttons it names and what they do.
+fn hint_parts(part: &str) -> (Option<&str>, &str) {
+    let (key, action) = part.split_once(' ').unwrap_or((part, ""));
+    let is_key = matches!(key, "A" | "B" | "LB/RB") || key.chars().all(|c| "←→↑↓".contains(c));
+    if is_key { (Some(key), action) } else { (None, part) }
+}
+
+fn hint_chip<'a>(part: &'a str) -> El<'a> {
+    let (key, action) = hint_parts(part);
+    let mut chip = row![].spacing(5).align_y(Alignment::Center);
+    if let Some(key) = key {
+        let ink = theme::ink(theme::TEXT_SECONDARY);
+        let badge: El<'a> = match key {
+            "←→" | "↑↓" => icons::arrow_pair(key == "↑↓", ink),
+            key => text(key)
+                .size(10.5)
+                .font(FONT_SEMIBOLD)
+                .color(ink)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+        };
+        chip = chip.push(
+            container(badge)
+                .height(Length::Fixed(17.0))
+                .align_y(Alignment::Center)
+                .padding([0.0, 5.0])
+                .style(theme::bumper_hint_style),
+        );
+    }
+    chip.push(
+        text(action)
+            .size(11.0)
+            .font(FONT_MEDIUM)
+            .color(theme::ink(theme::TEXT_SECONDARY))
+            .wrapping(iced::widget::text::Wrapping::None),
     )
-    .width(Length::Fill)
-    .clip(true);
-    let content = column![
-        status_row,
-        text(dynamic_footer_hint(app))
-            .size(10.5)
-            .color(theme::ink(theme::TEXT_MUTED))
-            .wrapping(iced::widget::text::Wrapping::Word),
-    ]
-    .spacing(2)
-    .padding(theme::FOOTER_PAD)
-    .width(Length::Fill);
-    content.into()
+    .into()
+}
+
+fn blade_footer(app: &App) -> El<'_> {
+    let chips = dynamic_footer_hint(app).split("•").map(|part| hint_chip(part.trim()));
+    let hints = row(chips).spacing(12).align_y(Alignment::Center).wrap().vertical_spacing(4);
+    let mut content = column![].spacing(5).padding(theme::FOOTER_PAD).width(Length::Fill);
+    if let Some(problem) = gamepad_problem(app.lang, &app.gamepad_status) {
+        let color = theme::ink(theme::WARN);
+        content = content.push(
+            row![
+                container(space())
+                    .width(Length::Fixed(6.0))
+                    .height(Length::Fixed(6.0))
+                    .style(theme::dot_style(color)),
+                text(problem)
+                    .size(11.0)
+                    .font(FONT_MEDIUM)
+                    .color(color)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        );
+    }
+    content.push(hints).into()
 }
 
 // ---------------------------------------------------------------------------
@@ -3972,7 +4061,7 @@ pub fn view(ui: &Ui) -> El<'_> {
         cell.set(GlassView {
             revision: ui.revision,
             activated: ui.activated,
-            // Groups of different tabs never share a droplet.
+            // Groups of different tabs never share a highlight.
             scope: (ui.app.tab as u64 + 1) << 16,
         });
     });
@@ -3981,6 +4070,8 @@ pub fn view(ui: &Ui) -> El<'_> {
     let app = &ui.app;
     let s = app.lang.strings();
     let mut items: Vec<El<'_>> = Vec::new();
+    let page_fade = ui.anim.page_fade.value.clamp(0.0, 1.0);
+    surface::set_fade(page_fade);
 
     if let Some((percent, severe)) = app.weak_battery() {
         let title = if severe {
@@ -4006,7 +4097,7 @@ pub fn view(ui: &Ui) -> El<'_> {
             app.lang.daemon_offline_error(error),
             BannerKind::Danger,
         ));
-    } else if !app.daemon_online {
+    } else if !app.daemon_online && ui.slow_connect {
         items.push(status_banner(
             s.daemon_connecting.to_owned(),
             BannerKind::Warn,
@@ -4093,7 +4184,7 @@ pub fn view(ui: &Ui) -> El<'_> {
         .width(Length::Fill);
 
     let scroll_content: El<'_> = if shader_active {
-        droplet_group(
+        highlight_group(
             scroll_content.into(),
             Mark::Focus,
             Material::halo(glass::tone()),
@@ -4103,7 +4194,9 @@ pub fn view(ui: &Ui) -> El<'_> {
         scroll_content.into()
     };
 
-    let scrolling = scrollable(scroll_content)
+    surface::set_fade(1.0);
+
+    let scrolling = scrollable(Fade::new(scroll_content, page_fade))
         .id(SCROLL_ID)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -4153,7 +4246,7 @@ pub fn view(ui: &Ui) -> El<'_> {
 
     let sheet_inner = container(
         column![
-            blade_header(app),
+            blade_header(app, ui.slow_connect),
             horizontal_divider(),
             fade_stack,
             horizontal_divider(),
@@ -4199,12 +4292,11 @@ pub fn view(ui: &Ui) -> El<'_> {
         .height(Length::Fill);
 
     let outer_pad = if fx.is_gpu {
-        let slide_px = ui.anim.slide_px();
         Padding {
             top: theme::SHADOW_PAD_TOP,
-            right: (theme::SHADOW_PAD_RIGHT - slide_px).max(0.0),
+            right: theme::SHADOW_PAD_RIGHT,
             bottom: theme::SHADOW_PAD_BOTTOM,
-            left: (theme::SHADOW_PAD_LEFT + slide_px).max(0.0),
+            left: theme::SHADOW_PAD_LEFT,
         }
     } else {
         Padding::ZERO
@@ -4223,10 +4315,10 @@ pub fn view(ui: &Ui) -> El<'_> {
         .into();
 
     if shader_active {
-        stack![glass::glass_layer::<Message>(glass_scene), root]
+        let surface = stack![glass::glass_layer::<Message>(glass_scene), root]
             .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            .height(Length::Fill);
+        Slide::new(surface, iced::Vector::new(ui.anim.slide_px(), 0.0)).into()
     } else {
         root
     }
@@ -4249,7 +4341,8 @@ fn build_glass_scene(ui: &Ui, shader_active: bool) -> GlassScene {
         return scene;
     }
 
-    let regions = ui.blade_regions();
+    // Laid out at rest; the whole surface slides.
+    let regions = BladeRegions { slide_x: 0, ..ui.blade_regions() };
     let (rail, sheet) = regions.rects(w.round().max(1.0) as u32, h.round().max(1.0) as u32);
     let panel = Material {
         shadow: 0.30,
@@ -4334,6 +4427,7 @@ mod tests {
         assert!(ui.anim.focus_pulse.is_settled());
         assert!(ui.activated.is_none(), "no press carries over");
         assert!(!ui.anim.tab_indicator.is_settled(), "only the rail moves");
+        assert!(!ui.anim.page_fade.is_settled(), "the page dissolves in");
     }
 
     #[test]
@@ -4531,7 +4625,56 @@ mod tests {
         assert!(!ui.anim.fx().blur_active);
         assert_eq!(ui.anim.slide_px(), 0.0);
         assert_eq!(ui.blade_regions().slide_x, 0);
-        assert!(ui.anim.entrance.is_settled());
+        assert!(!ui.anim.is_animating());
+    }
+
+    #[test]
+    fn panel_slides_in_only_once_it_has_something_to_show() {
+        let mut ui = Ui::new_with_gpu(true);
+        ui.backdrop = Some(Arc::new(BackdropImage {
+            id: 0,
+            width: 1,
+            height: 1,
+            mip_levels: vec![vec![0; 4]],
+            mip_dims: vec![(1, 1)],
+            mean_luma: 0.0,
+        }));
+        let mut now = Instant::now();
+        let mut frame = |ui: &mut Ui| {
+            now += Duration::from_millis(8);
+            let _ = update(ui, Message::AnimTick(now));
+        };
+        for _ in 0..5 {
+            frame(&mut ui);
+        }
+        assert!(ui.anim.reveal.is_waiting(), "the daemon has not answered yet");
+        assert!(ui.blade_regions().slide_x > theme::PANEL_WIDTH as i32);
+        ui.app.set_daemon_error("offline".into());
+        ui.quick_known = true;
+        for _ in 0..80 {
+            frame(&mut ui);
+        }
+        assert_eq!(ui.blade_regions().slide_x, 0);
+        assert!(!ui.blade_regions().blur, "the shader frosts the picture itself");
+    }
+
+    #[test]
+    fn closing_waits_for_both_the_workers_and_the_slide() {
+        let mut ui = Ui::new_with_gpu(true);
+        ui.daemon_shutdown_complete = true;
+        ui.quick_shutdown_complete = true;
+        assert_eq!(maybe_exit(&ui).units(), 0);
+        let _ = update(&mut ui, Message::LeaveDeadline);
+        assert!(ui.slid_out);
+        assert_eq!(maybe_exit(&ui).units(), 1);
+    }
+
+    #[test]
+    fn hints_name_their_buttons() {
+        assert_eq!(hint_parts("←→ ±5%"), (Some("←→"), "±5%"));
+        assert_eq!(hint_parts("LB/RB tabs"), (Some("LB/RB"), "tabs"));
+        assert_eq!(hint_parts("A confirm (×2)"), (Some("A"), "confirm (×2)"));
+        assert_eq!(hint_parts("Preset locked"), (None, "Preset locked"));
     }
 
     #[test]
@@ -4587,13 +4730,14 @@ mod tests {
     }
 
     #[test]
-    fn footer_gamepad_status_truncates_long_dbus_errors() {
+    fn footer_only_reports_gamepad_problems_and_truncates_them() {
         let status = GamepadStatus::Unavailable(
             "org.freedesktop.DBus.Error.ServiceUnknown: The name org.shadowblip.InputPlumber was not provided".to_owned(),
         );
-        let (msg, _color) = footer_gamepad_status(Lang::En, &status);
+        let msg = gamepad_problem(Lang::En, &status).expect("a problem to report");
         assert!(msg.chars().count() <= FOOTER_STATUS_MAX_CHARS);
         assert!(msg.ends_with('…'));
+        assert_eq!(gamepad_problem(Lang::En, &GamepadStatus::Ready), None);
     }
 
     #[test]

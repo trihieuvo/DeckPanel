@@ -278,10 +278,14 @@ pub fn shader_glass() -> bool {
 /// The palette above is written for dark glass. Over a bright backdrop the
 /// glass turns light, so white ink and overlays become dark ones.
 pub fn ink(c: Color) -> Color {
-    match crate::glass::tone() {
+    faded(match crate::glass::tone() {
         crate::glass::Tone::Dark => c,
         crate::glass::Tone::Light => on_light(c),
-    }
+    })
+}
+
+fn faded(c: Color) -> Color {
+    Color { a: c.a * crate::surface::fade(), ..c }
 }
 
 fn on_light(c: Color) -> Color {
@@ -298,10 +302,10 @@ fn on_light(c: Color) -> Color {
 
 /// Ink on a solid crystal surface: the opposite of the current tone's.
 pub fn on_crystal() -> Color {
-    match crate::glass::tone() {
+    faded(match crate::glass::tone() {
         crate::glass::Tone::Dark => ON_CRYSTAL,
         crate::glass::Tone::Light => TEXT_PRIMARY,
-    }
+    })
 }
 
 fn ink_bg(bg: Background) -> Background {

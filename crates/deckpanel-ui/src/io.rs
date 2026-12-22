@@ -13,7 +13,7 @@ use std::{
     },
     task::{Context, Poll},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use deckpanel_core::{BatteryReading, BatteryStatus, Sysfs, Telemetry};
@@ -28,7 +28,7 @@ use iced::futures::{
 };
 
 use crate::{
-    input::InputTracker,
+    input::{HoldRepeat, InputTracker},
     message::Message,
     quick::{self, QuickCommand, QuickEvent, QuickHandle},
     runtime, screen, sleep,
@@ -543,9 +543,13 @@ async fn listen_input(out: &UnboundedSender<Message>, use_session: bool) -> zbus
     // Match rule is registered: the UI may now enable interception.
     let _ = out.unbounded_send(Message::InputReady(Ok(())));
     let mut tracker = InputTracker::default();
+    let raw = spawn_hold_repeater(out.clone());
     loop {
         match select(events.next(), owner_changes.next()).await {
             Either::Left((Some(signal), _)) => {
+                if let Ok(args) = signal.args() {
+                    let _ = raw.send((args.event.to_owned(), args.value));
+                }
                 if let Ok(args) = signal.args()
                     && let Some(action) = tracker.map(args.event, args.value)
                     && out.unbounded_send(Message::Pad(action)).is_err()
@@ -556,6 +560,34 @@ async fn listen_input(out: &UnboundedSender<Message>, use_session: bool) -> zbus
             _ => return Ok(()),
         }
     }
+}
+
+/// Sends [`Message::PadHeld`] while a direction is held. Ends when the returned
+/// sender is dropped.
+fn spawn_hold_repeater(out: UnboundedSender<Message>) -> std::sync::mpsc::Sender<(String, f64)> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let (tx, rx) = std::sync::mpsc::channel::<(String, f64)>();
+    std::thread::spawn(move || {
+        let mut hold = HoldRepeat::default();
+        loop {
+            let event = match hold.wait(Instant::now()) {
+                Some(wait) => rx.recv_timeout(wait),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match event {
+                Ok((event, value)) => hold.event(&event, value, Instant::now()),
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(action) = hold.due(Instant::now())
+                        && out.unbounded_send(Message::PadHeld(action)).is_err()
+                    {
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    });
+    tx
 }
 
 const PACMAN_LOCK: &str = "/var/lib/pacman/db.lck";

@@ -1,16 +1,14 @@
 //! Liquid Glass renderer for Iced 0.14 + `wgpu`, shared verbatim by GlassKey and DeckPanel.
 //!
 //! Every glass surface is one instance of a single WGSL shader:
-//! rounded-rect SDF (optionally melted into a second "droplet" box) → bezel
-//! refraction → frost → luminance remap ("vibrancy") → tint → rim light →
-//! press light → drop shadow.
+//! rounded-rect SDF → bezel refraction → frost → luminance remap ("vibrancy") →
+//! tint → rim light → press light → drop shadow.
 //!
 //! Legibility comes from the luminance remap, not from an opaque veil: whatever
 //! lies behind keeps its colour and shape, but its brightness is squeezed into
 //! a range that always contrasts with the ink of the current [`Tone`].
 //!
-//! The bezel bend, rim light, press light and squash/bridge motion follow the
-//! optics of bilalgursen/liquid-glass (MIT, Copyright (c) 2026 Bilal Abdullah
+//! The bezel bend, rim light and press light follow the optics of bilalgursen/liquid-glass (MIT, Copyright (c) 2026 Bilal Abdullah
 //! Gürşen) and its Glisse/Glass-HQ sources, rewritten in WGSL.
 
 use std::sync::{
@@ -86,6 +84,12 @@ impl Spring {
         self.target = target;
     }
 
+    /// Changes how quick and how bouncy the spring is, keeping its motion.
+    pub fn retune(&mut self, omega: f32, zeta: f32) {
+        self.omega = omega;
+        self.zeta = zeta;
+    }
+
     pub fn snap_to(&mut self, value: f32) {
         self.value = value;
         self.target = value;
@@ -134,6 +138,43 @@ pub fn motion_dt(dt: f32) -> f32 {
     dt / slow
 }
 
+/// False when the desktop's animations are switched off (Plasma's "Animation
+/// speed: Instant"). `GLASS_MOTION=0|1` overrides it.
+pub fn motion_enabled() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        if std::env::var_os("GLASS_MOTION").is_some() {
+            return crate::backdrop::env_enabled("GLASS_MOTION");
+        }
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".config")));
+        config
+            .and_then(|dir| std::fs::read_to_string(dir.join("kdeglobals")).ok())
+            .and_then(|text| animation_factor(&text))
+            .is_none_or(|factor| factor > 0.0)
+    })
+}
+
+/// `AnimationDurationFactor` from the `[KDE]` group of a kdeglobals file.
+fn animation_factor(kdeglobals: &str) -> Option<f32> {
+    let mut in_kde = false;
+    for line in kdeglobals.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_kde = line == "[KDE]";
+        } else if in_kde
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "AnimationDurationFactor"
+        {
+            return value.trim().parse().ok();
+        }
+    }
+    None
+}
+
 /// Axis-aligned box in logical px.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Area {
@@ -169,59 +210,28 @@ impl Area {
     }
 }
 
-/// The trailing part of a droplet, melted into the head by `smooth` px with a
-/// bridge of radius `neck` between the two centres.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Blob {
-    pub area: Area,
-    pub radius: f32,
-    pub smooth: f32,
-    pub neck: f32,
-}
-
-/// What a [`Droplet`] looks like this frame.
+/// A highlight that glides between targets: the edges facing the way it goes
+/// run ahead and the ones behind catch up, so it stretches a little along its
+/// path. Critically damped, so it never overshoots and rests in about 0.15 s.
 #[derive(Debug, Clone, Copy)]
-pub struct DropFrame {
-    pub head: Area,
-    pub tail: Option<Blob>,
-    /// 1 = resting on its target, 0 = a clear lens in flight.
-    pub solid: f32,
+pub struct Glide {
+    /// Left, top, right, bottom and corner radius.
+    edges: [Spring; 5],
+    target: Option<(Area, f32)>,
 }
 
-/// A liquid highlight that moves between targets like a water drop: the head
-/// springs ahead, the tail follows late, and a bridge between them thins out
-/// until the tail is swallowed.
-#[derive(Debug, Clone, Copy)]
-pub struct Droplet {
-    head: [Spring; 4],
-    tail: [Spring; 4],
-    target: Option<Area>,
-}
+const GLIDE_LEAD: f32 = 50.0;
+const GLIDE_TRAIL: f32 = 32.0;
 
-impl Default for Droplet {
+impl Default for Glide {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Droplet {
+impl Glide {
     pub const fn new() -> Self {
-        Self {
-            // Centre x/y and size; the head overshoots a little, the tail does not.
-            head: [
-                Spring::new(0.0, 23.0, 0.70),
-                Spring::new(0.0, 23.0, 0.70),
-                Spring::new(0.0, 19.0, 0.62),
-                Spring::new(0.0, 16.0, 0.55),
-            ],
-            tail: [
-                Spring::new(0.0, 9.5, 0.95),
-                Spring::new(0.0, 9.5, 0.95),
-                Spring::new(0.0, 12.0, 0.95),
-                Spring::new(0.0, 12.0, 0.95),
-            ],
-            target: None,
-        }
+        Self { edges: [Spring::new(0.0, GLIDE_LEAD, 1.0); 5], target: None }
     }
 
     /// Forget the target; the next one is taken without motion.
@@ -229,146 +239,251 @@ impl Droplet {
         self.target = None;
     }
 
-    /// Sends the drop to `area`. Returns true when the target changed.
-    pub fn retarget(&mut self, area: Area) -> bool {
-        if self.target == Some(area) {
+    /// Sends the highlight to `area`. Returns true when the target changed.
+    pub fn retarget(&mut self, area: Area, radius: f32) -> bool {
+        if self.target == Some((area, radius)) {
             return false;
         }
-        let (cx, cy) = area.center();
-        let goal = [cx, cy, area.w, area.h];
-        if self.target.is_none() {
-            for ((head, tail), v) in self.head.iter_mut().zip(&mut self.tail).zip(goal) {
-                head.snap_to(v);
-                tail.snap_to(v);
+        let goal = [area.x, area.y, area.x + area.w, area.y + area.h, radius];
+        if self.target.is_none() || !motion_enabled() {
+            for (edge, v) in self.edges.iter_mut().zip(goal) {
+                edge.snap_to(v);
             }
         } else {
-            // A very long hop (wrap-around) would drag a thread across the whole
-            // surface: start close to the destination instead and pop in.
-            let (dx, dy) = (cx - self.head[0].value, cy - self.head[1].value);
-            let reach = (area.h * 4.5).max(area.w * 2.6);
+            let (cx, cy) = area.center();
+            let from = self.area();
+            let (fx, fy) = from.center();
+            let (dx, dy) = (cx - fx, cy - fy);
+            // A very long hop (wrap-around) would sweep across everything in
+            // between: come in from just beside the destination instead.
+            let reach = (area.h.max(from.h) * 4.5).max(area.w.max(from.w) * 2.6);
             let dist = dx.hypot(dy);
             if dist > reach {
-                let keep = area.h * 0.9 / dist;
-                for (i, d) in [dx, dy].into_iter().enumerate() {
-                    let from = goal[i] - d * keep;
-                    self.head[i].snap_to(from);
-                    self.tail[i].snap_to(from);
-                }
-                for (i, size) in [area.w, area.h].into_iter().enumerate() {
-                    self.head[i + 2].snap_to(size * 0.72);
-                    self.tail[i + 2].snap_to(size * 0.72);
+                let keep = area.h * 0.6 / dist;
+                let (ox, oy) = (dx * keep, dy * keep);
+                for (edge, v) in self.edges.iter_mut().zip([
+                    goal[0] - ox,
+                    goal[1] - oy,
+                    goal[2] - ox,
+                    goal[3] - oy,
+                    radius,
+                ]) {
+                    edge.snap_to(v);
                 }
             }
-            for ((head, tail), v) in self.head.iter_mut().zip(&mut self.tail).zip(goal) {
-                head.set_target(v);
-                tail.set_target(v);
+            let pace = |ahead: bool| if ahead { GLIDE_LEAD } else { GLIDE_TRAIL };
+            let paces = [pace(dx <= 0.0), pace(dy <= 0.0), pace(dx >= 0.0), pace(dy >= 0.0), GLIDE_LEAD];
+            for ((edge, v), omega) in self.edges.iter_mut().zip(goal).zip(paces) {
+                edge.retune(omega, 1.0);
+                edge.set_target(v);
             }
         }
-        self.target = Some(area);
+        self.target = Some((area, radius));
         true
     }
 
+    fn area(&self) -> Area {
+        let [x0, y0, x1, y1, _] = self.edges.map(|e| e.value);
+        Area::new(x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0))
+    }
+
     pub fn is_animating(&self) -> bool {
-        self.target.is_some() && self.head.iter().chain(&self.tail).any(|s| !s.is_settled())
+        self.target.is_some() && self.edges.iter().any(|e| !e.is_settled())
     }
 
     pub fn step(&mut self, dt: f32) -> bool {
-        let mut moving = false;
-        for spring in self.head.iter_mut().chain(&mut self.tail) {
-            moving |= spring.step(dt);
+        for edge in &mut self.edges {
+            edge.step(dt);
+            // A twentieth of a pixel is there already.
+            if (edge.value - edge.target).abs() < 0.05 && edge.velocity.abs() < 4.0 {
+                edge.snap_to(edge.target);
+            }
         }
-        moving
+        self.is_animating()
     }
 
-    pub fn frame(&self) -> Option<DropFrame> {
-        let target = self.target?;
-        let [cx, cy, mut w, mut h] = self.head.map(|s| s.value);
-        let [tx, ty, tw, th] = self.tail.map(|s| s.value);
-        let travel = (tx - cx).hypot(ty - cy);
-        let size = target.h.min(target.w).max(8.0);
-        let apart = (travel / size).min(1.0);
-        // Water is conserved: what is left behind comes out of the head.
-        w *= 1.0 - 0.16 * apart;
-        h *= 1.0 - 0.10 * apart;
-        // Squash and stretch along the velocity.
-        let stretch_x = (self.head[0].velocity.abs() * 0.010).min(w * 0.18);
-        let stretch_y = (self.head[1].velocity.abs() * 0.010).min(h * 0.22);
-        w += stretch_x - stretch_y * 0.45;
-        h += stretch_y - stretch_x * 0.22;
-        let head = Area::new(cx - w * 0.5, cy - h * 0.5, w.max(4.0), h.max(4.0));
-
-        let tail = (travel > 1.5).then(|| {
-            // The drop left behind is round and drains as the head pulls away.
-            let round = tw.min(th);
-            let side = round * (0.92 - 0.40 * (travel / (size * 2.2)).min(1.0));
-            let (tw, th) = (side + (tw - round) * (1.0 - apart) * 0.6, side);
-            Blob {
-                area: Area::new(tx - tw * 0.5, ty - th * 0.5, tw.max(4.0), th.max(4.0)),
-                radius: tw.min(th) * 0.5,
-                smooth: size * 0.36,
-                neck: size * 0.22 * (1.0 - travel / (size * 3.6)).max(0.0),
-            }
-        });
-        let (gx, gy) = target.center();
-        let off = (cx - gx).hypot(cy - gy) + travel;
-        let solid = 1.0 - (off / (size * 0.75)).clamp(0.0, 1.0);
-        Some(DropFrame { head, tail, solid })
+    /// Where the highlight is this frame, and its corner radius.
+    pub fn frame(&self) -> Option<(Area, f32)> {
+        self.target?;
+        Some((self.area(), self.edges[4].value.max(0.0)))
     }
 }
 
-/// Press feedback: the glass swells with width and height out of phase (a
-/// jelly wobble) and lights up from the point that was pressed.
+/// Press feedback: the glass swells a touch and lights up from the point that
+/// was pressed the moment it is pressed, stays so while held, and settles on
+/// release.
 #[derive(Debug, Clone, Copy)]
 pub struct Pulse {
-    swell_x: Spring,
-    swell_y: Spring,
+    swell: Spring,
+    glow: f32,
     age: f32,
+    held: bool,
 }
 
-/// The glass stays swollen this long after a tap before it springs back.
-const PULSE_HOLD: f32 = 0.11;
-const LIGHT_RISE: f32 = 0.07;
-const LIGHT_FADE: f32 = 0.42;
+/// Even the shortest tap is shown for this long.
+const PULSE_MIN: f32 = 0.07;
+const LIGHT_RISE: f32 = 0.035;
+const LIGHT_FADE: f32 = 0.24;
 
 impl Default for Pulse {
     fn default() -> Self {
-        Self::new()
+        Self::tap()
     }
 }
 
 impl Pulse {
-    pub fn new() -> Self {
-        let mut swell_x = Spring::new(0.0, 24.0, 0.40);
-        let mut swell_y = Spring::new(0.0, 18.0, 0.34);
-        swell_x.set_target(1.0);
-        swell_y.set_target(1.0);
-        Self { swell_x, swell_y, age: 0.0 }
+    /// A press that lasts until [`Pulse::release`].
+    pub fn hold() -> Self {
+        let mut swell = Spring::new(0.0, 42.0, 0.8);
+        swell.set_target(1.0);
+        Self { swell, glow: 0.0, age: 0.0, held: true }
     }
 
-    /// Returns true while still visible.
+    /// A press that lets go by itself.
+    pub fn tap() -> Self {
+        Self { held: false, ..Self::hold() }
+    }
+
+    /// Pressed again while still settling.
+    #[allow(dead_code)]
+    pub fn press(&mut self) {
+        self.swell.retune(42.0, 0.8);
+        self.swell.set_target(1.0);
+        self.age = 0.0;
+        self.held = true;
+    }
+
+    pub fn release(&mut self) {
+        self.held = false;
+    }
+
+    #[allow(dead_code)]
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+
+    /// False once there is nothing left to show.
+    pub fn is_alive(&self) -> bool {
+        self.held || self.is_animating()
+    }
+
+    /// False while resting, held or gone.
+    pub fn is_animating(&self) -> bool {
+        !self.swell.is_settled()
+            || if self.held { self.glow < 1.0 } else { self.glow > 0.0 || self.age < PULSE_MIN }
+    }
+
+    /// Returns true while it still moves.
     pub fn step(&mut self, dt: f32) -> bool {
-        self.age += dt.clamp(0.0, 0.05);
-        if self.age > PULSE_HOLD {
-            self.swell_x.set_target(0.0);
-            self.swell_y.set_target(0.0);
+        let dt = dt.clamp(0.0, 0.05);
+        self.age += dt;
+        if self.held || self.age < PULSE_MIN {
+            self.glow = (self.glow + dt / LIGHT_RISE).min(1.0);
+        } else {
+            if self.swell.target != 0.0 {
+                self.swell.retune(27.0, 0.72);
+                self.swell.set_target(0.0);
+            }
+            self.glow = (self.glow - dt / LIGHT_FADE).max(0.0);
         }
-        let x = self.swell_x.step(dt);
-        let y = self.swell_y.step(dt);
-        x || y || self.age < PULSE_HOLD + LIGHT_FADE
+        self.swell.step(dt);
+        if !motion_enabled() {
+            self.swell.snap_to(self.swell.target);
+        }
+        self.is_animating()
     }
 
     /// Extra half-width and half-height in logical px.
-    pub fn grow(&self) -> (f32, f32) {
-        (self.swell_x.value * 3.2, self.swell_y.value * 2.8)
+    pub fn grow(&self) -> f32 {
+        if motion_enabled() { self.swell.value * 2.0 } else { 0.0 }
     }
 
     /// Press light strength, 0..=1.
     pub fn light(&self) -> f32 {
-        if self.age < LIGHT_RISE {
-            self.age / LIGHT_RISE
-        } else {
-            (1.0 - (self.age - LIGHT_RISE) / LIGHT_FADE).max(0.0)
+        self.glow * self.glow * (3.0 - 2.0 * self.glow)
+    }
+}
+
+/// How long to wait for the picture behind the glass before showing it anyway.
+const REVEAL_PATIENCE: f32 = 0.25;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Out of sight until there is something finished to show.
+    Waiting,
+    Shown,
+    Leaving,
+}
+
+/// Slides a surface in from the edge it is docked to, and back out.
+#[derive(Debug, Clone, Copy)]
+pub struct Reveal {
+    /// 1 = out of sight, 0 = in place.
+    away: Spring,
+    waited: f32,
+    stage: Stage,
+}
+
+impl Reveal {
+    pub fn hidden() -> Self {
+        Self { away: Spring::new(1.0, 26.0, 1.0), waited: 0.0, stage: Stage::Waiting }
+    }
+
+    /// In place at once, for windows that do not slide.
+    pub fn shown() -> Self {
+        Self { away: Spring::new(0.0, 26.0, 1.0), waited: 0.0, stage: Stage::Shown }
+    }
+
+    /// Advances by `dt`; `ready` says that everything worth waiting for is there.
+    pub fn step(&mut self, dt: f32, ready: bool) {
+        // The first frames also set up the GPU: better a little late than a jump.
+        let dt = dt.min(1.0 / 50.0);
+        if self.stage == Stage::Waiting {
+            self.waited += dt;
+            if !ready && self.waited < REVEAL_PATIENCE {
+                return;
+            }
+            self.stage = Stage::Shown;
+            self.away.set_target(0.0);
+            if !motion_enabled() {
+                self.away.snap_to(0.0);
+            }
         }
+        self.away.step(dt);
+    }
+
+    /// Starts sliding out. Returns false when there is nothing to wait for.
+    pub fn leave(&mut self) -> bool {
+        if self.stage == Stage::Waiting || !motion_enabled() {
+            self.away.snap_to(1.0);
+        }
+        self.stage = Stage::Leaving;
+        // Aiming past the edge keeps it from creeping over the last pixels.
+        self.away.set_target(1.15);
+        self.away.retune(28.0, 1.0);
+        !self.is_gone()
+    }
+
+    pub fn is_leaving(&self) -> bool {
+        self.stage == Stage::Leaving
+    }
+
+    pub fn is_gone(&self) -> bool {
+        self.is_leaving() && self.away.value >= 0.998
+    }
+
+    /// Still out of sight, before sliding in.
+    pub fn is_waiting(&self) -> bool {
+        self.stage == Stage::Waiting
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.stage == Stage::Waiting || (!self.away.is_settled() && !self.is_gone())
+    }
+
+    /// 1 = out of sight, 0 = in place.
+    pub fn away(&self) -> f32 {
+        self.away.value.clamp(0.0, 1.0)
     }
 }
 
@@ -390,7 +505,6 @@ pub struct Material {
     pub bevel: f32,
     pub bend: f32,
     pub dispersion: f32,
-    pub magnify: f32,
     /// Rim light strength.
     pub rim: f32,
     pub shadow: f32,
@@ -407,13 +521,12 @@ const fn material(lo: f32, hi: f32) -> Material {
     Material {
         lo,
         hi,
-        saturation: 1.55,
-        blur: 4.5,
+        saturation: 0.68,
+        blur: 9.0,
         tint: [1.0, 1.0, 1.0, 0.0],
-        bevel: 12.0,
-        bend: 12.0,
-        dispersion: 0.14,
-        magnify: 0.0,
+        bevel: 10.0,
+        bend: 10.0,
+        dispersion: 0.05,
         rim: 0.55,
         shadow: 0.16,
         shadow_soft: 8.0,
@@ -429,38 +542,38 @@ impl Material {
     pub fn panel(tone: Tone) -> Self {
         let base = match tone {
             Tone::Dark => Material {
-                tint: [0.06, 0.07, 0.09, 0.08],
+                tint: [0.06, 0.07, 0.09, 0.14],
                 rim: 0.60,
                 fallback_alpha: 0.66,
-                ..material(0.05, 0.36)
+                ..material(0.06, 0.32)
             },
             Tone::Light => Material {
-                tint: [1.0, 1.0, 1.0, 0.06],
+                tint: [1.0, 1.0, 1.0, 0.10],
                 rim: 0.95,
-                saturation: 1.25,
+                saturation: 0.92,
                 fallback_alpha: 0.70,
-                ..material(0.56, 0.90)
+                ..material(0.66, 0.88)
             },
         };
-        Material { blur: 7.0, bevel: 30.0, bend: 30.0, shadow: 0.0, ..base }
+        Material { blur: 17.0, bevel: 26.0, bend: 26.0, dispersion: 0.08, shadow: 0.0, ..base }
     }
 
     /// A clear key or button.
     pub fn key(tone: Tone) -> Self {
         match tone {
             Tone::Dark => Material {
-                tint: [1.0, 1.0, 1.0, 0.035],
-                rim: 0.52,
+                tint: [1.0, 1.0, 1.0, 0.045],
+                rim: 0.50,
                 fallback_alpha: 0.16,
-                ..material(0.13, 0.46)
+                ..material(0.18, 0.43)
             },
             Tone::Light => Material {
-                tint: [1.0, 1.0, 1.0, 0.22],
+                tint: [1.0, 1.0, 1.0, 0.28],
                 rim: 1.0,
-                saturation: 1.18,
+                saturation: 0.75,
                 shadow: 0.13,
                 fallback_alpha: 0.55,
-                ..material(0.72, 0.97)
+                ..material(0.86, 0.97)
             },
         }
     }
@@ -469,44 +582,44 @@ impl Material {
     pub fn key_quiet(tone: Tone) -> Self {
         match tone {
             Tone::Dark => Material {
-                tint: [0.0, 0.0, 0.0, 0.12],
-                rim: 0.34,
+                tint: [0.0, 0.0, 0.0, 0.14],
+                rim: 0.32,
                 fallback_alpha: 0.30,
-                ..material(0.08, 0.36)
+                ..material(0.11, 0.33)
             },
             Tone::Light => Material {
-                tint: [0.55, 0.58, 0.64, 0.16],
+                tint: [0.55, 0.58, 0.64, 0.14],
                 rim: 0.75,
-                shadow: 0.11,
-                saturation: 1.18,
+                shadow: 0.10,
+                saturation: 0.95,
                 fallback_alpha: 0.45,
-                ..material(0.66, 0.90)
+                ..material(0.74, 0.89)
             },
         }
     }
 
-    /// Solid "crystal": the resting highlight. Its ink is the opposite of the tone's.
+    /// Solid "crystal": the cursor. Its ink is the opposite of the tone's.
     pub fn crystal(tone: Tone) -> Self {
         match tone {
             Tone::Dark => Material {
-                tint: [1.0, 1.0, 1.0, 0.55],
+                tint: [1.0, 1.0, 1.0, 0.60],
                 rim: 1.0,
-                saturation: 1.1,
+                saturation: 0.5,
                 shadow: 0.32,
-                shadow_soft: 13.0,
-                shadow_dy: 5.0,
+                shadow_soft: 12.0,
+                shadow_dy: 4.0,
                 fallback_alpha: 0.95,
-                ..material(0.80, 1.0)
+                ..material(0.84, 1.0)
             },
             Tone::Light => Material {
-                tint: [0.06, 0.07, 0.09, 0.30],
-                rim: 0.85,
-                saturation: 1.2,
-                shadow: 0.30,
-                shadow_soft: 13.0,
-                shadow_dy: 5.0,
+                tint: [0.06, 0.07, 0.09, 0.40],
+                rim: 0.80,
+                saturation: 0.45,
+                shadow: 0.28,
+                shadow_soft: 12.0,
+                shadow_dy: 4.0,
                 fallback_alpha: 0.94,
-                ..material(0.14, 0.36)
+                ..material(0.15, 0.31)
             },
         }
     }
@@ -515,19 +628,19 @@ impl Material {
     pub fn card(tone: Tone) -> Self {
         match tone {
             Tone::Dark => Material {
-                tint: [1.0, 1.0, 1.0, 0.02],
+                tint: [1.0, 1.0, 1.0, 0.025],
                 rim: 0.42,
-                shadow: 0.14,
+                shadow: 0.13,
                 fallback_alpha: 0.12,
-                ..material(0.10, 0.41)
+                ..material(0.13, 0.37)
             },
             Tone::Light => Material {
-                tint: [1.0, 1.0, 1.0, 0.16],
+                tint: [1.0, 1.0, 1.0, 0.22],
                 rim: 0.90,
-                saturation: 1.18,
+                saturation: 0.8,
                 shadow: 0.10,
                 fallback_alpha: 0.42,
-                ..material(0.66, 0.94)
+                ..material(0.81, 0.95)
             },
         }
     }
@@ -538,96 +651,55 @@ impl Material {
             Tone::Dark => Material {
                 tint: [1.0, 1.0, 1.0, 0.07],
                 rim: 1.0,
-                shadow: 0.28,
-                shadow_soft: 10.0,
+                shadow: 0.26,
+                shadow_soft: 9.0,
                 fallback_alpha: 0.24,
-                ..material(0.27, 0.54)
+                ..material(0.31, 0.52)
             },
             Tone::Light => Material {
-                tint: [1.0, 1.0, 1.0, 0.55],
+                tint: [1.0, 1.0, 1.0, 0.60],
                 rim: 1.0,
-                saturation: 1.2,
-                shadow: 0.24,
-                shadow_soft: 10.0,
+                saturation: 0.9,
+                shadow: 0.22,
+                shadow_soft: 9.0,
                 fallback_alpha: 0.85,
-                ..material(0.86, 1.0)
+                ..material(0.90, 1.0)
             },
         }
     }
 
-    /// The droplet resting on the card the gamepad is on.
+    /// The gamepad cursor on a card: bright glass with a crisp ring.
     #[allow(dead_code)]
     pub fn halo(tone: Tone) -> Self {
         match tone {
             Tone::Dark => Material {
                 tint: [1.0, 1.0, 1.0, 0.05],
-                rim: 1.55,
-                ring: 0.80,
-                shadow: 0.36,
-                shadow_soft: 14.0,
-                shadow_dy: 5.0,
+                rim: 1.4,
+                ring: 0.85,
+                shadow: 0.34,
+                shadow_soft: 12.0,
+                shadow_dy: 4.0,
                 fallback_alpha: 0.22,
-                ..material(0.17, 0.50)
+                ..material(0.21, 0.45)
             },
             Tone::Light => Material {
-                tint: [1.0, 1.0, 1.0, 0.42],
+                tint: [1.0, 1.0, 1.0, 0.45],
                 rim: 1.2,
-                ring: 0.78,
-                saturation: 1.2,
-                shadow: 0.30,
-                shadow_soft: 14.0,
-                shadow_dy: 5.0,
+                ring: 0.82,
+                saturation: 0.95,
+                shadow: 0.26,
+                shadow_soft: 12.0,
+                shadow_dy: 4.0,
                 fallback_alpha: 0.80,
-                ..material(0.82, 1.0)
+                ..material(0.88, 1.0)
             },
         }
     }
 
-    /// The droplet in flight: barely frosted, strongly bending, see-through.
-    pub fn lens(tone: Tone) -> Self {
-        let base = match tone {
-            Tone::Dark => material(0.14, 0.78),
-            Tone::Light => material(0.42, 0.98),
-        };
-        Material {
-            saturation: 1.9,
-            blur: 0.8,
-            tint: [1.0, 1.0, 1.0, 0.05],
-            bevel: 22.0,
-            bend: 22.0,
-            dispersion: 0.30,
-            magnify: 0.14,
-            rim: 1.0,
-            shadow: 0.30,
-            shadow_soft: 14.0,
-            shadow_dy: 6.0,
-            opacity: 0.86,
-            fallback_alpha: 0.30,
-            ..base
-        }
-    }
-
-    pub fn lerp(self, to: Material, t: f32) -> Material {
-        let t = t.clamp(0.0, 1.0);
-        let mix = |a: f32, b: f32| a + (b - a) * t;
-        Material {
-            lo: mix(self.lo, to.lo),
-            hi: mix(self.hi, to.hi),
-            saturation: mix(self.saturation, to.saturation),
-            blur: mix(self.blur, to.blur),
-            tint: std::array::from_fn(|i| mix(self.tint[i], to.tint[i])),
-            bevel: mix(self.bevel, to.bevel),
-            bend: mix(self.bend, to.bend),
-            dispersion: mix(self.dispersion, to.dispersion),
-            magnify: mix(self.magnify, to.magnify),
-            rim: mix(self.rim, to.rim),
-            shadow: mix(self.shadow, to.shadow),
-            shadow_soft: mix(self.shadow_soft, to.shadow_soft),
-            shadow_dy: mix(self.shadow_dy, to.shadow_dy),
-            opacity: mix(self.opacity, to.opacity),
-            fallback_alpha: mix(self.fallback_alpha, to.fallback_alpha),
-            ring: mix(self.ring, to.ring),
-        }
+    /// Light alone, for surfaces that only show themselves while pressed.
+    #[allow(dead_code)]
+    pub fn touch(tone: Tone) -> Self {
+        Material { shadow: 0.0, rim: 0.4, ..Self::selected(tone) }
     }
 
     pub fn tinted(mut self, color: Color, cover: f32) -> Self {
@@ -647,7 +719,6 @@ pub struct GlassShape {
     pub area: Area,
     pub radius: f32,
     pub material: Material,
-    pub tail: Option<Blob>,
     /// Press light: (x, y) and strength.
     pub light: Option<(f32, f32, f32)>,
 }
@@ -655,12 +726,7 @@ pub struct GlassShape {
 impl GlassShape {
     pub fn new(area: Area, radius: f32, material: Material) -> Self {
         let radius = radius.max(0.0).min(area.w * 0.5).min(area.h * 0.5);
-        Self { area, radius, material, tail: None, light: None }
-    }
-
-    pub fn tail(mut self, tail: Option<Blob>) -> Self {
-        self.tail = tail;
-        self
+        Self { area, radius, material, light: None }
     }
 
     pub fn light(mut self, x: f32, y: f32, strength: f32) -> Self {
@@ -670,16 +736,8 @@ impl GlassShape {
 
     /// Everything this shape paints, shadow included.
     pub fn reach(&self) -> Area {
-        let mut a = self.area;
-        if let Some(tail) = self.tail {
-            let x0 = a.x.min(tail.area.x);
-            let y0 = a.y.min(tail.area.y);
-            let x1 = (a.x + a.w).max(tail.area.x + tail.area.w);
-            let y1 = (a.y + a.h).max(tail.area.y + tail.area.h);
-            a = Area::new(x0, y0, x1 - x0, y1 - y0);
-        }
         let pad = self.material.shadow_soft * 1.6 + self.material.shadow_dy + 2.0;
-        a.grow(pad, pad)
+        self.area.grow(pad, pad)
     }
 }
 
@@ -691,14 +749,12 @@ impl GlassShape {
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct GpuShape {
     rect: [f32; 4],
-    blob: [f32; 4],
     tint: [f32; 4],
     g0: [f32; 4],
     g1: [f32; 4],
     g2: [f32; 4],
     g3: [f32; 4],
     g4: [f32; 4],
-    g5: [f32; 4],
 }
 
 impl GpuShape {
@@ -706,27 +762,16 @@ impl GpuShape {
         let m = s.material;
         let half = s.area.w.min(s.area.h) * 0.5;
         let bevel = m.bevel.min(half * 0.72).max(1.0);
-        let (blob, blob_radius, smooth, neck) = match s.tail {
-            Some(t) => (
-                [t.area.x + ox, t.area.y + oy, t.area.w, t.area.h],
-                t.radius,
-                t.smooth,
-                t.neck,
-            ),
-            None => ([0.0; 4], 0.0, 0.0, 0.0),
-        };
         let (lx, ly, strength) = s.light.unwrap_or((0.0, 0.0, 0.0));
         let light_radius = (s.area.w.max(s.area.h) * 0.9).clamp(36.0, 180.0);
         Self {
             rect: [s.area.x + ox, s.area.y + oy, s.area.w, s.area.h],
-            blob,
             tint: m.tint,
             g0: [s.radius, bevel, m.bend.min(bevel), m.dispersion],
             g1: [m.lo, m.hi, m.saturation, m.blur],
             g2: [m.rim, m.shadow, m.shadow_soft, m.shadow_dy],
-            g3: [m.magnify, m.opacity, strength, light_radius],
-            g4: [lx + ox, ly + oy, smooth, neck],
-            g5: [blob_radius, m.fallback_alpha, if has_backdrop { 1.0 } else { 0.0 }, m.ring],
+            g3: [m.ring, m.opacity, strength, light_radius],
+            g4: [lx + ox, ly + oy, m.fallback_alpha, if has_backdrop { 1.0 } else { 0.0 }],
         }
     }
 }
@@ -748,14 +793,12 @@ struct Globals {
 
 struct Shape {
     rect: vec4<f32>,
-    blob: vec4<f32>,
     tint: vec4<f32>,
     g0: vec4<f32>, // radius, bevel, bend, dispersion
     g1: vec4<f32>, // lo, hi, saturation, blur
     g2: vec4<f32>, // rim, shadow, shadow softness, shadow offset
-    g3: vec4<f32>, // magnify, opacity, light strength, light radius
-    g4: vec4<f32>, // light x, light y, melt softness, neck radius
-    g5: vec4<f32>, // blob radius, fallback alpha, has backdrop, focus ring
+    g3: vec4<f32>, // focus ring, opacity, light strength, light radius
+    g4: vec4<f32>, // light x, light y, fallback alpha, has backdrop
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -776,14 +819,8 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
         vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
         vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
     );
-    var p0 = s.rect.xy;
-    var p1 = s.rect.xy + s.rect.zw;
-    if (s.blob.z > 0.0) {
-        p0 = min(p0, s.blob.xy);
-        p1 = max(p1, s.blob.xy + s.blob.zw);
-    }
     let pad = s.g2.z * 1.6 + s.g2.w + 2.0;
-    let sp = mix(p0 - vec2<f32>(pad), p1 + vec2<f32>(pad), corner[vi]);
+    let sp = mix(s.rect.xy - vec2<f32>(pad), s.rect.xy + s.rect.zw + vec2<f32>(pad), corner[vi]);
     let uv = sp / globals.view.xy;
     var out: VSOut;
     out.position = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
@@ -798,28 +835,8 @@ fn sd_box(p: vec2<f32>, center: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - rr;
 }
 
-fn smin(a: f32, b: f32, k: f32) -> f32 {
-    let h = clamp(0.5 + 0.5 * (a - b) / k, 0.0, 1.0);
-    return mix(a, b, h) - k * h * (1.0 - h);
-}
-
 fn shape_sd(s: Shape, p: vec2<f32>) -> f32 {
-    let head_c = s.rect.xy + s.rect.zw * 0.5;
-    var d = sd_box(p, head_c, s.rect.zw * 0.5, s.g0.x);
-    if (s.blob.z > 0.0) {
-        let k = max(s.g4.z, 0.5);
-        let tail_c = s.blob.xy + s.blob.zw * 0.5;
-        d = smin(d, sd_box(p, tail_c, s.blob.zw * 0.5, s.g5.x), k);
-        if (s.g4.w > 0.5) {
-            let pa = p - tail_c;
-            let ba = head_c - tail_c;
-            let h = clamp(dot(pa, ba) / max(dot(ba, ba), 0.001), 0.0, 1.0);
-            // The bridge is thinnest halfway, like a drop about to part.
-            let waist = 1.0 - 0.35 * sin(h * 3.14159);
-            d = smin(d, length(pa - ba * h) - s.g4.w * waist, k * 0.6);
-        }
-    }
-    return d;
+    return sd_box(p, s.rect.xy + s.rect.zw * 0.5, s.rect.zw * 0.5, s.g0.x);
 }
 
 fn luma(c: vec3<f32>) -> f32 {
@@ -875,14 +892,14 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     let bevel = s.g0.y;
     let t = clamp(-d / bevel, 0.0, 1.0);
     let lit = s.g1.y > 0.6;
-    let has_backdrop = s.g5.z > 0.5;
+    let has_backdrop = s.g4.w > 0.5;
 
     var col: vec3<f32>;
     var alpha = 1.0;
     if (has_backdrop) {
         // Rounded bezel: the rim shows what lies further in, fading to nothing at its inner end.
         let pull = s.g0.z * (1.0 - sqrt(max((2.0 - t) * t, 0.0)));
-        let at = center + local / (1.0 + s.g3.x) - dir * pull;
+        let at = p - dir * pull;
         let blur = s.g1.w * mix(0.3, 1.0, smoothstep(0.0, 1.0, t));
         col = behind(at, blur);
         if (s.g0.w > 0.0 && pull > 0.6) {
@@ -898,7 +915,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         col = mix(col, s.tint.rgb, s.tint.a);
     } else {
         col = mix(vec3<f32>(mix(s.g1.x, s.g1.y, 0.3)), s.tint.rgb, s.tint.a);
-        alpha = s.g5.y;
+        alpha = s.g4.z;
     }
 
     // Soft reflection along the top, a little shading along the bottom lip.
@@ -930,8 +947,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     }
 
     // Focus ring: white on dark glass, ink on light glass.
-    if (s.g5.w > 0.0) {
-        let ring = (1.0 - smoothstep(2.0 - px, 2.0 + px, -d)) * s.g5.w;
+    if (s.g3.x > 0.0) {
+        let ring = (1.0 - smoothstep(2.0 - px, 2.0 + px, -d)) * s.g3.x;
         let ink = select(vec3<f32>(1.0), vec3<f32>(0.08, 0.10, 0.14), lit);
         col = mix(col, ink, ring);
         alpha = max(alpha, ring);
@@ -958,29 +975,20 @@ const MAX_SHAPES: u32 = 768;
 pub struct GlassPrimitive {
     shapes: Arc<Vec<GlassShape>>,
     backdrop: Option<Arc<BackdropImage>>,
-    /// Shape coordinates are relative to the primitive's bounds (widgets inside
-    /// scrollables) rather than to the surface.
-    relative: bool,
+    /// Where the primitive's own bounds are in the coordinates of its shapes.
+    /// Iced moves the bounds along when it scrolls or translates a widget.
+    origin: (f32, f32),
     start: AtomicU32,
     count: AtomicU32,
 }
 
 impl GlassPrimitive {
-    pub fn surface(shapes: Arc<Vec<GlassShape>>, backdrop: Option<Arc<BackdropImage>>) -> Self {
-        Self {
-            shapes,
-            backdrop,
-            relative: false,
-            start: AtomicU32::new(0),
-            count: AtomicU32::new(0),
-        }
-    }
-
-    pub fn relative(shapes: Vec<GlassShape>, backdrop: Option<Arc<BackdropImage>>) -> Self {
-        Self {
-            relative: true,
-            ..Self::surface(Arc::new(shapes), backdrop)
-        }
+    pub fn new(
+        shapes: Arc<Vec<GlassShape>>,
+        origin: (f32, f32),
+        backdrop: Option<Arc<BackdropImage>>,
+    ) -> Self {
+        Self { shapes, backdrop, origin, start: AtomicU32::new(0), count: AtomicU32::new(0) }
     }
 }
 
@@ -1234,7 +1242,7 @@ impl Primitive for GlassPrimitive {
             queue.write_buffer(&pipeline.globals_buf, 0, bytemuck::bytes_of(&globals));
         }
 
-        let (ox, oy) = if self.relative { (bounds.x, bounds.y) } else { (0.0, 0.0) };
+        let (ox, oy) = (bounds.x - self.origin.0, bounds.y - self.origin.1);
         let start = pipeline.used;
         let count = (self.shapes.len() as u32).min(MAX_SHAPES - start);
         if count > 0 {
@@ -1299,9 +1307,9 @@ impl<Message> Program<Message> for GlassProgram {
         &self,
         _state: &Self::State,
         _cursor: iced::mouse::Cursor,
-        _bounds: Rectangle,
+        bounds: Rectangle,
     ) -> Self::Primitive {
-        GlassPrimitive::surface(self.shapes.clone(), self.backdrop.clone())
+        GlassPrimitive::new(self.shapes.clone(), (bounds.x, bounds.y), self.backdrop.clone())
     }
 }
 
@@ -1320,10 +1328,13 @@ pub fn glass_layer<Message: 'static>(scene: GlassScene) -> Element<'static, Mess
 mod tests {
     use super::*;
 
-    fn run(drop: &mut Droplet, secs: f32) {
-        for _ in 0..(secs * 60.0) as usize {
-            drop.step(1.0 / 60.0);
+    /// Runs until it rests; returns the seconds that took.
+    fn settle(mut step: impl FnMut(f32) -> bool) -> f32 {
+        let mut secs = 0.0;
+        while step(1.0 / 120.0) && secs < 5.0 {
+            secs += 1.0 / 120.0;
         }
+        secs
     }
 
     #[test]
@@ -1340,48 +1351,98 @@ mod tests {
     }
 
     #[test]
-    fn droplet_stretches_a_tail_then_becomes_one_drop_again() {
-        let mut drop = Droplet::new();
-        drop.retarget(Area::new(0.0, 0.0, 70.0, 44.0));
-        assert!(!drop.is_animating(), "the first target is taken at once");
-        drop.retarget(Area::new(75.0, 0.0, 70.0, 44.0));
-        run(&mut drop, 0.09);
-        let flying = drop.frame().unwrap();
-        let tail = flying.tail.expect("a tail trails the head mid-flight");
-        assert!(tail.area.center().0 < flying.head.center().0);
-        assert!(tail.neck > 0.0);
-        assert!(flying.solid < 0.5);
-        // The slow tail needs the longest to arrive.
-        run(&mut drop, 2.0);
-        assert!(!drop.is_animating());
-        let rest = drop.frame().unwrap();
-        assert!(rest.tail.is_none());
-        assert_eq!(rest.solid, 1.0);
-        assert!((rest.head.x - 75.0).abs() < 0.5);
-    }
-
-    #[test]
-    fn droplet_does_not_drag_a_thread_across_a_wrap_around() {
-        let mut drop = Droplet::new();
-        drop.retarget(Area::new(900.0, 0.0, 70.0, 44.0));
-        drop.retarget(Area::new(0.0, 0.0, 70.0, 44.0));
-        assert!(drop.frame().unwrap().head.x < 120.0);
-    }
-
-    #[test]
-    fn pulse_swells_lights_and_dies_out() {
-        let mut p = Pulse::new();
-        let mut lit = 0.0_f32;
-        let mut grown = 0.0_f32;
-        let mut frames = 0;
-        while p.step(1.0 / 60.0) && frames < 300 {
-            lit = lit.max(p.light());
-            grown = grown.max(p.grow().0);
-            frames += 1;
+    fn glide_leads_with_its_front_edge_and_rests_quickly() {
+        let mut glide = Glide::new();
+        glide.retarget(Area::new(0.0, 0.0, 70.0, 44.0), 12.0);
+        assert!(!glide.is_animating(), "the first target is taken at once");
+        glide.retarget(Area::new(75.0, 0.0, 70.0, 44.0), 12.0);
+        for _ in 0..6 {
+            glide.step(1.0 / 120.0);
         }
-        assert!(lit > 0.8 && grown > 2.0);
-        assert!(frames < 120, "a tap settles within two seconds");
+        let (area, _) = glide.frame().unwrap();
+        assert!(area.x > 5.0 && area.x < 70.0);
+        assert!(area.w > 74.0 && area.w < 100.0, "stretched along the way, got {}", area.w);
+        assert!((area.h - 44.0).abs() < 0.01);
+        let mut furthest = 0.0_f32;
+        let secs = settle(|dt| {
+            let moving = glide.step(dt);
+            furthest = furthest.max(glide.frame().unwrap().0.x);
+            moving
+        });
+        assert!(secs < 0.35, "still moving after {secs} s");
+        assert!(furthest <= 75.05, "no overshoot, got {furthest}");
+        assert_eq!(glide.frame().unwrap().0, Area::new(75.0, 0.0, 70.0, 44.0));
+    }
+
+    #[test]
+    fn glide_does_not_sweep_across_a_wrap_around() {
+        let mut glide = Glide::new();
+        glide.retarget(Area::new(900.0, 0.0, 70.0, 44.0), 12.0);
+        glide.retarget(Area::new(0.0, 0.0, 70.0, 44.0), 12.0);
+        assert!(glide.frame().unwrap().0.x < 60.0);
+    }
+
+    #[test]
+    fn pulse_answers_at_once_and_holds_until_released() {
+        let mut p = Pulse::hold();
+        for _ in 0..6 {
+            p.step(1.0 / 120.0);
+        }
+        assert!(p.light() > 0.95, "lit within 50 ms, got {}", p.light());
+        settle(|dt| p.step(dt));
+        assert!(p.is_alive() && !p.is_animating(), "a held key rests, lit");
+        assert!((p.grow() - 2.0).abs() < 0.05);
+        p.release();
+        let secs = settle(|dt| p.step(dt));
+        assert!(secs < 0.6, "still moving after {secs} s");
+        assert!(!p.is_alive());
         assert_eq!(p.light(), 0.0);
+    }
+
+    #[test]
+    fn a_tap_is_seen_and_ends_by_itself() {
+        let mut p = Pulse::tap();
+        let mut lit = 0.0_f32;
+        settle(|dt| {
+            let moving = p.step(dt);
+            lit = lit.max(p.light());
+            moving
+        });
+        assert!(lit > 0.95 && !p.is_alive());
+    }
+
+    #[test]
+    fn reveal_waits_slides_in_and_leaves() {
+        let mut r = Reveal::hidden();
+        r.step(0.016, false);
+        assert!(r.away() == 1.0 && r.is_animating(), "nothing shows before it is ready");
+        let secs = settle(|dt| {
+            r.step(dt, true);
+            r.is_animating()
+        });
+        assert!(r.away() == 0.0 && secs < 0.5, "still sliding in after {secs} s");
+        assert!(r.leave());
+        let secs = settle(|dt| {
+            r.step(dt, true);
+            r.is_animating()
+        });
+        assert!(r.is_gone() && secs < 0.2, "still leaving after {secs} s");
+    }
+
+    #[test]
+    fn reveal_does_not_wait_forever() {
+        let mut r = Reveal::hidden();
+        for _ in 0..40 {
+            r.step(0.016, false);
+        }
+        assert!(r.away() < 0.05);
+    }
+
+    #[test]
+    fn animation_factor_is_read_from_the_kde_group() {
+        let text = "[General]\nAnimationDurationFactor=9\n\n[KDE]\nSingleClick=false\nAnimationDurationFactor=0\n";
+        assert_eq!(animation_factor(text), Some(0.0));
+        assert_eq!(animation_factor("[KDE]\nSingleClick=false\n"), None);
     }
 
     #[test]
@@ -1395,14 +1456,12 @@ mod tests {
     }
 
     #[test]
-    fn shape_reaches_over_its_tail_and_shadow() {
-        let shape = GlassShape::new(Area::new(10.0, 20.0, 40.0, 40.0), 99.0, Material::key(Tone::Dark))
-            .tail(Some(Blob { area: Area::new(100.0, 20.0, 20.0, 20.0), radius: 10.0, smooth: 8.0, neck: 4.0 }));
+    fn shape_reaches_over_its_shadow() {
+        let shape = GlassShape::new(Area::new(10.0, 20.0, 40.0, 40.0), 99.0, Material::key(Tone::Dark));
         assert_eq!(shape.radius, 20.0);
         let reach = shape.reach();
-        assert!(reach.x < 10.0 && reach.x + reach.w > 120.0);
+        assert!(reach.x < 0.0 && reach.y + reach.h > 70.0);
         let gpu = GpuShape::new(&shape, 5.0, 0.0, true);
         assert_eq!(gpu.rect, [15.0, 20.0, 40.0, 40.0]);
-        assert_eq!(gpu.blob[0], 105.0);
     }
 }

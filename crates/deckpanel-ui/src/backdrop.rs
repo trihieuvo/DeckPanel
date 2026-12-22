@@ -9,7 +9,7 @@
 use std::{
     collections::HashMap,
     pin::Pin,
-    sync::{Arc, Mutex, OnceLock, atomic::{AtomicU64, Ordering}},
+    sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, AtomicU64, Ordering}},
     task::{Context, Poll},
 };
 
@@ -102,6 +102,25 @@ fn pending_slot() -> &'static Mutex<Vec<Arc<BackdropImage>>> {
     PENDING.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// A screenshot taken ahead of time, see [`prefetch`].
+static EARLY: Mutex<Option<std::thread::JoinHandle<Option<Shot>>>> = Mutex::new(None);
+static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
+/// True once it is known that no picture will ever arrive.
+pub fn unavailable() -> bool {
+    UNAVAILABLE.load(Ordering::Relaxed)
+}
+
+/// Takes the screenshot now, while the window is still being set up, so that
+/// [`spawn_surface_capture`] only has to crop it. Call after [`set_output_name`].
+pub fn prefetch(enable_var: &str) {
+    if env_enabled(enable_var)
+        && let Ok(mut early) = EARLY.lock()
+    {
+        *early = Some(std::thread::spawn(|| zbus::block_on(capture_output())));
+    }
+}
+
 /// Request a single backdrop capture on a background thread. The result is
 /// delivered asynchronously through [`backdrop_stream`]; the UI never blocks
 /// first paint on KWin's screenshot pipeline (which can wait for a frame).
@@ -112,19 +131,26 @@ pub fn spawn_surface_capture(
     enable_var: &str,
 ) {
     if !env_enabled(enable_var) || surface_w < 2.0 || surface_h < 2.0 {
+        UNAVAILABLE.store(true, Ordering::Relaxed);
         return;
     }
     std::thread::spawn(move || {
-        if let Some(image) = zbus::block_on(capture_async(surface_w, surface_h, anchor)) {
-            let image = Arc::new(image);
-            let sent = sender_slot()
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone())
-                .is_some_and(|tx| tx.unbounded_send(image.clone()).is_ok());
-            if !sent && let Ok(mut pending) = pending_slot().lock() {
-                pending.push(image);
-            }
+        let early = EARLY.lock().ok().and_then(|mut early| early.take());
+        let shot = early
+            .and_then(|thread| thread.join().ok().flatten())
+            .or_else(|| zbus::block_on(capture_output()));
+        let Some(shot) = shot else {
+            UNAVAILABLE.store(true, Ordering::Relaxed);
+            return;
+        };
+        let image = Arc::new(shot.crop(surface_w, surface_h, anchor));
+        let sent = sender_slot()
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .is_some_and(|tx| tx.unbounded_send(image.clone()).is_ok());
+        if !sent && let Ok(mut pending) = pending_slot().lock() {
+            pending.push(image);
         }
     });
 }
@@ -155,11 +181,37 @@ impl Stream for BackdropStream {
     }
 }
 
-async fn capture_async(
-    surface_w: f32,
-    surface_h: f32,
-    anchor: SurfaceAnchor,
-) -> Option<BackdropImage> {
+/// One output as KWin hands it over: tightly packed RGBA8 (sRGB).
+struct Shot {
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    /// Captured pixels per logical px.
+    scale: f32,
+}
+
+impl Shot {
+    /// Layer surfaces are docked to the bottom/right of the output (and may be
+    /// inset by a panel strut), so the strip behind one is taken from the
+    /// bottom-right corner.
+    fn crop(&self, surface_w: f32, surface_h: f32, anchor: SurfaceAnchor) -> BackdropImage {
+        let (x, y, w, h) = match anchor {
+            SurfaceAnchor::BottomFullWidth | SurfaceAnchor::RightFullHeight => {
+                let w = ((surface_w * self.scale).round() as u32).clamp(1, self.width);
+                let h = ((surface_h * self.scale).round() as u32).clamp(1, self.height);
+                (self.width - w, self.height - h, w, h)
+            }
+        };
+        let mut cropped = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for row in y..y + h {
+            let start = ((row * self.width + x) as usize) * 4;
+            cropped.extend_from_slice(&self.rgba[start..start + (w as usize) * 4]);
+        }
+        build_mips(cropped, w, h)
+    }
+}
+
+async fn capture_output() -> Option<Shot> {
     let (mut reader, writer) = std::io::pipe().ok()?;
     let read_thread = std::thread::spawn(move || {
         use std::io::Read;
@@ -227,25 +279,25 @@ async fn capture_async(
         match format {
             // QImage::Format_RGBX8888 — byte-ordered R,G,B,X.
             16 => {
-                for px in row.chunks_exact(4) {
+                for px in row.as_chunks::<4>().0 {
                     rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
                 }
             }
             // QImage::Format_RGBA8888(_Premultiplied) — byte-ordered R,G,B,A.
             17 | 18 => {
-                for px in row.chunks_exact(4) {
+                for px in row.as_chunks::<4>().0 {
                     rgba.extend_from_slice(&[px[0], px[1], px[2], px[3]]);
                 }
             }
             // QImage::Format_RGB32 / ARGB32(_Premultiplied) — memory B,G,R,A/x.
             4..=6 => {
-                for px in row.chunks_exact(4) {
+                for px in row.as_chunks::<4>().0 {
                     rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
                 }
             }
             // Format_BGR888
             15 => {
-                for px in row.chunks_exact(3) {
+                for px in row.as_chunks::<3>().0 {
                     rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
                 }
             }
@@ -253,30 +305,12 @@ async fn capture_async(
         }
     }
 
-    // Layer surfaces are docked to the bottom/right of the output (and may be
-    // inset by a panel strut), so crop the surface strip from the bottom-right
-    // corner, converting the logical surface size to captured pixels.
     let scale = results
         .get("scale")
         .and_then(|v| f64::try_from(v).ok())
         .filter(|s| *s >= 0.5)
         .unwrap_or(1.0) as f32;
-    let (crop_x, crop_y, crop_w, crop_h) = match anchor {
-        SurfaceAnchor::BottomFullWidth | SurfaceAnchor::RightFullHeight => {
-            let w_target = ((surface_w * scale).round() as u32).clamp(1, width);
-            let h_target = ((surface_h * scale).round() as u32).clamp(1, height);
-            (width - w_target, height - h_target, w_target, h_target)
-        }
-    };
-
-    let mut cropped = Vec::with_capacity((crop_w as usize) * (crop_h as usize) * 4);
-    for y in crop_y..crop_y + crop_h {
-        let start = ((y * width + crop_x) as usize) * 4;
-        let end = start + (crop_w as usize) * 4;
-        cropped.extend_from_slice(&rgba[start..end]);
-    }
-
-    Some(build_mips(cropped, crop_w, crop_h))
+    Some(Shot { rgba, width, height, scale })
 }
 
 fn build_mips(mut level: Vec<u8>, mut width: u32, mut height: u32) -> BackdropImage {
@@ -365,5 +399,13 @@ mod tests {
         assert!(image.mip_levels.iter().all(|lvl| lvl.iter().all(|&b| b == 200)));
     }
 
-
+    #[test]
+    fn crop_takes_the_bottom_right_corner() {
+        // 4×2 pixels at scale 2, each one's red channel its index.
+        let rgba = (0..8u8).flat_map(|i| [i, 0, 0, 255]).collect();
+        let shot = Shot { rgba, width: 4, height: 2, scale: 2.0 };
+        let image = shot.crop(1.0, 0.5, SurfaceAnchor::RightFullHeight);
+        assert_eq!((image.width, image.height), (2, 1));
+        assert_eq!(image.mip_levels[0], [6, 0, 0, 255, 7, 0, 0, 255]);
+    }
 }

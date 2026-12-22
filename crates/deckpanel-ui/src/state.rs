@@ -245,6 +245,28 @@ pub enum Row {
     Tools,
 }
 
+impl Row {
+    /// Left and right step through a range of values rather than choices.
+    fn is_value(self) -> bool {
+        matches!(
+            self,
+            Row::Brightness
+                | Row::Volume
+                | Row::Tdp
+                | Row::Spl
+                | Row::Sppt
+                | Row::Fppt
+                | Row::GpuClockValue
+                | Row::FanCurve
+                | Row::RgbBrightness
+                | Row::RgbBatteryGreen
+                | Row::RgbBatteryBlue
+                | Row::RgbBatteryYellow
+                | Row::Charge
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GamepadStatus {
     Pending,
@@ -2445,12 +2467,21 @@ impl App {
             self.power_confirm = None;
         }
         match action {
+            // Holding stops at the ends of the list; a new press wraps around.
             NavAction::Up => {
-                self.move_selection(-1);
+                if !repeat || self.selected_row > 0 {
+                    self.move_selection(-1);
+                }
                 Vec::new()
             }
             NavAction::Down => {
-                self.move_selection(1);
+                if !repeat || self.selected_row + 1 < self.row_list().len() {
+                    self.move_selection(1);
+                }
+                Vec::new()
+            }
+            // Holding is for values; choices apply at once, one press each.
+            NavAction::Left | NavAction::Right if repeat && !self.current_row().is_value() => {
                 Vec::new()
             }
             NavAction::Left => self.adjust_current(-1, now),
@@ -5623,5 +5654,30 @@ mod tests {
         });
         assert_eq!(app.selected_preset, 3);
         assert_eq!(app.presets[app.selected_preset].name, "Custom");
+    }
+
+    #[test]
+    fn holding_a_direction_stops_at_the_ends_and_never_cycles_choices() {
+        let mut app = App::new();
+        let now = Instant::now();
+        app.handle_nav(NavAction::Up, true, now);
+        assert_eq!(app.selected_row, 0, "holding up does not wrap around");
+        for _ in 0..50 {
+            app.handle_nav(NavAction::Down, true, now);
+        }
+        assert_eq!(app.selected_row, app.row_list().len() - 1);
+        app.handle_nav(NavAction::Down, false, now);
+        assert_eq!(app.selected_row, 0, "a fresh press does");
+
+        app.selected_row = app
+            .row_list()
+            .iter()
+            .position(|row| *row == Row::Tools)
+            .expect("quick actions are on the first tab");
+        let chosen = app.tool_selected;
+        app.handle_nav(NavAction::Right, true, now);
+        assert_eq!(app.tool_selected, chosen);
+        app.handle_nav(NavAction::Right, false, now);
+        assert_ne!(app.tool_selected, chosen);
     }
 }

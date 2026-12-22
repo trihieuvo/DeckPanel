@@ -19,7 +19,7 @@ DeckPanel is a fast, floating overlay panel designed for handheld gaming on Linu
 ## Highlights
 
 - **Pure Achromatic Optical Liquid Glass UI**
-  - Detached floating navigation rail + main glass blade with concentric radii. Cards and buttons are clear glass; the gamepad cursor is a ringed droplet that flows from card to button to tab. Without the GPU backend, focus is shown by dimming unfocused cards and highlighting the focused one.
+  - Detached floating navigation rail + main glass blade with concentric radii. Cards and buttons are clear glass; the gamepad cursor is a ringed highlight that glides from card to button. Without the GPU backend, focus is shown by dimming unfocused cards and highlighting the focused one.
   - **Portable across DEs, WMs, and VMs:** Uses standard Wayland protocols (`wlr-layer-shell` + `ext_background_effect_manager_v1` background blur) and 2D vector canvas rendering (`wgpu` GPU first, with automatic `tiny-skia` CPU fallback and high-contrast obsidian glass tint when compositor blur is unavailable). Automatically falls back to a standard floating window on GNOME, X11, or VMs.
 - **Ergonomic 6-Tab Layout & Unified Controls**
   - **Quick:** 3-mode Controller switcher (`Xbox 360` / `Mouse + KB` / `Steam Deck`), Quick Actions (`Steam FPS (F10)` / `Virtual Keyboard` / `Screenshot`), Brightness, Volume (+ Mute), Wi-Fi, Bluetooth.
@@ -72,10 +72,10 @@ On the GPU (`wgpu`) layer-shell backend every glass surface is painted by one fr
 
 - **Clear but readable:** instead of laying a milky tint over the backdrop, each material remaps its brightness into a narrow range and keeps (boosts) its colour. The tone follows what is behind: bright wallpaper gives light glass with dark ink, dark wallpaper gives dark glass with white ink.
 - **Edge optics:** rounded bezel refraction with a little dispersion, a rim lit from the upper left, frost that sharpens towards the edge, and a soft shadow.
-- **Press and focus motion:** cards, pills and rail tabs swell and light up when pressed; the gamepad cursor is a water droplet that stretches towards the next target, necks, and pulls its tail in ([`surface.rs`](crates/deckpanel-ui/src/surface.rs)). Frames are only drawn while something moves.
+- **Press and focus motion:** cards, pills and rail tabs light up when pressed and stay lit while held; the gamepad cursor glides to the next target in about 0.15 s; pages dissolve in without moving; the panel slides in from the right edge once the picture behind it and the current settings are ready, and back out when closed ([`surface.rs`](crates/deckpanel-ui/src/surface.rs)). Frames are only drawn while something moves.
 - **Real backdrop capture on KDE Plasma/KWin:** once per open, the screen hosting the overlay is captured through `org.kde.KWin.ScreenShot2` (async, off the UI thread; KWin hides the caller's own windows). The picture is not live: what changes behind an open overlay is not reflected.
 - **Automatic fallback:** without capture (GNOME, X11, VMs, gamescope, `DECKPANEL_NO_CAPTURE=1`) the glass is a translucent tint over the compositor's blur. On CPU `tiny-skia` the plain Iced theme is used.
-- Tuning: `GLASS_TONE=light|dark` forces the tone; `GLASS_SLOWMO=8` slows every glass animation down 8×.
+- Tuning: `GLASS_TONE=light|dark` forces the tone; `GLASS_SLOWMO=8` slows every glass animation down 8×; `GLASS_MOTION=0|1` turns motion off or on (by default it is off when Plasma's animation speed is set to instant).
 
 ---
 
@@ -192,7 +192,7 @@ deckpanel-ui [--backend auto|layer-shell|floating] [--lang en|vi]
 |---|---|
 | `LB` / `RB` | Switch tabs (`Quick` / `Perf` / `Media` / `RGB` / `Power` / `System`) |
 | `↑` / `↓` | Move focus between cards |
-| `←` / `→` | Adjust sliders or switch options immediately |
+| `←` / `→` | Adjust sliders or switch options immediately (hold to keep moving a slider) |
 | `A` / `Enter` | Toggle switch, expand TDP (`SPL/SPPT/FPPT`), edit fan point, or confirm destructive action |
 | `B` / `Esc` | Exit fan-point editing / cancel confirmation / close overlay |
 

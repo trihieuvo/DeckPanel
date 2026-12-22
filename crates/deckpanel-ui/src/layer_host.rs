@@ -77,6 +77,8 @@ pub struct BladeRegions {
     pub pad_bottom: i32,
     /// Whether the surface has rounded-corner shadow aprons (wgpu mode).
     pub is_gpu: bool,
+    /// Ask the compositor to blur behind the blades.
+    pub blur: bool,
 }
 
 impl BladeRegions {
@@ -433,7 +435,7 @@ impl WaylandEffects {
         regions: BladeRegions,
     ) {
         // Software tiny-skia/softbuffer uses Xrgb8888 (opaque): never request blur.
-        let blur_on = self.blur_available() && regions.is_gpu;
+        let blur_on = self.blur_available() && regions.is_gpu && regions.blur;
         let key = (surface_w, surface_h, regions, blur_on);
         if self.last_region_key == Some(key) {
             return;
@@ -729,6 +731,7 @@ where
         }
         let regions = self.last_regions.lock().map(|g| *g).unwrap_or(BladeRegions {
             slide_x: 0,
+            blur: false,
             pad_top: 0,
             pad_right: 0,
             pad_bottom: 0,
@@ -932,6 +935,7 @@ where
         // Apply Wayland input + rounded blur regions for this frame before commit.
         let region_spec = self.last_regions.lock().map(|g| *g).unwrap_or(BladeRegions {
             slide_x: 0,
+            blur: false,
             pad_top: 0,
             pad_right: 0,
             pad_bottom: 0,
@@ -1470,6 +1474,7 @@ where
 
     let last_regions = Arc::new(std::sync::Mutex::new(BladeRegions {
         slide_x: 0,
+        blur: false,
         pad_top: if prefers_gpu {
             theme::SCREEN_MARGIN as i32
         } else {
@@ -1513,6 +1518,9 @@ where
     // The backdrop must be captured from the screen that hosts the panel.
     if let Some(name) = &cfg.target_screen {
         crate::backdrop::set_output_name(name);
+    }
+    if prefers_gpu_backend() {
+        crate::backdrop::prefetch("DECKPANEL_NO_CAPTURE");
     }
     let start_mode = cfg
         .target_screen
@@ -1750,6 +1758,7 @@ mod tests {
     fn blade_regions_keep_24px_visual_margin_with_gpu_apron() {
         let reg = BladeRegions {
             slide_x: 0,
+            blur: false,
             pad_top: theme::SCREEN_MARGIN as i32,
             pad_right: theme::SCREEN_MARGIN as i32,
             pad_bottom: theme::SCREEN_MARGIN as i32,
@@ -1807,6 +1816,7 @@ mod tests {
     fn scroll_rect_fallback_excludes_rail_header_and_footer() {
         let reg = BladeRegions {
             slide_x: 0,
+            blur: false,
             pad_top: theme::SCREEN_MARGIN as i32,
             pad_right: theme::SCREEN_MARGIN as i32,
             pad_bottom: theme::SCREEN_MARGIN as i32,

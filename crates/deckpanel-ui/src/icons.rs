@@ -3,6 +3,8 @@
 
 use std::f32::consts::PI;
 
+use std::time::Instant;
+
 use iced::{
     Color, Element, Length, Point, Radians, Rectangle, Renderer, Size, Theme, border, mouse,
     widget::canvas::{
@@ -12,7 +14,11 @@ use iced::{
     },
 };
 
-use crate::{message::Message, theme};
+use crate::{
+    glass::{self, Spring},
+    message::Message,
+    theme,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
@@ -281,14 +287,73 @@ impl canvas::Program<Message> for IconProgram {
 }
 
 // ---------------------------------------------------------------------------
+// D-pad hints
+// ---------------------------------------------------------------------------
+
+/// A pair of arrows for a hint badge (`←→` or `↑↓`): font glyphs for these are
+/// hairline thin or missing in many fonts.
+pub fn arrow_pair<'a>(vertical: bool, color: Color) -> Element<'a, Message> {
+    canvas::Canvas::new(ArrowPairProgram { vertical, color })
+        .width(Length::Fixed(19.0))
+        .height(Length::Fixed(13.0))
+        .into()
+}
+
+struct ArrowPairProgram {
+    vertical: bool,
+    color: Color,
+}
+
+impl canvas::Program<Message> for ArrowPairProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let mid = bounds.height * 0.5;
+        // Solid triangles, pointing outwards.
+        let corners = if self.vertical {
+            [
+                [(5.0, mid - 3.0), (1.6, mid + 2.4), (8.4, mid + 2.4)],
+                [(14.0, mid + 3.0), (10.6, mid - 2.4), (17.4, mid - 2.4)],
+            ]
+        } else {
+            [
+                [(2.4, mid), (7.8, mid - 3.4), (7.8, mid + 3.4)],
+                [(16.6, mid), (11.2, mid - 3.4), (11.2, mid + 3.4)],
+            ]
+        };
+        for corner in corners {
+            let path = Path::new(|b| {
+                b.move_to(Point::new(corner[0].0, corner[0].1));
+                b.line_to(Point::new(corner[1].0, corner[1].1));
+                b.line_to(Point::new(corner[2].0, corner[2].1));
+                b.close();
+            });
+            frame.fill(&path, self.color);
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Optical glass slider visual (32px touch hit target, sleek 6px optical rail
 // + luminous white glass fill + 16px circular frosted thumb).
 // ---------------------------------------------------------------------------
 
-pub fn liquid_fill_bar<'a>(fraction: f32, enabled: bool) -> Element<'a, Message> {
+/// `scope` tells sliders of different pages apart: only within one does the
+/// thumb glide from where it was.
+pub fn liquid_fill_bar<'a>(fraction: f32, enabled: bool, scope: u64) -> Element<'a, Message> {
     canvas::Canvas::new(LiquidFillProgram {
         fraction: fraction.clamp(0.0, 1.0),
         enabled,
+        scope,
     })
     .width(Length::Fill)
     .height(Length::Fixed(theme::SLIDER_HEIGHT))
@@ -298,14 +363,67 @@ pub fn liquid_fill_bar<'a>(fraction: f32, enabled: bool) -> Element<'a, Message>
 struct LiquidFillProgram {
     fraction: f32,
     enabled: bool,
+    scope: u64,
+}
+
+/// Where the thumb is on its way to the value.
+#[derive(Default)]
+struct FillState {
+    shown: Option<Spring>,
+    scope: u64,
+    last: Option<Instant>,
+}
+
+impl FillState {
+    /// Follows `fraction`; returns true while the thumb still moves.
+    fn follow(&mut self, fraction: f32, scope: u64, now: Instant) -> bool {
+        // Quick enough to stay under a dragging finger, slow enough to turn
+        // the steps of a d-pad into motion.
+        let shown = match &mut self.shown {
+            Some(shown) if self.scope == scope && glass::motion_enabled() => shown,
+            shown => {
+                self.scope = scope;
+                shown.insert(Spring::new(fraction, 55.0, 1.0))
+            }
+        };
+        shown.set_target(fraction);
+        if shown.is_settled() {
+            self.last = None;
+            return false;
+        }
+        let dt = self
+            .last
+            .map_or(1.0 / 120.0, |last| now.saturating_duration_since(last).as_secs_f32());
+        self.last = Some(now);
+        let moving = shown.step(glass::motion_dt(dt));
+        if !moving {
+            self.last = None;
+        }
+        moving
+    }
 }
 
 impl canvas::Program<Message> for LiquidFillProgram {
-    type State = ();
+    type State = FillState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &iced::Event,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        let iced::Event::Window(iced::window::Event::RedrawRequested(now)) = event else {
+            return None;
+        };
+        state
+            .follow(self.fraction, self.scope, *now)
+            .then(canvas::Action::request_redraw)
+    }
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
@@ -338,7 +456,8 @@ impl canvas::Program<Message> for LiquidFillProgram {
         );
 
         // Luminous optical fill
-        let fill_w = (rail_w * self.fraction).clamp(0.0, rail_w);
+        let fraction = state.shown.as_ref().map_or(self.fraction, |shown| shown.value);
+        let fill_w = (rail_w * fraction).clamp(0.0, rail_w);
         if fill_w > 1.5 {
             let fr = rail_r.min(fill_w * 0.5);
             let fill_path = Path::rounded_rectangle(
@@ -716,5 +835,28 @@ impl canvas::Program<Message> for FanCurveProgram {
         );
 
         vec![frame.into_geometry()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slider_thumb_glides_within_a_page_and_jumps_between_pages() {
+        let mut state = FillState::default();
+        let mut now = Instant::now();
+        assert!(!state.follow(0.5, 1, now), "starts where the value is");
+        assert!(state.follow(0.55, 1, now));
+        assert!(state.shown.unwrap().value < 0.54);
+        let mut frames = 0;
+        while state.follow(0.55, 1, now) {
+            now += std::time::Duration::from_millis(8);
+            frames += 1;
+            assert!(frames < 40, "a step takes less than a third of a second");
+        }
+        assert_eq!(state.shown.unwrap().value, 0.55);
+        assert!(!state.follow(0.1, 2, now));
+        assert_eq!(state.shown.unwrap().value, 0.1);
     }
 }

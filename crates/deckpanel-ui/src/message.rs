@@ -32,6 +32,8 @@ pub enum Message {
     Ui(UiAction),
     Key(NavAction, bool),
     Pad(NavAction),
+    /// A direction held on the gamepad, repeating.
+    PadHeld(NavAction),
     DebounceTick,
     AnimTick(Instant),
     Scrolled(scrollable::Viewport),
@@ -43,6 +45,10 @@ pub enum Message {
     RenderCaps(RenderCaps),
     Backdrop(Arc<BackdropImage>),
     IoReady(IoHandle),
+    /// The daemon has had long enough to answer.
+    SlowConnect,
+    /// Closing has taken long enough to have slid out, frames or no frames.
+    LeaveDeadline,
     DaemonState(DaemonState),
     FanState(FanStateDto),
     AcPolicy(AcPolicyDto),

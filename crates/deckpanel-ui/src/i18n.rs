@@ -248,7 +248,6 @@ pub struct Strings {
     pub sec_telemetry: &'static str,
 
     // Header and status banners
-    pub daemon_online: &'static str,
     pub daemon_offline: &'static str,
     pub daemon_connecting: &'static str,
     pub wait_daemon: &'static str,
@@ -383,8 +382,6 @@ pub struct Strings {
     pub battery_not_charging: &'static str,
 
     // Footer and battery banner
-    pub gamepad_pending: &'static str,
-    pub gamepad_ready: &'static str,
     pub hint_switch: &'static str,
     pub hint_toggle: &'static str,
     pub hint_slider_pct: &'static str,
@@ -450,7 +447,6 @@ const EN: Strings = Strings {
     sec_hardware: "HARDWARE",
     sec_telemetry: "LIVE METRICS",
 
-    daemon_online: "Daemon running",
     daemon_offline: "Daemon offline",
     daemon_connecting: "Connecting to daemon...",
     wait_daemon: "Waiting for daemon",
@@ -578,8 +574,6 @@ const EN: Strings = Strings {
     battery_full: "Full",
     battery_not_charging: "Not charging",
 
-    gamepad_pending: "Gamepad: detecting",
-    gamepad_ready: "Gamepad: ready",
     hint_switch: "←→ switch  •  ↑↓ move  •  LB/RB tabs  •  B close",
     hint_toggle: "A toggle  •  ↑↓ move  •  LB/RB tabs  •  B close",
     hint_slider_pct: "←→ ±5%  •  ↑↓ move  •  LB/RB tabs  •  B close",
@@ -644,7 +638,6 @@ const VI: Strings = Strings {
     sec_hardware: "PHẦN CỨNG",
     sec_telemetry: "THÔNG SỐ",
 
-    daemon_online: "Daemon đang chạy",
     daemon_offline: "Daemon ngoại tuyến",
     daemon_connecting: "Đang kết nối daemon...",
     wait_daemon: "Chờ daemon",
@@ -772,8 +765,6 @@ const VI: Strings = Strings {
     battery_full: "Đã đầy",
     battery_not_charging: "Không sạc",
 
-    gamepad_pending: "Tay cầm: đang dò",
-    gamepad_ready: "Tay cầm: sẵn sàng",
     hint_switch: "←→ đổi ngay  •  ↑↓ di chuyển  •  LB/RB tab  •  B đóng",
     hint_toggle: "A bật/tắt  •  ↑↓ di chuyển  •  LB/RB tab  •  B đóng",
     hint_slider_pct: "←→ ±5%  •  ↑↓ di chuyển  •  LB/RB tab  •  B đóng",
