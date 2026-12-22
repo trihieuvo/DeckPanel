@@ -212,7 +212,8 @@ impl Area {
 
 /// A highlight that glides between targets: the edges facing the way it goes
 /// run ahead and the ones behind catch up, so it stretches a little along its
-/// path. Critically damped, so it never overshoots and rests in about 0.15 s.
+/// path. Critically damped, so it never overshoots and is there in about 0.2 s:
+/// slow enough for the eye to follow at 60 Hz, quick enough not to be waited for.
 #[derive(Debug, Clone, Copy)]
 pub struct Glide {
     /// Left, top, right, bottom and corner radius.
@@ -220,8 +221,8 @@ pub struct Glide {
     target: Option<(Area, f32)>,
 }
 
-const GLIDE_LEAD: f32 = 50.0;
-const GLIDE_TRAIL: f32 = 32.0;
+const GLIDE_LEAD: f32 = 30.0;
+const GLIDE_TRAIL: f32 = 21.0;
 
 impl Default for Glide {
     fn default() -> Self {
@@ -426,12 +427,12 @@ pub struct Reveal {
 
 impl Reveal {
     pub fn hidden() -> Self {
-        Self { away: Spring::new(1.0, 26.0, 1.0), waited: 0.0, stage: Stage::Waiting }
+        Self { away: Spring::new(1.0, 17.0, 1.0), waited: 0.0, stage: Stage::Waiting }
     }
 
     /// In place at once, for windows that do not slide.
     pub fn shown() -> Self {
-        Self { away: Spring::new(0.0, 26.0, 1.0), waited: 0.0, stage: Stage::Shown }
+        Self { away: Spring::new(0.0, 17.0, 1.0), waited: 0.0, stage: Stage::Shown }
     }
 
     /// Advances by `dt`; `ready` says that everything worth waiting for is there.
@@ -460,7 +461,7 @@ impl Reveal {
         self.stage = Stage::Leaving;
         // Aiming past the edge keeps it from creeping over the last pixels.
         self.away.set_target(1.15);
-        self.away.retune(28.0, 1.0);
+        self.away.retune(20.0, 1.0);
         !self.is_gone()
     }
 
@@ -1369,7 +1370,7 @@ mod tests {
             furthest = furthest.max(glide.frame().unwrap().0.x);
             moving
         });
-        assert!(secs < 0.35, "still moving after {secs} s");
+        assert!(secs < 0.5, "still moving after {secs} s");
         assert!(furthest <= 75.05, "no overshoot, got {furthest}");
         assert_eq!(glide.frame().unwrap().0, Area::new(75.0, 0.0, 70.0, 44.0));
     }
@@ -1420,13 +1421,13 @@ mod tests {
             r.step(dt, true);
             r.is_animating()
         });
-        assert!(r.away() == 0.0 && secs < 0.5, "still sliding in after {secs} s");
+        assert!(r.away() == 0.0 && secs < 0.7, "still sliding in after {secs} s");
         assert!(r.leave());
         let secs = settle(|dt| {
             r.step(dt, true);
             r.is_animating()
         });
-        assert!(r.is_gone() && secs < 0.2, "still leaving after {secs} s");
+        assert!(r.is_gone() && secs < 0.25, "still leaving after {secs} s");
     }
 
     #[test]

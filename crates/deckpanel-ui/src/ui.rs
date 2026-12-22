@@ -174,7 +174,7 @@ impl UiAnim {
             is_gpu,
             blur_available: false,
             reveal: if is_gpu { Reveal::hidden() } else { Reveal::shown() },
-            page_fade: Spring::new(1.0, 30.0, 1.0),
+            page_fade: Spring::new(1.0, 22.0, 1.0),
             tab_indicator: Spring::blade(0.0),
             focus_pulse: Spring::snappy(1.0),
             switches: [Spring::snappy(0.0); SWITCH_COUNT],
