@@ -152,8 +152,7 @@ impl SmoothScroll {
         self.spring.set_target(clamped);
     }
 
-    /// Immediately jumps without animation (used in tests).
-    #[cfg(test)]
+    /// Immediately jumps without animation.
     pub fn jump_to(&mut self, y: f32) {
         let clamped = y.clamp(0.0, self.max_offset());
         self.inertia_active = false;

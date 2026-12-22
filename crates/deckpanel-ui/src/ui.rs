@@ -155,7 +155,6 @@ pub struct UiAnim {
     pub blur_available: bool,
     pub entrance: Spring,
     pub tab_indicator: Spring,
-    pub tab_enter: Spring,
     pub focus_pulse: Spring,
     pub switches: [Spring; SWITCH_COUNT],
     pub scroll: SmoothScroll,
@@ -172,7 +171,6 @@ impl UiAnim {
             // Slide/fade in on launch with a crisp ~230 ms spring (GPU only).
             entrance: Spring::blade(if is_gpu { 0.0 } else { 1.0 }),
             tab_indicator: Spring::blade(0.0),
-            tab_enter: Spring::blade(1.0),
             focus_pulse: Spring::snappy(1.0),
             switches: [Spring::snappy(0.0); SWITCH_COUNT],
             scroll: SmoothScroll::new(),
@@ -215,8 +213,10 @@ impl UiAnim {
 
     fn on_tab_changed(&mut self, tab: Tab) {
         self.tab_indicator.set_target(tab_index(tab));
-        self.tab_enter.snap_to(0.0);
-        self.tab_enter.set_target(1.0);
+        // The cursor and scroll position start over: nothing on the new page
+        // moves until the user does.
+        self.focus_pulse.snap_to(1.0);
+        self.scroll.jump_to(0.0);
     }
 
     fn on_focus_changed(&mut self) {
@@ -227,7 +227,6 @@ impl UiAnim {
     pub fn is_animating(&self) -> bool {
         !self.entrance.is_settled()
             || !self.tab_indicator.is_settled()
-            || !self.tab_enter.is_settled()
             || !self.focus_pulse.is_settled()
             || self.switches.iter().any(|s| !s.is_settled())
             || self.scroll.is_animating()
@@ -245,7 +244,6 @@ impl UiAnim {
         let mut active = false;
         active |= self.entrance.step(dt);
         active |= self.tab_indicator.step(dt);
-        active |= self.tab_enter.step(dt);
         active |= self.focus_pulse.step(dt);
         for sw in &mut self.switches {
             active |= sw.step(dt);
@@ -488,7 +486,9 @@ pub fn update(ui: &mut Ui, message: Message) -> Task<Message> {
             let commands = ui.app.handle_ui(action, now);
             ui.anim.sync_switch_targets(&ui.app);
             if ui.app.tab != prev_tab {
-                ui.anim.on_tab_changed(ui.app.tab);
+                let task = apply_commands(ui, commands);
+                arm_tick(ui);
+                return Task::batch([task, open_tab(ui)]);
             }
             let task = apply_commands(ui, commands);
             arm_tick(ui);
@@ -718,19 +718,17 @@ fn navigate(ui: &mut Ui, action: NavAction, repeat: bool, now: Instant) -> Task<
     let commands = ui.app.handle_nav(action, repeat, now);
     ui.anim.sync_switch_targets(&ui.app);
     if tab != ui.app.tab {
-        ui.anim.on_tab_changed(ui.app.tab);
-    } else if prev_row != ui.app.selected_row {
+        let task = apply_commands(ui, commands);
+        return Task::batch([task, open_tab(ui)]);
+    }
+    if prev_row != ui.app.selected_row {
         ui.anim.on_focus_changed();
     }
     let task = apply_commands(ui, commands);
     if matches!(action, NavAction::Left | NavAction::Right) {
         arm_tick(ui);
     }
-    if matches!(
-        action,
-        NavAction::Up | NavAction::Down | NavAction::PrevTab | NavAction::NextTab
-    ) || rows != ui.app.row_list().len()
-        || tab != ui.app.tab
+    if matches!(action, NavAction::Up | NavAction::Down) || rows != ui.app.row_list().len()
     {
         Task::batch([task, scroll_to_focus(ui)])
     } else {
@@ -744,6 +742,14 @@ fn arm_tick(ui: &Ui) {
     {
         io.arm_tick();
     }
+}
+
+/// Shows a newly chosen tab from its top, at rest.
+fn open_tab(ui: &mut Ui) -> Task<Message> {
+    ui.anim.on_tab_changed(ui.app.tab);
+    // A press meant for the previous tab must not play on this one.
+    ui.activated = None;
+    snap_to(SCROLL_ID, scrollable::RelativeOffset { x: 0.0, y: 0.0 })
 }
 
 fn scroll_to_focus(ui: &mut Ui) -> Task<Message> {
@@ -4080,18 +4086,10 @@ pub fn view(ui: &Ui) -> El<'_> {
         }
     }
 
-    let tab_enter_offset = ((1.0 - ui.anim.tab_enter.value.clamp(0.0, 1.05)) * 12.0).max(0.0);
-    let scroll_pad = Padding {
-        top: theme::SCROLL_PAD.top + tab_enter_offset,
-        right: theme::SCROLL_PAD.right,
-        bottom: theme::SCROLL_PAD.bottom,
-        left: theme::SCROLL_PAD.left,
-    };
-
     let has_many_items = items.len() >= 6;
     let scroll_content = column(items)
         .spacing(theme::CARD_GAP)
-        .padding(scroll_pad)
+        .padding(theme::SCROLL_PAD)
         .width(Length::Fill);
 
     let scroll_content: El<'_> = if shader_active {
@@ -4321,6 +4319,22 @@ pub fn run_layer_shell(target: Option<String>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_tab_leaves_the_new_page_at_rest() {
+        let mut ui = Ui::new_with_gpu(true);
+        ui.anim.scroll.sync_viewport(0.0, 1200.0, 400.0);
+        let _ = update(&mut ui, Message::Pad(NavAction::Down));
+        let _ = update(&mut ui, Message::Pad(NavAction::Enter));
+        ui.anim.scroll.jump_to(300.0);
+        let _ = update(&mut ui, Message::Pad(NavAction::NextTab));
+        assert_eq!(ui.app.selected_row, 0);
+        assert_eq!(ui.anim.scroll.current, 0.0);
+        assert!(!ui.anim.scroll.is_animating());
+        assert!(ui.anim.focus_pulse.is_settled());
+        assert!(ui.activated.is_none(), "no press carries over");
+        assert!(!ui.anim.tab_indicator.is_settled(), "only the rail moves");
+    }
 
     #[test]
     fn daemon_notice_shows_message_without_marking_daemon_offline() {
